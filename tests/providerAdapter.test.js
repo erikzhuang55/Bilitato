@@ -131,6 +131,27 @@ describe("providerAdapter", () => {
     expect(onResponseStart).toHaveBeenCalledTimes(1);
   });
 
+  it("does not append a JSON-only instruction to Qwen summary responses", async () => {
+    const fetchMock = vi.fn(async () => mockJsonResponse({
+      choices: [{ message: { content: "完成" } }]
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (const requestTask of ["summary", "summary_segments_merged", "segments"]) {
+      await callAI("modelscope", {
+        provider: "modelscope",
+        apiKey: "ms-test",
+        model: "Qwen/Qwen3.5-35B-A3B",
+        requestTask
+      }, [{ role: "user", content: "总结用 Markdown，分段用 JSON；严禁输出 JSON 总结" }]);
+    }
+
+    const messages = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).messages[0].content);
+    expect(messages[0]).not.toContain("Please output in JSON format.");
+    expect(messages[1]).not.toContain("Please output in JSON format.");
+    expect(messages[2]).toContain("Please output in JSON format.");
+  });
+
   it("uses a remotely supplied provider catalog for requests", async () => {
     const fetchMock = vi.fn(async () => mockJsonResponse({
       choices: [{ message: { content: "remote" } }]

@@ -4,6 +4,52 @@
   const STORAGE_KEY = "bilitato_last_seen_version";
 
   const RELEASE_NOTES = {
+    "1.6.7": {
+      title: "Bilitato 已更新至 v1.6.7",
+      displayVersion: "v1.6.7",
+      subtitle: "改善字幕读取和内嵌总结，修复切换视频或分 P 时的内容串线。",
+      groups: [
+        {
+          tag: "新增",
+          items: [
+            {
+              title: "ModelScope 账号异常处理入口",
+              desc: "遇到账号未绑定阿里云、邮箱未验证或额度不足时，会显示对应提示和处理入口。",
+              highlight: true,
+            },
+          ],
+        },
+        {
+          tag: "优化",
+          items: [
+            {
+              title: "改善官方字幕读取",
+              desc: "官方字幕响应较慢时会继续读取，减少已经显示的字幕又变成「无字幕」的情况。",
+            },
+            {
+              title: "改善转录模型设置提示",
+              desc: "硅基流动转录模型不可用时，可从提示打开音频识别设置。使用 MiMo 转录时，也可在该设置中调整地区。",
+            },
+          ],
+        },
+        {
+          tag: "修复",
+          items: [
+            {
+              title: "修复内嵌模式有字幕却不能总结",
+              desc: "字幕刚显示时点击总结，会等待当前视频的字幕数据就绪后再开始生成。",
+              highlight: true,
+            },
+            {
+              title: "修复切换视频或分 P 后内容串线",
+              desc: "旧页面晚到的字幕、总结结果和错误提示不会覆盖当前视频或分 P。",
+              highlight: true,
+            },
+          ],
+        },
+      ],
+      privacy: "Bilitato 不会上传您的 API Key、Prompt 或与 AI 的聊天内容。",
+    },
     "1.6.6": {
       title: "Bilitato 已更新至 v1.6.6",
       displayVersion: "v1.6.6",
@@ -1379,7 +1425,9 @@
 
   function buildReleasePageVersions(version) {
     const majorHistory = [];
-    if (version === "1.6.6") {
+    if (version === "1.6.7") {
+      majorHistory.push(version, ...buildReleasePageVersions("1.6.6"));
+    } else if (version === "1.6.6") {
       majorHistory.push("1.6.6", "1.6.5", "1.6.4", "1.6.3", "1.6.2", "1.6.1", "1.6.0", "1.5.x", "1.4.x", "1.3.x", "1.2.x");
     } else if (version === "1.6.5") {
       majorHistory.push("1.6.5", "1.6.4", "1.6.3", "1.6.2", "1.6.1", "1.6.0", "1.5.x", "1.4.x", "1.3.x", "1.2.x");

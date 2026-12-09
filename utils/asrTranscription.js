@@ -41,3 +41,13 @@ export function parseRetryAfterSeconds(retryHeader, detailText) {
     }
     return 0;
 }
+
+export function isSiliconFlowAsrModelUnavailable(status, body) {
+    if (status !== 400) return false;
+    try {
+        return String(JSON.parse(body)?.code) === "20012";
+    } catch (error) {
+        if (error instanceof SyntaxError) return false;
+        throw error;
+    }
+}

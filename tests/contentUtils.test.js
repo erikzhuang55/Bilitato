@@ -9,9 +9,10 @@ describe("contentUtils", () => {
     expect(utils.normalizeBvidCase("https://www.bilibili.com/video/BV1AbCdEfGh1/")).toBe("bv1abcdefgh1");
   });
 
-  it("reads page or time parameters from Bilibili URLs", () => {
+  it("reads the part number independently of the playback timestamp", () => {
     expect(utils.getTidFromUrl("https://www.bilibili.com/video/BVxxx?p=3")).toBe("3");
-    expect(utils.getTidFromUrl("https://www.bilibili.com/video/BVxxx?t=120")).toBe("120");
+    expect(utils.getTidFromUrl("https://www.bilibili.com/video/BVxxx?t=120")).toBe("");
+    expect(utils.getTidFromUrl("https://www.bilibili.com/video/BVxxx?p=3&t=120")).toBe("3");
   });
 
   it("formats playback and SRT timestamps", () => {

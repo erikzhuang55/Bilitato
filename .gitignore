@@ -5,6 +5,8 @@ node_modules/.vite/
 .vite/
 .vite-temp/
 coverage/
+playwright-report/
+test-results/
 dist/
 
 # Logs

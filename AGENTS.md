@@ -1,5 +1,9 @@
 # Repository Instructions
 
+## Release Notes
+
+Before recording release copy for a new version, show the user both complete drafts and wait for explicit confirmation. After confirmation, record the GitHub Release body in `release-notes/v<version>.md` and the plugin update notice in `content/contentReleaseNotice.js`. Use the established format for each. Complete both before creating or pushing a release tag.
+
 ## Git Commits
 
 When creating commits in this repository, always use Conventional Commits:

@@ -672,7 +672,10 @@ function resolveProviderRequest(providerKey, config, messages, streaming) {
         };
     } else {
         const qwenModel = isQwenModel(model);
-        const jsonMode = shouldUseJsonResponseFormat(messages);
+        // Summary prompts mention JSON to forbid it; merged requests need Markdown plus JSON segments.
+        const requestTask = String(config?.requestTask || "").trim();
+        const jsonMode = !["summary", "summary_segments_merged"].includes(requestTask)
+            && shouldUseJsonResponseFormat(messages);
         const normalizedMessages = qwenModel && jsonMode ? appendJsonFormatHint(messages) : messages;
         body = {
             model: model,
@@ -708,8 +711,8 @@ function resolveProviderRequest(providerKey, config, messages, streaming) {
             body.thinking = { type: "disabled" };
             delete body.reasoning_effort;
         }
-        const requestTask = String(config?.requestTask || config?.task || "").trim().toLowerCase();
-        const isStructuredTask = requestTask === "summary" || requestTask === "segments";
+        const normalizedRequestTask = String(config?.requestTask || config?.task || "").trim().toLowerCase();
+        const isStructuredTask = normalizedRequestTask === "summary" || normalizedRequestTask === "segments";
         const normalizedProviderKey = String(providerKey || config?.provider || "").trim().toLowerCase();
         if (requestPolicy.source !== "remote" && isMiMoModel(model) && isStructuredTask) {
             body.thinking = { type: "disabled" };

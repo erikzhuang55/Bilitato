@@ -9,7 +9,7 @@ describe("multipart task UI isolation", () => {
     const runTasksEnd = content.indexOf("async function handleSendChat", runTasksStart);
     const source = content.slice(runTasksStart, runTasksEnd);
 
-    expect(source).toContain("const requestRouteKey = getCurrentRouteVideoKey()");
+    expect(source).toContain("const navigationId = getSubtitleNavigationId()");
     expect(source).toContain("stale_task_result_ignored");
     expect(source).toContain("stale_task_error_ignored");
     expect(source).toContain("if (isRequestRouteCurrent())");

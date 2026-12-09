@@ -10,6 +10,7 @@ import {
 } from "./utils/asrChunking.js";
 import {
   buildGroqTranscriptionPrompt,
+  isSiliconFlowAsrModelUnavailable,
   parseGroqQuotaHeaders
 } from "./utils/asrTranscription.js";
 import {
@@ -50,6 +51,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       ok: false,
       error: error?.message || "音轨切片失败",
       code: error?.code || "ASR_CHUNKING_FAILED",
+      status: error?.status,
       diagnostics: error?.diagnostics || null
     }));
   return true;
@@ -282,6 +284,8 @@ async function transcribePreparedChunks(payload = {}) {
           sessionId,
           tabId,
           bvid,
+          cid: payload.cid,
+          navigationId: payload.navigationId,
           chunkIndex: index + 1,
           chunkCount: chunks.length,
           startSec: Number(chunk.startSec || 0),
@@ -522,6 +526,11 @@ async function requestSiliconFlowChunkTranscription(audioFile, apiKey, model) {
     const detail = await response.text().catch(() => "");
     if (response.status === 429) {
       throw createOffscreenError("ASR_RATE_LIMIT", "硅基流动限流，请稍后重试");
+    }
+    if (isSiliconFlowAsrModelUnavailable(response.status, detail)) {
+      const error = createOffscreenError("ASR_SILICONFLOW_MODEL_UNAVAILABLE", "硅基流动转录模型不可用");
+      error.status = response.status;
+      throw error;
     }
     throw createOffscreenError("ASR_CHUNK_TRANSCRIBE_FAILED", `硅基流动转录失败（${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
   }

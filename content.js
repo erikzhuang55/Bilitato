@@ -26,7 +26,8 @@ const {
 const {
     DEFAULT_PROMPT_SETTINGS,
     TASK_PROMPTS_DEFAULT,
-    normalizePromptSettingsState
+    normalizePromptSettingsState,
+    placeMimoRegionField
 } = globalThis.BilitatoContentSettings || {};
 const {
     flashButtonState,
@@ -319,7 +320,6 @@ const {
 const {
     buildChatProgressTaskId,
     buildTasksProgressTaskId,
-    canRunTasksWithCache,
     createChatMessageId,
     createPendingChatMessages,
     getSubtitleDependencyState,
@@ -453,6 +453,7 @@ const appState = {
     subtitleCacheSyncPending: false,
     injectBvid: "",
     injectCid: 0,
+    injectCidRouteKey: "",
     injectPartCount: 0,
     logPollTimer: null,
     injectReady: false,
@@ -675,11 +676,22 @@ const subtitleUiCoordinator = {
     pendingRequestUrls: new Set(),
     controlProbeTimer: null,
     controlProbeObserver: null,
-    lastRouteSwitchKey: "",
-    lastRouteSwitchAt: 0
+    lastRouteSwitchNavigationId: ""
 };
 const playInfoWaiters = new Set();
 const subtitleCacheSyncInFlight = new Map();
+const subtitleDocumentId = crypto.randomUUID();
+let subtitleNavigationRoute = "";
+let subtitleNavigationGeneration = 0;
+
+function getSubtitleNavigationId() {
+    const route = getCurrentSubtitleRouteKey();
+    if (route !== subtitleNavigationRoute) {
+        subtitleNavigationRoute = route;
+        subtitleNavigationGeneration += 1;
+    }
+    return `${subtitleDocumentId}|${subtitleNavigationGeneration}|${route}`;
+}
 
 function normalizeComparablePartId(value) {
     const raw = String(value ?? "").trim();
@@ -945,13 +957,12 @@ function commitSubtitleRows(rows, options = {}) {
 
 function isDuplicateSubtitleRouteSwitch(bvid, p) {
     const key = `${String(bvid || "").toLowerCase()}|${normalizeComparablePartId(p)}`;
-    const now = Date.now();
-    if (subtitleUiCoordinator.lastRouteSwitchKey === key && now - subtitleUiCoordinator.lastRouteSwitchAt < 1500) {
+    const navigationId = getSubtitleNavigationId();
+    if (subtitleUiCoordinator.lastRouteSwitchNavigationId === navigationId) {
         logSubtitleDiagnostic("route_switch_ignored", { routeKey: key, reason: "duplicate_route_event" });
         return true;
     }
-    subtitleUiCoordinator.lastRouteSwitchKey = key;
-    subtitleUiCoordinator.lastRouteSwitchAt = now;
+    subtitleUiCoordinator.lastRouteSwitchNavigationId = navigationId;
     return false;
 }
 
@@ -1236,6 +1247,7 @@ function doesCcDomMatchLoading(panel) {
 }
 
 function retrySubtitleLoad() {
+    if (flushPendingSubtitleIfReady({ manual: true })) return;
     const bvid = getBvidFromUrl(location.href) || "";
     const p = new URL(location.href).searchParams.get("p") || "";
     beginSubtitleUiCycle(bvid, p);
@@ -1924,6 +1936,7 @@ function setLocalPendingTranscription(value, bvid = "") {
 
 function mergeIncomingTabState(incomingTabState) {
     if (!incomingTabState || typeof incomingTabState !== "object") return;
+    if (incomingTabState.subtitleNavigationId && incomingTabState.subtitleNavigationId !== getSubtitleNavigationId()) return;
     const incomingBvid = normalizeBvidCase(incomingTabState?.activeBvid || "");
     const runningBvid = normalizeBvidCase(appState.asrSession?.bvid || getTranscriptionBvid() || appState.injectBvid || "");
     const keepRunningTranscriptionState = isTranscriptionRunning()
@@ -2048,6 +2061,8 @@ bootstrap();
 
 
 async function bootstrap() {
+    getSubtitleNavigationId();
+    window.navigation?.addEventListener("currententrychange", getSubtitleNavigationId);
     injectScriptBridge();
     scheduleInjectRetry();
     window.addEventListener("message", onInjectMessage, false);
@@ -2108,6 +2123,16 @@ function injectScriptBridge() {
 async function onInjectMessage(event) {
     const msgType = String(event?.data?.type || "");
     if (!msgType.startsWith("BILI_")) return;
+    if (msgType === "BILI_NATIVE_SUBTITLE_PREFERENCE") {
+        if (event.source === window && event.data.enabled === true && appState.videoSubtitleEnabled
+            && normalizeBvidCase(event.data.bvid) === normalizeBvidCase(getBvidFromUrl(location.href))
+            && normalizeComparablePartId(event.data.p) === normalizeComparablePartId(getRoutePartId())) {
+            disableVideoSubtitleTrack();
+            subtitleUiCoordinator.renderedStateSignature = "";
+            renderSubtitleIfNeeded(panelShadowRoot?.getElementById?.("page-CC"), "native_video_subtitle_enabled");
+        }
+        return;
+    }
     if (msgType === "BILI_SUBTITLE_DATA") {
         logSubtitleDiagnostic("source_received", {
             source: "inject",
@@ -2161,7 +2186,8 @@ async function onInjectMessage(event) {
             const normalizedInfo = normalizeIncomingPlayInfo(event.data.info);
             const pageBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
             const infoBvid = normalizeBvidCase(normalizedInfo?._bvid || "");
-            if (normalizedInfo && (!pageBvid || !infoBvid || infoBvid === pageBvid)) {
+            if (normalizedInfo && (!pageBvid || !infoBvid || infoBvid === pageBvid)
+                && normalizeComparablePartId(normalizedInfo._p) === normalizeComparablePartId(getRoutePartId())) {
                 const partCount = Number(normalizedInfo?._partCount || 0);
                 if (partCount > 0) appState.injectPartCount = partCount;
                 acceptConfirmedRouteCid(infoBvid || pageBvid, Number(normalizedInfo?._cid || 0), "playinfo");
@@ -2186,11 +2212,12 @@ async function onInjectMessage(event) {
         return;
     }
     if (msgType === "BILI_ROUTE_SWITCH") {
-        // Notify background to abort ongoing transcription for previous BVID
-        chrome.runtime.sendMessage({ action: "ABORT_TRANSCRIPTION", bvid: getTranscriptionBvid() }).catch(() => {});
         const routeBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
-        const routeP = String(getRoutePartId() || event.data?.p || event.data?.tid || "");
+        const routeP = getRoutePartId();
+        if (normalizeBvidCase(event.data.bvid) !== routeBvid
+            || normalizeComparablePartId(event.data.tid) !== normalizeComparablePartId(routeP)) return;
         if (isDuplicateSubtitleRouteSwitch(routeBvid, routeP)) return;
+        chrome.runtime.sendMessage({ action: "ABORT_TRANSCRIPTION", bvid: getTranscriptionBvid() }).catch(() => {});
         const routeCid = Number(event.data?.cid || getCurrentRouteCid() || 0);
         const preserveReadySubtitle = shouldPreserveReadySubtitleForRoute(routeBvid, routeP, routeCid);
         resetAllState({ preserveReadySubtitle });
@@ -2201,6 +2228,7 @@ async function onInjectMessage(event) {
         appState.injectBvid = routeBvid;
         appState.injectBvidChangedAt = Date.now();
         appState.injectCid = Number.isFinite(routeCid) && routeCid > 0 ? routeCid : 0;
+        appState.injectCidRouteKey = getCurrentSubtitleRouteKey();
         appState.injectPartCount = Number.isFinite(routePartCount) && routePartCount > 0 ? routePartCount : 0;
         appState.tabState = {
             ...(appState.tabState || {}),
@@ -2208,11 +2236,14 @@ async function onInjectMessage(event) {
             activeCid: appState.injectCid,
             activeTid: getRoutePartId() || null,
             activePartCount: appState.injectPartCount,
+            subtitleSource: "",
+            transcriptionProgress: 0,
             updatedAt: Date.now()
         };
         chrome.runtime.sendMessage({
             action: "SET_ACTIVE_PART",
             bvid: routeBvid,
+            navigationId: getSubtitleNavigationId(),
             cid: appState.injectCid,
             tid: getRoutePartId() || null,
             partCount: appState.injectPartCount
@@ -2271,9 +2302,18 @@ async function onInjectMessage(event) {
         });
         return;
     }
+    const requestRouteKey = getCurrentSubtitleRouteKey();
     const payloadP = Number(event.data?.p || event.data?.tid || 0);
     const currentUrlP = Number(getRoutePartId() || 1);
-    if ((!payloadP || !currentUrlP || payloadP === currentUrlP) && cid > 0) {
+    if (payloadP > 0 && currentUrlP > 0 && payloadP !== currentUrlP) {
+        logContent.info("subtitle_direct_render_skipped", {
+            task: "subtitle",
+            bvid,
+            detail: { reason: "payload_p_mismatch", payload_p: payloadP, route_p: currentUrlP }
+        });
+        return;
+    }
+    if (cid > 0) {
         acceptConfirmedRouteCid(bvid || currentUrlBvid, cid, "subtitle_payload");
     }
     const payloadRouteKey = `${String(bvid || currentUrlBvid || "").toLowerCase()}|${String(payloadP || currentUrlP || "")}`;
@@ -2281,8 +2321,10 @@ async function onInjectMessage(event) {
         && (!subtitleUiCoordinator.routeKey || subtitleUiCoordinator.routeKey === payloadRouteKey);
     const pendingPayload = {
         bvid,
+        captureId: String(event.data?.captureId || ""),
         rawBvid: String(getBvidFromUrl(location.href) || event.data?.bvid || "").trim(),
-        cid: Number.isFinite(cid) && cid > 0 ? cid : (appState.injectCid || 0),
+        cid: Number.isFinite(cid) && cid > 0 ? cid : getCurrentRouteCid(),
+        navigationId: getSubtitleNavigationId(),
         tid: getTidFromUrl(location.href),
         title: cleanBilibiliTitle(document.title),
         subtitle: subtitles,
@@ -2356,18 +2398,18 @@ async function onInjectMessage(event) {
             }
         });
     }
-    appState.subtitleCacheSyncPending = true;
+    appState.pendingSubtitle = pendingPayload;
+    const cacheSync = forwardSubtitlePayload(pendingPayload, "inject_message_forwarded");
+    appState.subtitleCacheSyncPending = cacheSync;
     if (["summary", "real"].includes(appState.activePage)) renderContent();
-    await forwardSubtitlePayload(pendingPayload, "inject_message_forwarded");
+    const stored = await cacheSync;
+    if (appState.subtitleCacheSyncPending !== cacheSync) return;
     appState.subtitleCacheSyncPending = false;
-    if (["summary", "real"].includes(appState.activePage)) renderContent();
-    if (!languageSwitch) {
-        applyOfficialSubtitleVariantToLocalCache({
-            bvid,
-            option: { id: "zh", label: "中文", url: pendingPayload.subtitleUrl || "" },
-            rows: subtitles,
-            languageKey: "zh"
-        });
+    if (!stored && pendingPayload.waitingForIdentity) flushPendingSubtitleIfReady();
+    if (getCurrentSubtitleRouteKey() !== requestRouteKey) return;
+    if (!stored) {
+        if (["summary", "real"].includes(appState.activePage)) renderContent();
+        return;
     }
     if (languageSwitch) appState.pendingSubtitleLanguageSwitch = null;
     const currentBvid = normalizeBvidCase(resolveCurrentBvid() || "");
@@ -2402,6 +2444,7 @@ async function onInjectMessage(event) {
         cid: pendingPayload.cid,
         replace: true
     });
+    if (["summary", "real"].includes(appState.activePage)) renderContent();
 }
 
 function renderSummaryStreamOnly() {
@@ -2566,8 +2609,8 @@ function onStorageChanged(changes, areaName) {
             });
         if (nextCache) {
             const previousSubtitleSignature = getSubtitleCacheApplySignature(appState.cache);
-            const nextSubtitleSignature = getSubtitleCacheApplySignature(nextCache);
-            appState.cache = nextCache;
+            appState.cache = preserveCurrentPartSubtitle(nextCache, currentRoute || afterBvid || beforeBvid);
+            const nextSubtitleSignature = getSubtitleCacheApplySignature(appState.cache);
             logPartScopeDiagnostic("storage_cache_accepted", {
                 selectedCid: Number(nextCache?.cid || 0),
                 selectedTid: String(nextCache?.tid || "")
@@ -2601,7 +2644,10 @@ function onStorageChanged(changes, areaName) {
         appState.isStateDirty = true;
     }
     const confirmedRouteCid = getCurrentRouteCid();
-    if (confirmedRouteCid > 0) appState.injectCid = confirmedRouteCid;
+    if (confirmedRouteCid > 0) {
+        appState.injectCid = confirmedRouteCid;
+        appState.injectCidRouteKey = getCurrentSubtitleRouteKey();
+    }
     beginSubtitleObservation(appState.injectBvid || afterBvid || routeBvid);
     flushPendingSubtitleIfReady();
     renderContent();
@@ -4098,9 +4144,16 @@ function bindPanelDelegatedEvents() {
         }
         if (action === "chat-send") {
             logUI.info("ui_chat_send", { tab_id: appState.tabId || null });
-            dismissChatGuide();
-            hideChatGuideNodes(document.getElementById("page-chat"));
             handleSendChat();
+            return;
+        }
+        if (action === "chat-retry") {
+            const messageId = appState.panelErrors?.chat?.retryMessageId;
+            const question = appState.chatPending.find((item) => item.id === `u_${messageId}`);
+            if (question && !appState.chatActiveMessageId) {
+                appState.chatPending = appState.chatPending.filter((item) => item.id !== question.id);
+                handleSendChat(question.content);
+            }
             return;
         }
         if (action === "chat-stop") {
@@ -4108,16 +4161,8 @@ function bindPanelDelegatedEvents() {
             return;
         }
         if (action === "chat-suggest") {
-            const panel = panelShadowRoot ? panelShadowRoot.getElementById("page-chat") : null;
-            const input = panel?.querySelector("#chat-input");
             const text = String(actionNode.dataset.text || "").trim();
-            if (input && text) {
-                input.value = text;
-                input.focus();
-                input.setSelectionRange(input.value.length, input.value.length);
-                dismissChatGuide();
-                hideChatGuideNodes(panel);
-            }
+            if (text) handleSendChat(text);
             return;
         }
         if (action === "logs-refresh") {
@@ -5198,8 +5243,8 @@ function renderCC(panel) {
         ? `<button class="panel-icon-btn cc-language-btn" data-action="cc-language-menu" data-button-tooltip="切换字幕语言" aria-label="切换字幕语言"><img class="icon-default" src="${languageIconSrc}" alt=""><img class="icon-active" src="${languageActiveIconSrc}" alt=""></button>`
         : "";
     const regenBtnHtml = shouldShowRegenerate ? `<button class="panel-icon-btn" data-action="cc-regenerate-transcribe" data-button-tooltip="重新转录" aria-label="重新转录"><img src="${refreshIconSrc}" style="width:16px;height:16px;object-fit:contain;transform:scale(0.9);"></button>` : "";
-    const videoSubtitleBtnHtml = canShowVideoSubtitle
-        ? `<button type="button" class="cc-video-subtitle-btn${appState.videoSubtitleEnabled ? " is-active" : ""}" data-action="cc-toggle-video-subtitle" aria-pressed="${appState.videoSubtitleEnabled ? "true" : "false"}" data-button-tooltip="${appState.videoSubtitleEnabled ? "关闭视频内字幕" : "在视频画面中显示字幕"}">视频字幕</button>`
+    const videoSubtitleBtnHtml = canShowVideoSubtitle || appState.videoSubtitleEnabled
+        ? `<button type="button" class="cc-video-subtitle-btn${appState.videoSubtitleEnabled ? " is-active" : ""}" data-action="cc-toggle-video-subtitle" aria-pressed="${appState.videoSubtitleEnabled ? "true" : "false"}">${appState.videoSubtitleEnabled ? "关闭视频内字幕" : "显示视频内字幕"}</button>`
         : "";
     const searchBoxHtml = `<div class="cc-search-container"><input type="text" id="cc-search-input" class="cc-search-input" placeholder="搜索字幕..." /><button type="button" class="cc-search-clear" data-button-tooltip="清空搜索" aria-label="清空搜索">×</button></div>`;
     const progressBarHtml = '';
@@ -5460,7 +5505,7 @@ function renderChat(panel) {
             <div class="page-header">
                 <h3>聊天</h3>
             </div>
-            ${renderErrorPanel(debugErrorView, "chat-send")}
+            ${renderErrorPanel(debugErrorView, debugErrorView.retryMessageId ? "chat-retry" : "chat-send")}
         `;
         return;
     }
@@ -5633,8 +5678,6 @@ function renderChat(panel) {
         if (event.key !== "Enter" || event.isComposing) return;
         if (event.ctrlKey) return;
         event.preventDefault();
-        dismissChatGuide();
-        hideChatGuideNodes(panel);
         handleSendChat();
     });
     const list = panel.querySelector("#chat-list");
@@ -6232,7 +6275,6 @@ function renderSettings(panel) {
     const mimoTokenPlanRegion = normalizeMimoTokenPlanRegionInput(settings.mimoTokenPlanRegion);
     const mimoTokenPlanRegionMode = normalizeMimoTokenPlanRegionModeInput(settings.mimoTokenPlanRegionMode);
     const mimoTokenPlanRegionSelection = mimoTokenPlanRegionMode === "auto" ? "auto" : mimoTokenPlanRegion;
-    const mimoTokenPlanRegionVisible = providerKey === "mimo" || asrProviderKey === "mimo" ? "" : "settings-hidden";
     const guidedVisible = promptMode === "guided" ? "" : "settings-hidden";
     const customPromptVisible = promptMode === "custom" ? "" : "settings-hidden";
     panel.innerHTML = `
@@ -6290,12 +6332,7 @@ function renderSettings(panel) {
                     <input id="settings-base-url" type="text" value="${escapeHtml(settings.customBaseUrl || "")}" placeholder="示例：https://api.example.com/v1">
                     <button type="button" class="panel-btn ghost" data-action="settings-authorize-custom-origin">授权当前域名</button>
                 </div>
-                <label class="settings-mimo-token-plan-region-field ${mimoTokenPlanRegionVisible}">MiMo Token Plan 区域</label>
-                <select id="settings-mimo-token-plan-region" class="settings-mimo-token-plan-region-field ${mimoTokenPlanRegionVisible}">
-                    <option value="auto" ${mimoTokenPlanRegionSelection === "auto" ? "selected" : ""}>自动（当前：${MIMO_TOKEN_PLAN_REGION_LABELS[mimoTokenPlanRegion]}）</option>
-                    ${Object.entries(MIMO_TOKEN_PLAN_REGION_LABELS).map(([value, label]) => `<option value="${value}" ${mimoTokenPlanRegionSelection === value ? "selected" : ""}>固定为${label}</option>`).join("")}
-                </select>
-                <div class="settings-model-hint settings-mimo-token-plan-region-field ${mimoTokenPlanRegionVisible}">自动模式默认从中国大陆开始，鉴权或区域不匹配时尝试其他区域并记住成功结果；普通 sk- 密钥不受影响。</div>
+                <span data-mimo-region-slot="main" hidden></span>
                 <div class="settings-group-title" id="settings-asr-section">ASR（音频识别）模型配置</div>
                 <label>ASR Provider</label>
                 <div class="settings-provider-row">
@@ -6342,6 +6379,15 @@ function renderSettings(panel) {
                     ${renderSecretInput("settings-mimo-api-key", settings.mimoApiKey || "", "示例：sk-xxxxx / tp-xxxxx")}
                     <label>ASR 模型</label>
                     <input id="settings-mimo-asr-model" type="text" value="${DEFAULT_MIMO_ASR_MODEL}" readonly>
+                    <span data-mimo-region-slot="asr" hidden></span>
+                    <div data-mimo-region-field class="settings-asr-provider-fields settings-hidden">
+                        <label for="settings-mimo-token-plan-region">MiMo Token Plan 区域</label>
+                        <select id="settings-mimo-token-plan-region">
+                            <option value="auto" ${mimoTokenPlanRegionSelection === "auto" ? "selected" : ""}>自动（当前：${MIMO_TOKEN_PLAN_REGION_LABELS[mimoTokenPlanRegion]}）</option>
+                            ${Object.entries(MIMO_TOKEN_PLAN_REGION_LABELS).map(([value, label]) => `<option value="${value}" ${mimoTokenPlanRegionSelection === value ? "selected" : ""}>固定为${label}</option>`).join("")}
+                        </select>
+                        <div class="settings-model-hint">自动模式默认从中国大陆开始，鉴权或区域不匹配时尝试其他区域并记住成功结果；普通 sk- 密钥不受影响。</div>
+                    </div>
                 </div>
                 <div class="settings-group-title">个性化</div>
                 <label>修改模式</label>
@@ -7347,7 +7393,15 @@ function bindSegmentPromptDebugControls(panel) {
             renderContent();
             try {
                 const response = await chrome.runtime.sendMessage({ action: "TEST_MODELSCOPE_RESPONSE_HEADERS" });
-                if (!response?.ok) throw new Error(response?.error || "响应头测试失败");
+                if (!response?.ok) {
+                    appState.modelScopeHeaderTest = {
+                        status: "error",
+                        result: null,
+                        error: notifyMappedError(response, "响应头测试失败")?.message || response?.error || "响应头测试失败"
+                    };
+                    renderContent();
+                    return;
+                }
                 appState.modelScopeHeaderTest = { status: "success", result: response.result || {}, error: "" };
                 showToast("ModelScope 响应头读取完成");
             } catch (error) {
@@ -7574,12 +7628,27 @@ function getMissingSubtitleTaskMessage(tasks = []) {
 async function runTasks(tasks, options = {}) {
     if (hasLocalPendingTasks(tasks)) return;
     const currentBvid = resolveCurrentBvid();
-    const subtitleState = needsSubtitleForTasks(tasks) ? getCurrentSubtitleDependencyState() : null;
+    const navigationId = getSubtitleNavigationId();
+    const requestRouteKey = getCurrentSubtitleRouteKey();
+    const isRequestRouteCurrent = () => getSubtitleNavigationId() === navigationId;
+    const requiresSubtitle = needsSubtitleForTasks(tasks);
+    const waitUntil = Date.now() + 4000;
+    while (requiresSubtitle && (appState.subtitleCacheSyncPending || appState.pendingSubtitle?.waitingForIdentity)
+        && !hasUsableSubtitleCache(appState.cache, currentBvid) && Date.now() < waitUntil) {
+        await sleep(100);
+        if (!isRequestRouteCurrent() || hasLocalPendingTasks(tasks)) return;
+    }
+    if (requiresSubtitle && (appState.pendingSubtitle || appState.subtitleCacheSyncPending)
+        && !hasUsableSubtitleCache(appState.cache, currentBvid)) {
+        showToast("字幕已抓取，暂未就绪，请稍候后重试");
+        return;
+    }
+    const subtitleState = requiresSubtitle ? getCurrentSubtitleDependencyState() : null;
     if (subtitleState?.status === "pending") {
         showToast(subtitleState.detail || "正在读取字幕，请稍候...");
         return;
     }
-    if (needsSubtitleForTasks(tasks) && isTranscriptionRunning()) {
+    if (requiresSubtitle && isTranscriptionRunning() && !hasUsableSubtitleCache(appState.cache, currentBvid)) {
         logContent.info("task_start_deferred", {
             task: tasks.join(","),
             bvid: currentBvid,
@@ -7591,11 +7660,12 @@ async function runTasks(tasks, options = {}) {
     setLocalPendingTasks(tasks, true);
     renderContent();
     // Check for subtitle existence before running summary or segments
-    if (!canRunTasksWithCache(tasks, resolveCurrentBvid(), appState.cache)) {
+    if (requiresSubtitle && !hasUsableSubtitleCache(appState.cache, currentBvid)) {
         const currentBvid = resolveCurrentBvid();
         if (needsSubtitleForTasks(tasks) && currentBvid) {
             const synced = await syncCacheFromBackgroundWithRetry(currentBvid, 3, 120, { skipCloud: false });
-            if (synced && canRunTasksWithCache(tasks, currentBvid, appState.cache)) {
+            if (!isRequestRouteCurrent()) return;
+            if (synced && hasUsableSubtitleCache(appState.cache, currentBvid)) {
                 setLocalPendingTasks(tasks, false);
                 return runTasks(tasks, options);
             }
@@ -7616,9 +7686,12 @@ async function runTasks(tasks, options = {}) {
     }
 
     const taskId = buildTasksProgressTaskId(tasks);
-    const requestRouteKey = getCurrentRouteVideoKey();
-    const isRequestRouteCurrent = () => !requestRouteKey || getCurrentRouteVideoKey() === requestRouteKey;
     try {
+        const taskCid = resolveCid() || getVerifiedSubtitleCidForCurrentRoute(currentBvid);
+        if (requiresSubtitle && !(taskCid > 0)) {
+            showToast("正在确认当前分 P，请稍后再试");
+            return;
+        }
         appState.visibleProgressCompletedTaskIds.delete(taskId);
         tasks.forEach((t) => appState.sessionGeneratedTasks.add(t));
         tasks.forEach((t) => {
@@ -7629,10 +7702,11 @@ async function runTasks(tasks, options = {}) {
         const durationMeta = resolveVideoDurationMeta();
         const taskContext = {
             ...(durationMeta ? { videoDuration: durationMeta } : {}),
-            cid: resolveCid(),
+            ...((options && typeof options === "object" && options.taskContext) ? options.taskContext : {}),
+            cid: taskCid,
             tid: getTidFromUrl(location.href),
             partCount: getCurrentRoutePartCount(),
-            ...((options && typeof options === "object" && options.taskContext) ? options.taskContext : {})
+            navigationId
         };
         const runtimeAction = String(options?.overrideAction || "RUN_TASKS");
         logPartScopeDiagnostic("task_request_identity", {
@@ -7713,16 +7787,18 @@ async function runTasks(tasks, options = {}) {
     }
 }
 
-async function handleSendChat() {
+async function handleSendChat(providedText = "") {
+    if (appState.chatActiveMessageId) return;
     const panel = panelShadowRoot ? panelShadowRoot.getElementById("page-chat") : null;
     const input = panel?.querySelector("#chat-input");
-    const text = String(input?.value || "").trim();
+    const text = String(providedText || input?.value || "").trim();
     if (!text) return;
+    dismissChatGuide();
     const messageId = createChatMessageId();
     const progressTaskId = buildChatProgressTaskId(messageId);
     clearPanelError("chat");
     
-    input.value = "";
+    if (input) input.value = "";
     appState.chatAutoScrollPausedUntil = 0;
     appState.chatStreamingId = `a_${messageId}`;
     appState.chatActiveMessageId = messageId;
@@ -7957,10 +8033,13 @@ function onChatStreamMessage(message) {
     }
     if (type === "error") {
         const errorInput = toErrorInput(message, "请求失败");
-        const view = mapErrorToView ? mapErrorToView(errorInput, "请求失败") : null;
+        const view = mapErrorToView ? mapErrorToView(errorInput, "请求失败", {
+            provider: appState.settings?.provider || ""
+        }) : null;
         const error = view?.message || String(message?.error || message?.message || "请求失败");
         if (view?.presentation !== "toast") {
-            setPanelError("chat", errorInput, "请求失败");
+            const panelError = setPanelError("chat", errorInput, "请求失败");
+            if (panelError) panelError.retryMessageId = messageId;
             appState.chatPending = (appState.chatPending || []).filter((item) => item.id !== assistantId);
             appState.chatStreamingId = "";
             appState.chatActiveMessageId = "";
@@ -8353,6 +8432,7 @@ function applyCacheSubtitleState(cache, targetBvid = "") {
     const target = normalizeBvidCase(targetBvid || cache?.bvid || resolveCurrentBvid() || "");
     if (!target || !cache || normalizeBvidCase(cache?.bvid || "") !== target) return;
     if (!isCacheForCurrentRouteVideo(cache, target)) return;
+    const routePart = getRoutePartId();
     const rowsMeta = getSubtitleDiagnosticRowsMeta(cache?.rawSubtitle || cache?.processedSubtitle);
     const applySignature = [
         target,
@@ -8376,7 +8456,7 @@ function applyCacheSubtitleState(cache, targetBvid = "") {
     subtitleUiCoordinator.lastCacheApplySignature = applySignature;
     if (hasUsableSubtitleCache(cache, target)) {
         if (subtitleUiCoordinator.displaySource !== "inject") {
-            markSubtitleUiReady("cache", target, cache?.tid || getRoutePartId());
+            markSubtitleUiReady("cache", target, routePart);
         } else {
             logSubtitleDiagnostic("ui_phase_unchanged", {
                 phase: "ready",
@@ -8391,7 +8471,7 @@ function applyCacheSubtitleState(cache, targetBvid = "") {
         commitSubtitleRows(getRawSubtitleRowsFromCache(cache), {
             source: replaceCurrentRows ? (subtitleUiCoordinator.displaySource === "language_switch" ? "language_switch" : "asr_cache") : "cache",
             bvid: target,
-            p: cache?.tid || getRoutePartId(),
+            p: routePart,
             cid: Number(cache?.cid || 0),
             replace: replaceCurrentRows
         });
@@ -8401,8 +8481,8 @@ function applyCacheSubtitleState(cache, targetBvid = "") {
         ...(appState.tabState || {}),
         activeBvid: target,
         activeCid: Number(cache?.cid || appState.tabState?.activeCid || 0),
-        activeTid: cache?.tid || appState.tabState?.activeTid || null,
-        subtitleSource: subtitleSource || appState.tabState?.subtitleSource || "",
+        activeTid: routePart || null,
+        subtitleSource,
         transcriptionProgress: isAsrSubtitleSourceValue(subtitleSource)
             ? 100
             : Number(appState.tabState?.transcriptionProgress || 0)
@@ -8414,9 +8494,10 @@ function applyCacheSubtitleState(cache, targetBvid = "") {
 
 function startCloudReadForCurrentVideo(options = {}) {
     const target = normalizeBvidCase(options?.bvid || resolveCurrentBvid() || "");
+    const navigationId = getSubtitleNavigationId();
     const cid = getCurrentRouteCid();
     const partCount = getCurrentRoutePartCount();
-    const allowPendingSinglePartCid = !(cid > 0) && !getRoutePartId() && partCount === 1;
+    const allowPendingSinglePartCid = !(cid > 0) && Number(getRoutePartId() || 1) === 1 && partCount === 1;
     if (!target || (!(cid > 0) && !allowPendingSinglePartCid)) return;
     const silent = options?.silent !== false;
     const nextRequestId = Number(appState.cloudReadState?.requestId || 0) + 1;
@@ -8431,6 +8512,7 @@ function startCloudReadForCurrentVideo(options = {}) {
     });
     request
         .then((res) => {
+            if (getSubtitleNavigationId() !== navigationId) return;
             if (normalizeBvidCase(appState.cloudReadState?.bvid || "") !== target) return;
             if (Number(appState.cloudReadState?.requestId || 0) !== nextRequestId) return;
             if (!res?.ok) {
@@ -8442,14 +8524,15 @@ function startCloudReadForCurrentVideo(options = {}) {
             const cache = res?.cache || null;
             const cacheUpdated = !!(cache && normalizeBvidCase(cache?.bvid || "") === target && isCacheForCurrentRouteVideo(cache, target));
             if (cache && normalizeBvidCase(cache?.bvid || "") === target && isCacheForCurrentRouteVideo(cache, target)) {
-                appState.cache = cache;
-                applyCacheSubtitleState(cache, target);
+                appState.cache = preserveCurrentPartSubtitle(cache, target);
+                applyCacheSubtitleState(appState.cache, target);
             }
-            if (res?.tabState) appState.tabState = res.tabState;
+            if (res?.tabState) mergeIncomingTabState(res.tabState);
             appState.cloudReadState = createCloudReadState(target, "success", nextRequestId);
             if (cacheUpdated || !silent || ["CC", "summary", "chat", "real"].includes(appState.activePage)) renderContent();
         })
         .catch((error) => {
+            if (getSubtitleNavigationId() !== navigationId) return;
             if (normalizeBvidCase(appState.cloudReadState?.bvid || "") !== target) return;
             if (Number(appState.cloudReadState?.requestId || 0) !== nextRequestId) return;
             appState.cloudReadState = createCloudReadState(target, "failed", nextRequestId);
@@ -8554,7 +8637,6 @@ function updateSettingsProviderHint(panel) {
     const providerModelSelect = panel?.querySelector("#settings-provider-model");
     const providerCustomModelInput = panel?.querySelector("#settings-provider-custom-model");
     const openRouterFreeHint = panel?.querySelector("#settings-openrouter-free-hint");
-    const mimoRegionFields = panel?.querySelectorAll(".settings-mimo-token-plan-region-field") || [];
     const customBase = String(panel?.querySelector("#settings-base-url")?.value || "").trim();
     const isCustom = key === "custom";
     const hasProviderModelSelect = !isCustom && getProviderModelOptions(key).length > 0;
@@ -8570,7 +8652,7 @@ function updateSettingsProviderHint(panel) {
     if (openRouterFreeHint) {
         openRouterFreeHint.classList.toggle("settings-hidden", !(key === "openrouter" && currentModel === "openrouter/free"));
     }
-    mimoRegionFields.forEach((node) => node.classList.toggle("settings-hidden", key !== "mimo" && String(panel?.querySelector("#settings-asr-provider")?.value || "") !== "mimo"));
+    placeMimoRegionField(panel, { provider: key, asrProvider: panel?.querySelector("#settings-asr-provider")?.value });
     if (urlNode) {
         urlNode.textContent = isCustom ? (customBase || "请填写自定义 Base URL") : (provider.baseUrl || "-");
     }
@@ -8613,9 +8695,7 @@ function updateSettingsAsrProviderHint(panel) {
     const mainProviderKey = panel?.querySelector("#settings-provider-select .custom-option.selected")?.dataset.value
         || appState.settings?.provider
         || "modelscope";
-    panel?.querySelectorAll(".settings-mimo-token-plan-region-field").forEach((node) => {
-        node.classList.toggle("settings-hidden", key !== "mimo" && mainProviderKey !== "mimo");
-    });
+    placeMimoRegionField(panel, { provider: mainProviderKey, asrProvider: key });
 }
 
 async function authorizeCustomOriginFromPanel() {
@@ -9348,20 +9428,30 @@ function syncVideoSubtitleTrack(cues) {
 }
 
 function toggleVideoSubtitleTrack() {
+    if (appState.videoSubtitleEnabled) {
+        disableVideoSubtitleTrack();
+        subtitleUiCoordinator.renderedStateSignature = "";
+        renderSubtitleIfNeeded(panelShadowRoot?.getElementById?.("page-CC"), "video_subtitle_toggle");
+        return;
+    }
     const source = String(appState.cache?.subtitleSource || appState.tabState?.subtitleSource || "").toLowerCase();
     const rows = getCurrentSubtitleStateRows();
     const cues = (source === "groq" || source === "whisper" || source === "custom_asr") ? buildPlaybackSubtitleCues(rows) : [];
     if (!cues.length) {
         disableVideoSubtitleTrack();
         showToast("当前转录缺少可用时间戳，暂不能显示到视频中");
-    } else if (!appState.videoSubtitleEnabled) {
+    } else {
         appState.videoSubtitleEnabled = true;
         if (!syncVideoSubtitleTrack(cues)) {
             appState.videoSubtitleEnabled = false;
             showToast("未找到可用的视频播放器");
+        } else {
+            window.postMessage({
+                type: "BILI_USE_PLUGIN_SUBTITLE_OVERLAY",
+                bvid: getBvidFromUrl(location.href),
+                p: getRoutePartId() || 1
+            }, "*");
         }
-    } else {
-        disableVideoSubtitleTrack();
     }
     subtitleUiCoordinator.renderedStateSignature = "";
     renderSubtitleIfNeeded(panelShadowRoot?.getElementById?.("page-CC"), "video_subtitle_toggle");
@@ -9730,7 +9820,9 @@ function hasNativeCCSubtitleDom() {
 }
 
 async function startTranscriptionFromCapsule() {
+    const navigationId = getSubtitleNavigationId();
     const asrKeyRequirement = await refreshAsrSettingsFromBackground();
+    if (navigationId !== getSubtitleNavigationId()) return;
     if (asrKeyRequirement.missing) {
         showToast(`请先填写${asrKeyRequirement.providerName}的API Key，再开始转录`);
         return;
@@ -9784,6 +9876,7 @@ async function startTranscriptionFromCapsule() {
         return;
     }
     const confirmedCid = await waitForConfirmedRouteCid(bvid);
+    if (navigationId !== getSubtitleNavigationId()) return;
     if (!(confirmedCid > 0)) {
         logContent.warn("asr_start_blocked", {
             task: "asr",
@@ -9849,6 +9942,7 @@ async function startTranscriptionFromCapsule() {
     if (!hasUsableSubtitleCache(appState.cache, bvid)) {
         appState.cloudReadState = createCloudReadState(bvid, "idle", Number(appState.cloudReadState?.requestId || 0) + 1);
         const synced = await syncCacheFromBackgroundWithRetry(bvid, 2, 150, { skipCloud: false });
+        if (navigationId !== getSubtitleNavigationId()) return;
         if (synced && hasUsableSubtitleCache(appState.cache, bvid)) {
             finishWithExistingSubtitle("已读取已有字幕");
             return;
@@ -9887,6 +9981,7 @@ async function startTranscriptionFromCapsule() {
     renderSubtitleTimelinePanel(document.getElementById("panel-body"));
     try {
         const freshPlayInfo = await ensureAsrPlayInfoForBvid(bvid, confirmedCid).catch(() => null);
+        if (navigationId !== getSubtitleNavigationId()) return;
         if (!hasUsablePlayInfoForBvid(freshPlayInfo, bvid)) {
             throw { code: "ASR_PLAYINFO_NOT_FRESH", message: "当前视频信息还没刷新完成，请稍等 1-2 秒后重试" };
         }
@@ -9896,6 +9991,7 @@ async function startTranscriptionFromCapsule() {
             force: true,
             skipCloud: false
         });
+        if (navigationId !== getSubtitleNavigationId()) return;
         if (lateSynced && finishWithExistingSubtitle("已读取已有字幕")) return;
         const audioUrl = freshPlayInfo?.audio?.[0]?.url || "";
         logContent.info("asr_audio_payload_selected", {
@@ -9916,10 +10012,12 @@ async function startTranscriptionFromCapsule() {
             payload: {
                 ...confirmedMeta,
                 cid: confirmedCid,
+                navigationId,
                 audioUrl,
                 asrRunId
             }
         });
+        if (navigationId !== getSubtitleNavigationId()) return;
         appState.asrRequestDispatched = false;
         if (!res?.ok) {
             throw {
@@ -9931,6 +10029,7 @@ async function startTranscriptionFromCapsule() {
             };
         }
     } catch (error) {
+        if (navigationId !== getSubtitleNavigationId()) return;
         appState.asrRequestDispatched = false;
         if (finishWithExistingSubtitle("已读取已有字幕")) return;
         clearAsrSession();
@@ -9961,27 +10060,24 @@ async function startTranscriptionFromCapsule() {
 }
 
 async function handleRegenerateGroqSubtitle() {
+    const navigationId = getSubtitleNavigationId();
+    if (appState.regeneratingSubtitle === navigationId) return;
     const currentBvid = normalizeBvidCase(resolveCurrentBvid() || "");
     const injectBvid = normalizeBvidCase(appState.injectBvid || "");
     if (!currentBvid || !injectBvid || currentBvid !== injectBvid) {
         showToast("当前视频状态已变化，请稍后重试");
         return;
     }
-    const subtitleSource = String(appState.tabState?.subtitleSource || "");
+    const subtitleSource = String(appState.cache?.subtitleSource || appState.tabState?.subtitleSource || "");
     if (!(subtitleSource === "groq" || subtitleSource === "whisper" || subtitleSource === "siliconflow" || subtitleSource === "funasr" || subtitleSource === "mimo" || subtitleSource === "custom_asr")) return;
     const confirmedCid = await waitForConfirmedRouteCid(injectBvid);
+    if (navigationId !== getSubtitleNavigationId() || appState.regeneratingSubtitle === navigationId) return;
     if (!(confirmedCid > 0)) {
         showToast("正在确认当前分 P，请稍后再试");
         return;
     }
     appState.subtitleTimeline = [];
-    appState.cache = {
-        ...(appState.cache || {}),
-        rawSubtitle: [],
-        processedSubtitle: [],
-        rawHash: "",
-        processedHash: ""
-    };
+    appState.regeneratingSubtitle = navigationId;
 
     appState.progressTaskId = "";
     appState.progressLastPercent = 0;
@@ -9995,12 +10091,13 @@ async function handleRegenerateGroqSubtitle() {
     const payload = {
         bvid: injectBvid,
         cid: confirmedCid,
+        navigationId,
         tid: appState.tabState?.activeTid || getTidFromUrl(location.href),
         title: cleanBilibiliTitle(document.title)
     };
     try {
-        await chrome.runtime.sendMessage({ action: "CLEAR_SUBTITLE_CACHE", bvid: injectBvid, cid: confirmedCid, tid: payload.tid });
         const freshPlayInfo = await ensureAsrPlayInfoForBvid(injectBvid, confirmedCid).catch(() => null);
+        if (navigationId !== getSubtitleNavigationId()) return;
         if (!hasUsablePlayInfoForBvid(freshPlayInfo, injectBvid)) {
             throw { code: "ASR_PLAYINFO_NOT_FRESH", message: "当前视频信息还没刷新完成，请稍等 1-2 秒后重试" };
         }
@@ -10038,7 +10135,17 @@ async function handleRegenerateGroqSubtitle() {
                 __backgroundReported: true
             };
         }
+        if (navigationId !== getSubtitleNavigationId()) return;
+        await syncCacheFromBackground(injectBvid, { preserveCacheOnMiss: true, force: true, skipCloud: true });
+        if (navigationId !== getSubtitleNavigationId()) return;
+        clearAsrSession();
+        resetTranscriptionState({ phase: "done", progress: 100 });
+        appState.transcriptionCapsuleVisible = false;
+        appState.transcriptionCapsuleMeta = null;
+        updateProgress(100, `transcribe:${injectBvid}`);
+        renderContent();
     } catch (error) {
+        if (navigationId !== getSubtitleNavigationId()) return;
         if (appState.tabState && typeof appState.tabState === "object") {
             appState.tabState = {
                 ...appState.tabState,
@@ -10052,6 +10159,8 @@ async function handleRegenerateGroqSubtitle() {
         }
         notifyMappedError(error, error.message || "重新生成失败");
         renderContent();
+    } finally {
+        if (appState.regeneratingSubtitle === navigationId) appState.regeneratingSubtitle = "";
     }
 }
 
@@ -10386,10 +10495,12 @@ async function saveOfficialSubtitleRows(option, rows, cached = null) {
     const bvid = normalizeBvidCase(resolveCurrentBvid() || "");
     if (!bvid) throw new Error("未获取到当前视频");
     const languageKey = normalizeSubtitleLanguageKey(option) || getSubtitleOptionId(option) || "default";
+    const navigationId = getSubtitleNavigationId();
     const res = await chrome.runtime.sendMessage({
         action: "SUBTITLE_CAPTURED",
         payload: {
             bvid,
+            navigationId,
             cid: resolveCid(),
             tid: getTidFromUrl(location.href),
             title: cleanBilibiliTitle(document.title),
@@ -10401,7 +10512,8 @@ async function saveOfficialSubtitleRows(option, rows, cached = null) {
             clearDerived: true
         }
     });
-    if (!res?.ok) throw new Error(res?.error || "切换字幕失败");
+    if (!res?.ok || res.status !== "stored") throw new Error(res?.message || res?.error || "字幕已抓取，暂未就绪");
+    if (getSubtitleNavigationId() !== navigationId) return;
     applyOfficialSubtitleVariantToLocalCache({
         bvid,
         option,
@@ -10701,12 +10813,14 @@ function getCurrentRouteCid() {
     const tabStateTid = normalizeComparablePartId(appState.tabState?.activeTid);
     const playInfoBvid = normalizeBvidCase(appState.playInfo?._bvid || "");
     const candidates = [];
-    if (!routeBvid || !injectBvid || routeBvid === injectBvid) candidates.push(appState.injectCid);
+    if ((!routeBvid || routeBvid === injectBvid)
+        && appState.injectCidRouteKey === getCurrentSubtitleRouteKey()) candidates.push(appState.injectCid);
     if ((!routeBvid || (tabStateBvid && routeBvid === tabStateBvid))
         && routeTid === tabStateTid) {
         candidates.push(appState.tabState?.activeCid);
     }
-    if ((!routeBvid || (playInfoBvid && routeBvid === playInfoBvid))) candidates.push(appState.playInfo?._cid);
+    if ((!routeBvid || (playInfoBvid && routeBvid === playInfoBvid))
+        && routeTid === normalizeComparablePartId(appState.playInfo?._p)) candidates.push(appState.playInfo?._cid);
     for (const value of candidates) {
         const cid = Number(value || 0);
         if (Number.isFinite(cid) && cid > 0) return cid;
@@ -10738,6 +10852,7 @@ function acceptConfirmedRouteCid(bvid, cid, source = "unknown") {
     const previousCid = getCurrentRouteCid();
     appState.injectBvid = routeBvid;
     appState.injectCid = confirmedCid;
+    appState.injectCidRouteKey = getCurrentSubtitleRouteKey();
     appState.tabState = {
         ...(appState.tabState || {}),
         activeBvid: routeBvid,
@@ -10749,6 +10864,7 @@ function acceptConfirmedRouteCid(bvid, cid, source = "unknown") {
     chrome.runtime.sendMessage({
         action: "SET_ACTIVE_PART",
         bvid: routeBvid,
+        navigationId: getSubtitleNavigationId(),
         cid: confirmedCid,
         tid: getRoutePartId() || null,
         partCount: getCurrentRoutePartCount()
@@ -10766,35 +10882,20 @@ function acceptConfirmedRouteCid(bvid, cid, source = "unknown") {
             skipCloud: true
         }).catch(() => {});
     }
+    flushPendingSubtitleIfReady();
     return true;
 }
 
 function isCacheForCurrentRouteVideo(cache, targetBvid = "") {
-    if (!cache) return false;
     const target = normalizeBvidCase(targetBvid || resolveCurrentBvid() || "");
-    const cacheBvid = normalizeBvidCase(cache?.bvid || "");
-    if (target && cacheBvid && target !== cacheBvid) return false;
-
     const routeBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
-    const routeTid = getRoutePartId();
-    const routeCid = getCurrentRouteCid() || getVerifiedSubtitleCidForCurrentRoute(target);
-    const cacheCid = Number(cache?.cid || 0);
-    const confirmedPartCount = getCurrentRoutePartCount() || Math.max(0, Math.floor(Number(cache?.partCount || 0)));
-    if (routeBvid && cacheBvid && routeBvid !== cacheBvid) return false;
-    if (!(cacheCid > 0)) {
-        return !routeTid
-            && confirmedPartCount === 1
-            && cache?.pendingSinglePart === true;
-    }
-    if (!(routeCid > 0)) {
-        const isConfirmedSinglePartVideo = !routeTid && confirmedPartCount === 1;
-        return isConfirmedSinglePartVideo;
-    }
-    if (routeCid !== cacheCid) return false;
-    if (!routeTid) return true;
-
-    const cacheTid = String(cache?.tid || "").trim();
-    return normalizeComparablePartId(cacheTid) === normalizeComparablePartId(routeTid);
+    if (routeBvid && target && routeBvid !== target) return false;
+    return globalThis.BilitatoPartCache.matchesPart(cache, {
+        bvid: routeBvid || target,
+        cid: getCurrentRouteCid() || getVerifiedSubtitleCidForCurrentRoute(target),
+        tid: getRoutePartId(),
+        partCount: getCurrentRoutePartCount()
+    });
 }
 
 function selectCacheDirectoryPart(cache, targetBvid = "", targetCid = 0) {
@@ -10805,26 +10906,28 @@ function selectCacheDirectoryPart(cache, targetBvid = "", targetCid = 0) {
     const pendingPartKey = `${bvid.toLowerCase()}::single-pending`;
     const pendingPart = cache.parts && typeof cache.parts === "object" ? cache.parts[pendingPartKey] : null;
     const confirmedPartCount = getCurrentRoutePartCount() || Math.max(0, Math.floor(Number(cache?.partCount || pendingPart?.partCount || 0)));
-    const allowPendingSinglePart = !getRoutePartId() && confirmedPartCount === 1;
+    const allowPendingSinglePart = Number(getRoutePartId() || 1) === 1 && confirmedPartCount === 1;
     if (!(cid > 0)) {
         if (allowPendingSinglePart && pendingPart && typeof pendingPart === "object") {
-            return { ...cache, ...pendingPart, parts: cache.parts, subtitleVariants: cache.subtitleVariants };
+            return globalThis.BilitatoPartCache.mergePart(cache, pendingPart);
         }
         const cachedCid = Number(cache?.cid || 0);
         const cachedPartKey = `${bvid.toLowerCase()}::${cachedCid}`;
         const cachedPart = cache.parts && typeof cache.parts === "object" ? cache.parts[cachedPartKey] : null;
         if (allowPendingSinglePart && cachedCid > 0 && cachedPart && typeof cachedPart === "object") {
-            return { ...cache, ...cachedPart, parts: cache.parts, subtitleVariants: cache.subtitleVariants };
+            return globalThis.BilitatoPartCache.mergePart(cache, cachedPart);
         }
         return null;
     }
     const partKey = `${bvid.toLowerCase()}::${cid}`;
     const part = cache.parts && typeof cache.parts === "object" ? cache.parts[partKey] : null;
     if (part && typeof part === "object") {
-        return { ...cache, ...part, parts: cache.parts, subtitleVariants: cache.subtitleVariants };
+        return globalThis.BilitatoPartCache.mergePart(cache, part);
     }
-    if (allowPendingSinglePart && pendingPart && typeof pendingPart === "object") {
-        return { ...cache, ...pendingPart, parts: cache.parts, subtitleVariants: cache.subtitleVariants };
+    if (Number(cache.cid || 0) === cid && hasSubtitleInCache(cache)) return cache;
+    if (allowPendingSinglePart && pendingPart && typeof pendingPart === "object"
+        && !(Number(cache.cid || 0) > 0) && !Object.values(cache.parts).some((entry) => Number(entry?.cid || 0) > 0)) {
+        return globalThis.BilitatoPartCache.mergePart(cache, { ...pendingPart, cid });
     }
     return null;
 }
@@ -11395,6 +11498,8 @@ function startRouteWatcher() {
             activeCid: 0,
             activeTid: routeP || null,
             activePartCount: 0,
+            subtitleSource: "",
+            transcriptionProgress: 0,
             updatedAt: Date.now(),
             taskStatus: {
                 ...(appState.tabState?.taskStatus || {}),
@@ -11412,6 +11517,7 @@ function startRouteWatcher() {
         chrome.runtime.sendMessage({
             action: "SET_ACTIVE_PART",
             bvid: current,
+            navigationId: getSubtitleNavigationId(),
             cid: 0,
             tid: routeP || null,
             partCount: 0
@@ -11466,16 +11572,20 @@ async function requestFromInject(timeoutMs = 500) {
 async function waitForConfirmedRouteCid(targetBvid, timeoutMs = 7000) {
     const expectedBvid = normalizeBvidCase(targetBvid || "");
     if (!expectedBvid) return 0;
+    const navigationId = getSubtitleNavigationId();
+    const expectedPart = normalizeComparablePartId(getRoutePartId());
     const deadline = Date.now() + Math.max(500, Number(timeoutMs || 0));
     while (Date.now() < deadline) {
         const routeBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
-        if (routeBvid !== expectedBvid) return 0;
+        if (routeBvid !== expectedBvid || navigationId !== getSubtitleNavigationId()) return 0;
         const currentCid = getCurrentRouteCid();
         if (currentCid > 0) return currentCid;
         const incoming = normalizeIncomingPlayInfo(await requestFromInject(500));
+        if (navigationId !== getSubtitleNavigationId()) return 0;
         const incomingBvid = normalizeBvidCase(incoming?._bvid || "");
         const incomingCid = Number(incoming?._cid || 0);
-        if (incoming && incomingBvid === expectedBvid && incomingCid > 0) {
+        if (incoming && incomingBvid === expectedBvid && incomingCid > 0
+            && normalizeComparablePartId(incoming._p) === expectedPart) {
             acceptConfirmedRouteCid(expectedBvid, incomingCid, "asr_cid_wait");
             appState.playInfo = incoming;
             appState.playInfoUpdatedAt = Date.now();
@@ -11491,6 +11601,7 @@ async function waitForAlignedPlayInfo(targetBvid, targetCid = 0) {
     const expectedBvid = normalizeBvidCase(targetBvid || "");
     const expectedCid = Number(targetCid || 0);
     if (!expectedBvid) return null;
+    const navigationId = getSubtitleNavigationId();
     logContent.info("playinfo_received", { source: "route_wait_start", bvid: expectedBvid });
 
     const freshData = await new Promise((resolve) => {
@@ -11508,6 +11619,7 @@ async function waitForAlignedPlayInfo(targetBvid, targetCid = 0) {
             window.postMessage({ type: "GET_PLAY_INFO" }, "*");
         });
 
+    if (navigationId !== getSubtitleNavigationId()) return null;
     if (freshData && normalizeBvidCase(getBvidFromUrl(location.href) || "") === expectedBvid) {
         appState.playInfo = freshData;
         appState.playInfoUpdatedAt = Date.now();
@@ -11582,12 +11694,17 @@ function scheduleTranscriptionAvailabilityCheck(source) {
 async function forwardSubtitlePayload(payload, source) {
     const bvid = String(payload?.bvid || "").trim();
     const cid = Number(payload?.cid || 0);
-    if (!bvid) return;
+    if (!bvid) return false;
+    const routeKey = getCurrentSubtitleRouteKey();
+    const navigationId = payload.navigationId || getSubtitleNavigationId();
+    const isCurrent = () => getSubtitleNavigationId() === navigationId;
+    if (!isCurrent()) return false;
     logSubtitleDiagnostic("source_forwarded", {
         source: source || "forwardSubtitlePayload",
         bvid,
         p: String(payload?.p || payload?.tid || ""),
         cid,
+        navigationId,
         subtitleUrl: String(payload?.subtitleUrl || ""),
         ...getSubtitleDiagnosticRowsMeta(payload?.subtitle)
     });
@@ -11597,22 +11714,48 @@ async function forwardSubtitlePayload(payload, source) {
         appState.injectBvidChangedAt = Date.now();
         startSubtitleCheckTimer();
     }
-    appState.injectCid = Number.isFinite(cid) && cid > 0 ? cid : appState.injectCid;
+    if (cid > 0) {
+        appState.injectCid = cid;
+        appState.injectCidRouteKey = routeKey;
+    }
     try {
-        const res = await chrome.runtime.sendMessage({
+        const message = {
             action: "SUBTITLE_CAPTURED",
             payload: {
                 ...payload,
                 bvid,
-                cid: appState.injectCid || 0,
-                tid: String(payload?.tid || payload?.p || getRoutePartId() || ""),
+                navigationId,
+                cid: cid || getCurrentRouteCid(),
+                tid: String(payload?.tid || getRoutePartId() || ""),
                 partCount: Math.max(0, Number(payload?.partCount || getCurrentRoutePartCount() || 0))
             }
-        });
-        if (!res?.ok) throw new Error(res?.error || "转发字幕失败");
+        };
+        let res;
+        for (const delay of [0, 250, 1000]) {
+            if (delay) await sleep(delay);
+            if (!isCurrent() || (appState.pendingSubtitle && appState.pendingSubtitle !== payload)) return false;
+            res = await chrome.runtime.sendMessage(message).catch((error) => ({ status: "failed", message: error.message }));
+            if (res?.ok && res.status !== "failed") break;
+        }
+        if (!isCurrent() || (appState.pendingSubtitle && appState.pendingSubtitle !== payload)) return false;
+        if (res?.status === "pending_identity") {
+            payload.waitingForIdentity = true;
+            logContent.info("subtitle_waiting_for_identity", { bvid, detail: { p: payload.p, navigation_id: navigationId } });
+            return false;
+        }
+        if (!res?.ok || res.status !== "stored") throw new Error(res?.message || res?.error || "转发字幕失败");
+        if (Number(res.partCount || 0) > 0) appState.injectPartCount = Number(res.partCount);
+        if (Number(res.cid || 0) > 0 && getCurrentRouteCid() !== Number(res.cid)) {
+            acceptConfirmedRouteCid(bvid, Number(res.cid), "subtitle_stored");
+        }
         appState.pendingSubtitle = null;
         appState.subtitleCapturedBvid = bvid;
         appState.lastSubtitleForwardAt = Date.now();
+        await syncCacheFromBackground(bvid, { force: true, preserveCacheOnMiss: true, skipCloud: true });
+        if (!isCurrent()) return false;
+        if (payload.captureId) {
+            window.postMessage({ type: "BILI_SUBTITLE_STORED", routeKey: routeKey.replace("|", "::p"), captureId: payload.captureId }, "*");
+        }
         pushSubtitleTimeline("subtitle_forwarded", {
             source,
             bvid,
@@ -11620,6 +11763,7 @@ async function forwardSubtitlePayload(payload, source) {
             count: Array.isArray(payload.subtitle) ? payload.subtitle.length : 0
         });
         logContent.info("subtitle_detected", { bvid, cid: appState.injectCid || 0, count: Array.isArray(payload.subtitle) ? payload.subtitle.length : 0, source });
+        return true;
     } catch (error) {
         pushSubtitleTimeline("subtitle_forward_error", { source, bvid, error: error.message || "转发字幕失败" });
         logContent.error("task_abort", {
@@ -11628,15 +11772,22 @@ async function forwardSubtitlePayload(payload, source) {
             code: error?.code || "SUBTITLE_FORWARD_FAILED",
             detail: {
                 source,
+                p: payload.p,
+                cid,
+                navigation_id: navigationId,
                 error_message: error.message || "转发字幕失败"
             }
         });
         reportContentError?.(error, { task: "subtitle_forward", source });
+        return false;
     }
 }
 
-function flushPendingSubtitleIfReady() {
-    if (!appState.pendingSubtitle) return;
+function flushPendingSubtitleIfReady({ manual = false } = {}) {
+    const pending = appState.pendingSubtitle;
+    if (!pending || appState.subtitleCacheSyncPending) return false;
+    if (pending.navigationId && pending.navigationId !== getSubtitleNavigationId()) return false;
+    if (!manual && (!pending.waitingForIdentity || !(getCurrentRouteCid() > 0))) return false;
     const resolvedBvid = resolveCurrentBvid();
     if (!resolvedBvid) return;
     const payload = {
@@ -11645,13 +11796,25 @@ function flushPendingSubtitleIfReady() {
     };
     if (!payload.bvid) return;
     pushSubtitleTimeline("pending_flush", { bvid: payload.bvid });
-    forwardSubtitlePayload(payload, "pending_flush");
+    payload.waitingForIdentity = false;
+    appState.pendingSubtitle = payload;
+    const sync = forwardSubtitlePayload(payload, "pending_flush");
+    appState.subtitleCacheSyncPending = sync;
+    void sync.finally(() => {
+        if (appState.subtitleCacheSyncPending === sync) {
+            appState.subtitleCacheSyncPending = false;
+            renderContent();
+        }
+    });
+    return true;
 }
 
 async function syncActiveCacheByBvid(expectedBvid) {
     const target = normalizeBvidCase(expectedBvid);
     if (!target) return;
-    const existingSync = subtitleCacheSyncInFlight.get(target);
+    const routeKey = getSubtitleNavigationId();
+    const syncKey = `${target}|${routeKey}`;
+    const existingSync = subtitleCacheSyncInFlight.get(syncKey);
     if (existingSync) {
         logContent.info("subtitle_cache_sync_skipped", {
             task: "subtitle",
@@ -11668,7 +11831,8 @@ async function syncActiveCacheByBvid(expectedBvid) {
         });
         try {
             const res = await chrome.storage.local.get([`cache_${target}`]);
-            if (normalizeBvidCase(appState.tabState?.activeBvid || "") !== target) {
+            if (getSubtitleNavigationId() !== routeKey
+                || normalizeBvidCase(appState.tabState?.activeBvid || "") !== target) {
                 logContent.warn("subtitle_cache_sync_discarded", {
                     task: "subtitle",
                     bvid: target,
@@ -11694,12 +11858,16 @@ async function syncActiveCacheByBvid(expectedBvid) {
             const routeCid = getCurrentRouteCid();
             const routeTid = getRoutePartId();
             const currentCacheTid = String(appState.cache?.tid || "").trim();
-            const canPreserveCurrentSubtitleCache = !acceptedCache
-                && !(routeCid > 0)
+            const keepSamePartCache = !acceptedCache
+                && isCacheForCurrentRouteVideo(appState.cache, target)
+                && hasSubtitleInCache(appState.cache);
+            const canPreserveCurrentSubtitleCache = !acceptedCache && !(routeCid > 0)
                 && normalizeBvidCase(appState.cache?.bvid || "") === target
                 && hasSubtitleInCache(appState.cache)
                 && (routeTid ? currentCacheTid === routeTid : (!currentCacheTid || currentCacheTid === "1"));
-            appState.cache = acceptedCache || (canPreserveCurrentSubtitleCache ? appState.cache : null);
+            appState.cache = acceptedCache
+                ? preserveCurrentPartSubtitle(acceptedCache, target)
+                : (keepSamePartCache || canPreserveCurrentSubtitleCache ? appState.cache : null);
             if (acceptedCache) {
                 logContent.info("subtitle_cache_sync_accepted", {
                     task: "subtitle",
@@ -11710,7 +11878,7 @@ async function syncActiveCacheByBvid(expectedBvid) {
                         part_count: Number(acceptedCache.partCount || 0)
                     }
                 });
-            } else if (!canPreserveCurrentSubtitleCache) {
+            } else if (!keepSamePartCache && !canPreserveCurrentSubtitleCache) {
                 logContent.warn("subtitle_cache_sync_discarded", {
                     task: "subtitle",
                     bvid: target,
@@ -11761,12 +11929,12 @@ async function syncActiveCacheByBvid(expectedBvid) {
             return false;
         }
     })();
-    subtitleCacheSyncInFlight.set(target, syncPromise);
+    subtitleCacheSyncInFlight.set(syncKey, syncPromise);
     try {
         return await syncPromise;
     } finally {
-        if (subtitleCacheSyncInFlight.get(target) === syncPromise) {
-            subtitleCacheSyncInFlight.delete(target);
+        if (subtitleCacheSyncInFlight.get(syncKey) === syncPromise) {
+            subtitleCacheSyncInFlight.delete(syncKey);
         }
     }
 }
@@ -11776,6 +11944,7 @@ function hasSubtitleCacheForBvid(targetBvid) {
 }
 
 function reconcileTranscriptionState(targetBvid) {
+    if (appState.regeneratingSubtitle === getSubtitleNavigationId()) return;
     const target = normalizeBvidCase(targetBvid || getStableCurrentBvid() || "");
     const hasSubtitle = hasSubtitleCacheForBvid(target);
     if (hasSubtitle) {
@@ -11824,12 +11993,19 @@ function reconcileTranscriptionState(targetBvid) {
     }
 }
 
+function preserveCurrentPartSubtitle(cache, bvid) {
+    const current = appState.cache;
+    if (!isCacheForCurrentRouteVideo(current, bvid)) return cache;
+    return globalThis.BilitatoPartCache.preserveSubtitle(cache, current);
+}
+
 async function syncCacheFromBackground(bvid, options = {}) {
     const target = normalizeBvidCase(bvid || getBvidFromUrl(location.href) || "");
     if (!target) return;
-    const requestedCid = getCurrentRouteCid();
+    const navigationId = getSubtitleNavigationId();
+    const requestedCid = getCurrentRouteCid() || getVerifiedSubtitleCidForCurrentRoute(target);
     const requestedPartCount = getCurrentRoutePartCount();
-    const allowPendingSinglePartCid = !(requestedCid > 0) && !getRoutePartId() && requestedPartCount === 1;
+    const allowPendingSinglePartCid = !(requestedCid > 0) && Number(getRoutePartId() || 1) === 1 && requestedPartCount === 1;
     if (!(requestedCid > 0) && !allowPendingSinglePartCid) {
         logPartScopeDiagnostic("cache_request_deferred", {
             requestedBvid: target.toLowerCase(),
@@ -11852,7 +12028,7 @@ async function syncCacheFromBackground(bvid, options = {}) {
             partCount: requestedPartCount,
             skipCloud: options.skipCloud !== false
         });
-        if (!res?.ok) return;
+        if (!res?.ok || getSubtitleNavigationId() !== navigationId) return;
         if (res.cloudCachePrefs) appState.cloudCachePrefs = normalizeCloudCachePrefs(res.cloudCachePrefs);
         const routeBvid = normalizeBvidCase(getBvidFromUrl(location.href));
         if (routeBvid && routeBvid !== target) return;
@@ -11896,7 +12072,7 @@ async function syncCacheFromBackground(bvid, options = {}) {
             }
             return false;
         }
-        appState.cache = cache;
+        appState.cache = preserveCurrentPartSubtitle(cache, target);
         logPartScopeDiagnostic("cache_response_accepted", {
             requestedBvid: target.toLowerCase(),
             requestedCid,
@@ -11904,7 +12080,7 @@ async function syncCacheFromBackground(bvid, options = {}) {
             selectedTid: String(cache?.tid || "")
         });
         if (res.tabState) mergeIncomingTabState(res.tabState);
-        applyCacheSubtitleState(cache, target);
+        applyCacheSubtitleState(appState.cache, target);
         appState.subtitleCapturedBvid = target;
         reconcileTranscriptionState(target);
         appState.isStateDirty = false;
@@ -11920,12 +12096,15 @@ async function syncCacheFromBackground(bvid, options = {}) {
 async function syncCacheFromBackgroundWithRetry(bvid, attempts = 6, delayMs = 250, options = {}) {
     const target = normalizeBvidCase(bvid || "");
     if (!target) return false;
+    const navigationId = getSubtitleNavigationId();
     for (let i = 0; i < attempts; i++) {
+        if (navigationId !== getSubtitleNavigationId()) return false;
         const ok = await syncCacheFromBackground(target, {
             preserveCacheOnMiss: true,
             force: true,
             skipCloud: options.skipCloud !== false
         });
+        if (navigationId !== getSubtitleNavigationId()) return false;
         if (ok && hasSubtitleCacheForBvid(target)) {
             return true;
         }
@@ -12071,6 +12250,8 @@ function onBackgroundMessage(message) {
         return false;
     }
     if (action === "TRANSCRIBE_STATUS") {
+        if (message.navigationId && message.navigationId !== getSubtitleNavigationId()) return false;
+        if (Number(message.cid || 0) > 0 && getCurrentRouteCid() > 0 && Number(message.cid) !== getCurrentRouteCid()) return false;
         const messageBvid = normalizeBvidCase(message?.bvid || "");
         const currentBvid = normalizeBvidCase(getStableCurrentBvid() || appState.injectBvid || "");
         logAsrUiTrace("transcribe_status_received", {
@@ -12240,7 +12421,9 @@ function onBackgroundMessage(message) {
             updateProgress(95, progressTaskId);
             
             const targetBvid = normalizeBvidCase(message?.bvid || currentBvid || "");
+            const navigationId = getSubtitleNavigationId();
             const finishTranscriptionDone = (ok) => {
+                if (navigationId !== getSubtitleNavigationId()) return;
                 if (ok && hasUsableSubtitleCache(appState.cache, targetBvid)) {
                     applyCacheSubtitleState(appState.cache, targetBvid);
                     clearAsrSession();
@@ -12272,6 +12455,7 @@ function onBackgroundMessage(message) {
         return false;
     }
     if (action !== "SUBTITLE_READY" && action !== "UPDATE_STATE") return false;
+    if (message.navigationId && message.navigationId !== getSubtitleNavigationId()) return false;
     const payloadBvid = normalizeBvidCase(message?.bvid || "");
     const routeBvid = normalizeBvidCase(getBvidFromUrl(location.href));
     if (payloadBvid && routeBvid && payloadBvid !== routeBvid) {
@@ -12301,7 +12485,6 @@ function onBackgroundMessage(message) {
         });
         return false;
     }
-    appState.pendingSubtitle = null;
     renderNav();
     const messageCacheBvid = normalizeBvidCase(cache?.bvid || "");
     const acceptedCache = cache && (!routeBvid || messageCacheBvid === routeBvid)
@@ -12311,7 +12494,9 @@ function onBackgroundMessage(message) {
         && (hasSubtitleInCache(appState.cache)
             || !!String(appState.cache?.summary || "").trim()
             || (Array.isArray(appState.cache?.segments) && appState.cache.segments.length > 0));
-    appState.cache = acceptedCache || (keepCurrentCache ? appState.cache : null);
+    appState.cache = acceptedCache
+        ? preserveCurrentPartSubtitle(acceptedCache, payloadBvid || routeBvid)
+        : (keepCurrentCache ? appState.cache : null);
     if (appState.cache) {
         applyCacheSubtitleState(appState.cache, payloadBvid || routeBvid);
         logContent.info("subtitle_sync_accepted", {

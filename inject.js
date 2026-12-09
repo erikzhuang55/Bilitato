@@ -5,6 +5,8 @@
     }
     window.__BILI_AI_INJECT_READY__ = true;
     let isSubtitleCaptured = false;
+    let pendingSubtitleDelivery = "";
+    let subtitleRouteGeneration = 0;
     let autoTriggerTimer = null;
     let autoTriggerStarted = false;
     let maskNode = null;
@@ -25,11 +27,13 @@
     let subtitleDebugEnabled = false;
     let userSubtitlePreference = { mode: "unknown", label: "" };
     const stealthStyleId = "bili-stealth-css";
+    const stealthSubtitleRule = ".bpx-player-video-subtitle, .bili-subtitle-x-subtitle-panel-position { visibility: hidden !important; pointer-events: none !important; }";
     const originalFetch = window.fetch;
     const originalOpen = XMLHttpRequest.prototype.open;
     const originalSend = XMLHttpRequest.prototype.send;
     window.postMessage({ type: "BILI_INJECT_READY" }, "*");
     bindManualCCIntervention();
+    removeStealthMask();
     startRouteMonitor();
     scheduleAutoTriggerFlow("inject_bootstrap");
     emitPlayInfo(); // Initial emission
@@ -46,8 +50,18 @@
             }, "*");
             return;
         }
+        if (event.data?.type === "BILI_SUBTITLE_STORED") {
+            const routeKey = getRouteVideoKey().toLowerCase();
+            if (event.data.routeKey === routeKey && event.data.captureId
+                && pendingSubtitleDelivery === event.data.captureId) {
+                isSubtitleCaptured = true;
+                pendingSubtitleDelivery = "";
+            }
+            return;
+        }
         if (event.data?.type === "BILI_ALLOW_SUBTITLE_RECAPTURE") {
             isSubtitleCaptured = false;
+            pendingSubtitleDelivery = "";
             subtitleStringCache = [];
             removeStealthMask();
             emitLog("subtitle_recapture_enabled", { source: "content" });
@@ -55,6 +69,7 @@
         }
         if (event.data?.type === "BILI_RETRY_SUBTITLE_CAPTURE") {
             isSubtitleCaptured = false;
+            pendingSubtitleDelivery = "";
             autoTriggerStarted = false;
             subtitleStringCache = [];
             manualOverrideRouteKey = "";
@@ -69,9 +84,20 @@
             const label = String(event.data?.label || "").trim();
             const requestId = String(event.data?.requestId || "");
             isSubtitleCaptured = false;
+            pendingSubtitleDelivery = "";
             subtitleStringCache = [];
-            removeStealthMask();
             switchSubtitleLanguageByLabel(label, requestId);
+            return;
+        }
+        if (event.data?.type === "BILI_USE_PLUGIN_SUBTITLE_OVERLAY") {
+            const meta = resolveCurrentVideoMeta();
+            if (event.source !== window || String(event.data.bvid || "").toLowerCase() !== meta.bvid.toLowerCase()
+                || Number(event.data.p || 1) !== meta.p) return;
+            userSubtitlePreference = { mode: "off", label: "关闭" };
+            removeStealthMask();
+            const routeKey = getRouteVideoKey();
+            if (silentSession?.routeKey !== routeKey) beginSilentSession(routeKey);
+            finishSilentSession();
             return;
         }
         if (event.data?.type === "REFRESH_PLAYINFO") {
@@ -85,6 +111,7 @@
 
     window.fetch = async function (...args) {
         const url = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
+        if (isSubtitleRequest(url)) syncCaptureStateWithRoute();
         const requestMeta = resolveCurrentVideoMeta();
         rememberSubtitleMetadataIdentity(url, requestMeta);
         const response = await originalFetch.apply(this, args);
@@ -107,6 +134,7 @@
             latestAudioProbe = rawUrl;
         }
         this.__biliUrl = url;
+        if (isSubtitleRequest(rawUrl)) syncCaptureStateWithRoute();
         this.__biliRequestMeta = resolveCurrentVideoMeta();
         rememberSubtitleMetadataIdentity(rawUrl, this.__biliRequestMeta);
         return originalOpen.apply(this, arguments);
@@ -137,8 +165,10 @@
                     const dash = playData?.dash;
                     if (dash) {
                         const requestBvid = String(this.__biliRequestMeta?.bvid || "").trim();
+                        const requestP = Number(this.__biliRequestMeta?.p || 0);
                         const routeBvid = window.location.href.match(/BV[a-zA-Z0-9]{10}/)?.[0] || "";
-                        if (requestBvid && routeBvid && requestBvid.toLowerCase() !== routeBvid.toLowerCase()) {
+                        if ((requestBvid && routeBvid && requestBvid.toLowerCase() !== routeBvid.toLowerCase())
+                            || (requestP > 0 && requestP !== Math.max(1, Number(getRouteTid() || 1)))) {
                             emitLog("playinfo_stale_skip", { request_bvid: requestBvid, route_bvid: routeBvid });
                             return;
                         }
@@ -151,6 +181,7 @@
                             ...playData,
                             _bvid: currentBvid,
                             _cid: Number.isFinite(currentCid) && currentCid > 0 ? currentCid : 0,
+                            _p: requestP,
                             _ts: Date.now()
                         };
                         emitLog("playinfo_updated", { source: "xhr_playurl", url_host: getUrlHost(url), bvid: currentBvid });
@@ -164,7 +195,7 @@
 
     function emitSubtitlePayload(rawText, url, requestMeta = null) {
         syncCaptureStateWithRoute();
-        if (isSubtitleCaptured) {
+        if (isSubtitleCaptured || pendingSubtitleDelivery) {
             logSubtitleDiagnostic("source_ignored", { source: "inject", reason: "already_captured", subtitleUrl: url, requestMeta });
             return;
         }
@@ -173,7 +204,8 @@
         const currentBvid = String(currentMeta?.bvid || "").toLowerCase();
         const requestedP = Number(requestMeta?.p || 0);
         const currentP = Number(currentMeta?.p || 0);
-        if ((requestedBvid && currentBvid && requestedBvid !== currentBvid)
+        if ((requestMeta && requestMeta.routeGeneration !== subtitleRouteGeneration)
+            || (requestedBvid && currentBvid && requestedBvid !== currentBvid)
             || (requestedP > 0 && currentP > 0 && requestedP !== currentP)) {
             logSubtitleDiagnostic("source_ignored", {
                 source: "inject",
@@ -203,13 +235,14 @@
             ...getSubtitleDiagnosticRowsMeta(body)
         });
         const routeBvid = String(requestMeta?.bvid || getBvidFromUrl(location.href) || "").trim();
-        isSubtitleCaptured = true;
+        const captureId = crypto.randomUUID();
+        pendingSubtitleDelivery = captureId;
         capturedBvid = routeBvid || capturedBvid;
         stopAutoTriggerFlow({ preserveMask: true });
         finishSilentSession();
         const delay = Math.max(0, Number(routeMetaReadyAt || 0) - Date.now());
         setTimeout(() => {
-            postSubtitleData(body, url, requestMeta);
+            if (pendingSubtitleDelivery === captureId) postSubtitleData(body, url, requestMeta, captureId);
         }, delay);
     }
 
@@ -308,7 +341,8 @@
 
     function scheduleAutoTriggerFlow(reason) {
         syncCaptureStateWithRoute();
-        if (isSubtitleCaptured || autoTriggerStarted || manualOverrideRouteKey === getRouteVideoKey()) return;
+        if (isSubtitleCaptured || pendingSubtitleDelivery || autoTriggerStarted || userSubtitlePreference.mode === "on"
+            || manualOverrideRouteKey === getRouteVideoKey()) return;
         if (autoTriggerTimer) clearTimeout(autoTriggerTimer);
         const waitMs = Math.max(0, Number(silentDeadlineTs || 0) - Date.now());
         autoTriggerAttempts = 0;
@@ -316,7 +350,7 @@
     }
 
     function autoTriggerLoop(reason) {
-        if (isSubtitleCaptured) return;
+        if (isSubtitleCaptured || manualOverrideRouteKey === getRouteVideoKey() || userSubtitlePreference.mode === "on") return;
         const toggle = document.querySelector(".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle");
         if (!toggle) {
             autoTriggerAttempts += 1;
@@ -338,40 +372,34 @@
     }
 
     function applyStealthMask() {
-        if (document.getElementById(stealthStyleId)) return;
-        maskNode = document.createElement("style");
+        maskNode = document.getElementById(stealthStyleId) || document.createElement("style");
         maskNode.id = stealthStyleId;
-        maskNode.innerHTML = [
-            ".bpx-player-video-subtitle { visibility: hidden !important; }",
-            ".bili-subtitle-x-subtitle-panel-position { opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; }",
+        maskNode.textContent = [
+            userSubtitlePreference.mode === "on" ? "" : stealthSubtitleRule,
             ".bpx-player-ctrl-subtitle-menu, .bpx-player-ctrl-subtitle-panel, .bpx-player-dialog-wrap:has(.bpx-player-ctrl-subtitle-language-item-text) { opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; }",
             ".bpx-common-toast, .bpx-player-toast-wrap, .bpx-player-toast-row, .bpx-player-toast-auto { display: none !important; opacity: 0 !important; visibility: hidden !important; }"
         ].join(" ");
-        document.head.appendChild(maskNode);
+        if (!maskNode.isConnected) (document.head || document.documentElement).appendChild(maskNode);
         emitLog("subtitle_stealth_applied", { source: "inject" });
     }
 
     function removeStealthMask() {
-        const hadMask = !!document.getElementById(stealthStyleId) || !!maskNode?.isConnected;
-        const style = document.getElementById(stealthStyleId);
-        if (style) style.remove();
-        if (maskNode?.isConnected) maskNode.remove();
-        maskNode = null;
-        const containers = document.querySelectorAll(".bpx-player-video-subtitle");
-        containers.forEach((container) => {
-            container.style.removeProperty("display");
-            container.style.removeProperty("opacity");
-            container.style.removeProperty("visibility");
-            container.style.removeProperty("height");
-            container.style.removeProperty("pointer-events");
-            container.style.pointerEvents = "auto";
-        });
-        if (hadMask) emitLog("subtitle_stealth_released", { source: "manual_interaction" });
+        maskNode = document.getElementById(stealthStyleId) || maskNode;
+        if (userSubtitlePreference.mode === "on") {
+            maskNode?.remove();
+            maskNode = null;
+            return;
+        }
+        if (!maskNode) {
+            maskNode = document.createElement("style");
+            maskNode.id = stealthStyleId;
+        }
+        maskNode.textContent = stealthSubtitleRule;
+        if (!maskNode.isConnected) (document.head || document.documentElement).appendChild(maskNode);
     }
 
     function getSubtitleLanguageEntries() {
         return Array.from(document.querySelectorAll(".bpx-player-ctrl-subtitle-language-item-text")).map((labelNode) => ({
-            labelNode,
             item: labelNode.closest?.(".bpx-player-ctrl-subtitle-language-item") || labelNode,
             label: normalizeSubtitleLabel(labelNode.textContent || labelNode.innerText)
         }));
@@ -382,9 +410,11 @@
         const restoreLabel = userSubtitlePreference.mode === "on" && userSubtitlePreference.label
             ? userSubtitlePreference.label
             : "关闭";
-        const result = clickSubtitleLanguageLabel(restoreLabel);
+        const closeSwitch = restoreLabel === "关闭" && document.querySelector(".bpx-player-ctrl-subtitle-close-switch");
+        const result = closeSwitch
+            ? { clicked: dispatchSubtitleClick(closeSwitch), matchedText: restoreLabel }
+            : clickSubtitleLanguageLabel(restoreLabel);
         if (result.clicked) {
-            session.restoreClicked = true;
             emitLog("subtitle_stealth_restore_clicked", {
                 routeKey: session.routeKey,
                 preferenceMode: userSubtitlePreference.mode,
@@ -409,10 +439,10 @@
         } catch (_) {}
     }
 
-    function cancelSilentSession({ restore = false, releaseMask = true } = {}) {
+    function cancelSilentSession({ releaseMask = true } = {}) {
         const session = silentSession;
         if (session?.finishTimer) clearTimeout(session.finishTimer);
-        if (restore) restoreSilentSessionState(session);
+        if (session?.captureTimer) clearTimeout(session.captureTimer);
         silentSession = null;
         if (releaseMask) removeStealthMask();
     }
@@ -420,25 +450,36 @@
     function finishSilentSession() {
         const session = silentSession;
         if (!session || session.finishing) return;
+        clearTimeout(session.captureTimer);
         session.finishing = true;
         const retryDelays = [0, 80, 200, 400, 800];
         const tryClose = (attempt) => {
-            if (silentSession?.id !== session.id) return;
+            if (silentSession?.id !== session.id || getRouteVideoKey() !== session.routeKey) return;
             if (restoreSilentSessionState(session)) {
-                closeSubtitleMenuSilently();
                 session.finishTimer = setTimeout(() => {
-                    if (silentSession?.id !== session.id) return;
-                    silentSession = null;
-                    removeStealthMask();
-                    emitLog("subtitle_stealth_completed", { routeKey: session.routeKey, attempts: attempt + 1 });
+                    if (silentSession?.id !== session.id || getRouteVideoKey() !== session.routeKey) return;
+                    const close = document.querySelector(".bpx-player-ctrl-subtitle-close-switch");
+                    if (userSubtitlePreference.mode === "on" || close?.classList.contains("bpx-state-active")
+                        || close?.getAttribute("aria-selected") === "true") {
+                        closeSubtitleMenuSilently();
+                        cancelSilentSession();
+                        emitLog("subtitle_stealth_completed", { routeKey: session.routeKey, attempts: attempt + 1 });
+                        return;
+                    }
+                    retryOrFinish(attempt);
                 }, 160);
                 return;
             }
+            retryOrFinish(attempt);
+        };
+        const retryOrFinish = (attempt) => {
             if (attempt + 1 < retryDelays.length) {
+                openSubtitleMenuForSwitch();
                 session.finishTimer = setTimeout(() => tryClose(attempt + 1), retryDelays[attempt + 1]);
                 return;
             }
             closeSubtitleMenuSilently();
+            cancelSilentSession();
             emitLog("subtitle_stealth_close_pending", { routeKey: session.routeKey, attempts: retryDelays.length });
         };
         tryClose(0);
@@ -448,42 +489,39 @@
         return blindSilentOpen();
     }
 
-    function blindSilentOpen() {
-        if (isSubtitleCaptured) return;
-        const routeKey = getRouteVideoKey();
-        if (manualOverrideRouteKey === routeKey) return false;
+    function beginSilentSession(routeKey) {
         cancelSilentSession({ releaseMask: false });
         silentSession = {
             id: ++silentSessionSeq,
             routeKey,
             finishTimer: null,
             finishing: false,
-            restoreClicked: false
+            captureTimer: setTimeout(finishSilentSession, 5000)
         };
         applyStealthMask();
-        const allTextDivs = Array.from(document.querySelectorAll(".bpx-player-ctrl-subtitle-language-item-text"));
-        const chineseTrack = allTextDivs.find((el) => String(el?.innerText || "").trim().includes("中文"));
-        if (chineseTrack) {
-            chineseTrack.click();
-            return true;
-        }
+        return silentSession.id;
+    }
+
+    function blindSilentOpen() {
+        if (isSubtitleCaptured || pendingSubtitleDelivery || userSubtitlePreference.mode === "on") return false;
+        const routeKey = getRouteVideoKey();
+        if (manualOverrideRouteKey === routeKey) return false;
+        if (silentSession?.routeKey === routeKey) return false;
+        const sessionId = beginSilentSession(routeKey);
+        const selectTrack = () => {
+            const entries = getSubtitleLanguageEntries();
+            const track = entries.find(({ label }) => label.includes("中文"))
+                || entries.find(({ label }) => label && label !== "关闭");
+            return !!track && dispatchSubtitleClick(track.item);
+        };
+        if (selectTrack()) return true;
         const ccBtn = document.querySelector(".bpx-player-ctrl-subtitle");
-        let clicked = false;
-        if (ccBtn) {
-            try {
-                const evt = new MouseEvent("mouseenter", { bubbles: true, cancelable: true, view: window });
-                ccBtn.dispatchEvent(evt);
-            } catch (_) {}
-            ccBtn.click();
-            clicked = true;
-        }
+        openSubtitleMenuForSwitch();
         setTimeout(() => {
-            if (isSubtitleCaptured) return;
-            const retryTrack = Array.from(document.querySelectorAll(".bpx-player-ctrl-subtitle-language-item-text"))
-                .find((el) => String(el?.innerText || "").trim().includes("中文"));
-            if (retryTrack) retryTrack.click();
+            if (isSubtitleCaptured || silentSession?.id !== sessionId || silentSession.finishing || getRouteVideoKey() !== routeKey) return;
+            if (!selectTrack()) dispatchSubtitleClick(ccBtn);
         }, 100);
-        return clicked;
+        return !!ccBtn;
     }
 
     function normalizeSubtitleLabel(value) {
@@ -538,6 +576,8 @@
     }
 
     function switchSubtitleLanguageByLabel(label, requestId) {
+        const routeKey = getRouteVideoKey();
+        const sessionId = beginSilentSession(routeKey);
         const first = clickSubtitleLanguageLabel(label);
         if (first.clicked) {
             emitSubtitleLanguageSwitchResult(requestId, label, first);
@@ -547,7 +587,7 @@
         let done = false;
         [160, 360, 700].forEach((delay) => {
             setTimeout(() => {
-                if (done) return;
+                if (done || silentSession?.id !== sessionId || silentSession.finishing || getRouteVideoKey() !== routeKey) return;
                 const result = clickSubtitleLanguageLabel(label);
                 emitLog("subtitle_language_switch_retry", { label, clicked: result.clicked, matchedText: result.matchedText, delay });
                 if (result.clicked) {
@@ -576,6 +616,8 @@
     function hardResetForRoute(nextBvid, reason) {
         cancelSilentSession({ releaseMask: true });
         isSubtitleCaptured = false;
+        pendingSubtitleDelivery = "";
+        subtitleRouteGeneration += 1;
         autoTriggerStarted = false;
         capturedBvid = String(nextBvid || "").trim();
         capturedRouteKey = getRouteVideoKey();
@@ -586,6 +628,10 @@
             && Number(latestSubtitleIdentity?.p || 1) === nextP;
         if (!keepCurrentSubtitleIdentity) latestSubtitleIdentity = null;
         latestAudioProbe = null;
+        routeMetaReadyAt = Date.now() + 800;
+        const meta = resolveCurrentVideoMeta();
+        window.postMessage({ type: "BILI_ROUTE_SWITCH", bvid: capturedBvid, cid: meta.cid || 0, tid: getRouteTid(), partCount: meta.partCount || 0 }, "*");
+        setTimeout(emitPlayInfo, 1000);
         silentDeadlineTs = Date.now() + 2000;
         manualOverrideRouteKey = "";
         stopAutoTriggerFlow();
@@ -596,29 +642,11 @@
 
     function startRouteMonitor() {
         if (routeMonitorTimer) return;
-        routeMonitorTimer = setInterval(() => {
-            const current = String(getBvidFromUrl(location.href) || "").trim();
-            const currentKey = getRouteVideoKey();
-            if (!current) return;
-            if (!capturedBvid) {
-                capturedBvid = current;
-                capturedRouteKey = currentKey;
-                emitPlayInfo(); // Emit when first BVID captured
-                return;
-            }
-            if (currentKey && currentKey === capturedRouteKey) return;
-            
-            // Immediately dispatch postMessage on detection without delay
-            const meta = resolveCurrentVideoMeta();
-            window.postMessage({ type: "BILI_ROUTE_SWITCH", bvid: current, cid: meta.cid || 0, tid: getRouteTid(), partCount: meta.partCount || 0 }, "*");
-            
-            routeMetaReadyAt = Date.now() + 800;
-            hardResetForRoute(current, "route_monitor");
-            setTimeout(emitPlayInfo, 1000); // Emit after route change with a delay to ensure __playinfo__ might be updated or we might need to re-read
-        }, 300);
+        window.navigation?.addEventListener("currententrychange", syncCaptureStateWithRoute);
+        routeMonitorTimer = setInterval(syncCaptureStateWithRoute, 300);
     }
 
-    function postSubtitleData(body, subtitleUrl = "", requestMeta = null) {
+    function postSubtitleData(body, subtitleUrl = "", requestMeta = null, captureId = "") {
         const meta = requestMeta || resolveCurrentVideoMeta();
         const currentMeta = resolveCurrentVideoMeta();
         if ((meta?.bvid && currentMeta?.bvid && String(meta.bvid).toLowerCase() !== String(currentMeta.bvid).toLowerCase())
@@ -644,8 +672,11 @@
         emitLog("subtitle_parsed", { count: body.length, bvid, cid });
         window.postMessage({ type: "BILI_SUBTITLE_HANDSHAKE", bvid, cid, partCount: meta.partCount || 0 }, "*");
         setTimeout(() => {
+            syncCaptureStateWithRoute();
+            if (pendingSubtitleDelivery !== captureId) return;
             window.postMessage({
                 type: "BILI_SUBTITLE_DATA",
+                captureId,
                 data: body,
                 bvid,
                 cid,
@@ -663,17 +694,20 @@
     function bindManualCCIntervention() {
         const release = (eventName, event) => {
             if (!event.isTrusted) return;
+            const closeSwitch = event.target?.closest?.(".bpx-player-ctrl-subtitle-close-switch");
             const languageItem = event.target?.closest?.(".bpx-player-ctrl-subtitle-language-item");
             const target = event.target?.closest?.(".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle");
-            if (!target && !languageItem) return;
-            if (eventName === "click" && languageItem) {
-                const labelNode = languageItem.querySelector?.(".bpx-player-ctrl-subtitle-language-item-text");
-                const label = normalizeSubtitleLabel(labelNode?.textContent || languageItem.textContent || "");
+            if (!target && !languageItem && !closeSwitch) return;
+            if (eventName === "click" && (closeSwitch || languageItem)) {
+                const labelNode = languageItem?.querySelector?.(".bpx-player-ctrl-subtitle-language-item-text");
+                const label = closeSwitch ? "关闭" : normalizeSubtitleLabel(labelNode?.textContent || languageItem.textContent || "");
                 if (label) {
                     userSubtitlePreference = /关闭/.test(label)
                         ? { mode: "off", label: "关闭" }
                         : { mode: "on", label };
                     emitLog("subtitle_user_preference_changed", userSubtitlePreference);
+                    const meta = resolveCurrentVideoMeta();
+                    window.postMessage({ type: "BILI_NATIVE_SUBTITLE_PREFERENCE", bvid: meta.bvid, p: meta.p, enabled: userSubtitlePreference.mode === "on" }, "*");
                 }
             }
             emitLog("subtitle_manual_intervention", { event: eventName });
@@ -683,13 +717,20 @@
                 clearTimeout(autoTriggerTimer);
                 autoTriggerTimer = null;
             }
-            cancelSilentSession({ restore: !languageItem, releaseMask: true });
+            if (eventName === "click" && (languageItem || closeSwitch)) cancelSilentSession();
+            else if (!languageItem && !closeSwitch && silentSession) finishSilentSession();
+            removeStealthMask();
         };
         document.addEventListener("mousedown", (event) => {
             release("mousedown", event);
         }, true);
         document.addEventListener("click", (event) => {
             release("click", event);
+        }, true);
+        document.addEventListener("mouseover", (event) => {
+            if (event.isTrusted && event.target?.closest?.(".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle")) {
+                removeStealthMask();
+            }
         }, true);
     }
 
@@ -702,19 +743,20 @@
         const stateBvid = String(videoData.bvid || state.bvid || "").trim();
         const stateMatchesRoute = !routeBvid || !stateBvid || routeBvid.toLowerCase() === stateBvid.toLowerCase();
         const bvid = routeBvid || stateBvid;
-        const p = Math.max(1, Number(url.searchParams.get("p") || state.p || 1));
+        const p = Math.max(1, Number(url.searchParams.get("p") || 1));
         const currentPage = stateMatchesRoute
             ? (pages.find((item) => Number(item?.page) === p) || pages[p - 1] || null)
             : null;
         const video = document.querySelector("video");
         const duration = Number(currentPage?.duration) || Number(video?.duration) || 0;
-        const playInfoMatchesRoute = String(latestPlayinfo?._bvid || "").toLowerCase() === String(bvid || "").toLowerCase();
+        const playInfoMatchesRoute = String(latestPlayinfo?._bvid || "").toLowerCase() === String(bvid || "").toLowerCase()
+            && Number(latestPlayinfo?._p || 1) === p;
         const currentAid = stateMatchesRoute
             ? Number(videoData?.aid || state?.aid || 0)
             : 0;
         const referenceCid = Number(currentPage?.cid)
             || (playInfoMatchesRoute ? Number(latestPlayinfo?._cid) : 0)
-            || (stateMatchesRoute ? Number(state.cid) : 0)
+            || (stateMatchesRoute && Number(state.p || 1) === p ? Number(state.cid) : 0)
             || 0;
         const subtitleIdentityMatchesRoute = String(latestSubtitleIdentity?.bvid || "").toLowerCase() === String(bvid || "").toLowerCase()
             && Number(latestSubtitleIdentity?.p || 1) === p
@@ -727,6 +769,7 @@
             || referenceCid;
         return {
             bvid: String(bvid || "").trim(),
+            routeGeneration: subtitleRouteGeneration,
             p,
             cid: Number.isFinite(cid) ? cid : 0,
             aid: Number.isFinite(currentAid) ? currentAid : 0,
@@ -853,6 +896,7 @@
                 ...playData,
                 _bvid: meta.bvid,
                 _cid: meta.cid,
+                _p: meta.p,
                 _ts: Date.now(),
                 _source: "fresh_playurl"
             };
@@ -996,6 +1040,7 @@
                 audio,
                 _bvid: String(data._bvid || getBvidFromUrl(location.href) || "").trim(),
                 _cid: Number(data._cid || currentMeta.cid || 0),
+                _p: Number(data._p || currentMeta.p || 1),
                 _partCount: Number(currentMeta.partCount || 0),
                 _ts: Number(data._ts || 0),
                 _source: String(data._source || "")

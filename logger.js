@@ -19,6 +19,7 @@
     const MAX_ARRAY_LENGTH = 20;
     const MAX_DEPTH = 5;
     const SENSITIVE_KEY_PATTERN = /(api[_-]?key|authorization|token|secret|password|cookie|prompt|subtitle|content|message|messages|base[_-]?url|download[_-]?url|sentry[_-]?dsn|dsn|url|filename)/i;
+    const ERROR_TEXT_FIELDS = new Set(["error_message", "errorMessage", "provider_error_message", "stack_preview"]);
     const COMMON_FIELDS = new Set([
         "task",
         "source",
@@ -48,12 +49,27 @@
         return { value: detail };
     }
 
+    function sanitizeErrorText(value) {
+        return value
+            .replace(/https?:\/\/[^\s"'<>]+/gi, "[FilteredUrl]")
+            .replace(/\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=-]+/gi, "$1$2[Filtered]")
+            .replace(/\b(?:sk|gsk|ms)-[A-Za-z0-9_-]{8,}\b/gi, "[Filtered]")
+            .replace(/^([ \t]*(?:set-cookie|cookie)[ \t]*:[ \t]*)[^\r\n]+/gim, "$1[Filtered]")
+            .replace(/(\b(?:api[ _-]?key|(?:access|refresh|auth)[ _-]?token|token|(?:client[ _-]?)?secret|password|cookie)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9._~+/=-]{8,})/gi, (match, label) => {
+                const first = match.charAt(label.length);
+                const quote = first === '"' || first === "'" ? first : "";
+                return label + quote + "[Filtered]" + quote;
+            });
+    }
+
     function sanitizeValue(value, depth = 0, key = "") {
-        if (SENSITIVE_KEY_PATTERN.test(String(key || ""))) return "[Filtered]";
+        const isErrorText = typeof value === "string" && ERROR_TEXT_FIELDS.has(key);
+        if (!isErrorText && SENSITIVE_KEY_PATTERN.test(String(key || ""))) return "[Filtered]";
         if (value == null) return value;
         if (depth >= MAX_DEPTH) return "[MaxDepth]";
         if (typeof value === "string") {
-            return value.length > MAX_STRING_LENGTH ? `${value.slice(0, MAX_STRING_LENGTH)}...[Truncated]` : value;
+            const text = isErrorText ? sanitizeErrorText(value) : value;
+            return text.length > MAX_STRING_LENGTH ? `${text.slice(0, MAX_STRING_LENGTH)}...[Truncated]` : text;
         }
         if (typeof value === "number" || typeof value === "boolean") return value;
         if (Array.isArray(value)) {

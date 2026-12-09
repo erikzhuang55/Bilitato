@@ -57,7 +57,7 @@
 
     function getTidFromUrl(url) {
         const parsed = new URL(url);
-        return parsed.searchParams.get("p") || parsed.searchParams.get("t") || "";
+        return parsed.searchParams.get("p") || "";
     }
 
     function formatTime(sec) {

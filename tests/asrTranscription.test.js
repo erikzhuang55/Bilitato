@@ -3,11 +3,21 @@ import {
   buildGroqQuotaLine,
   buildGroqTranscriptionPrompt,
   formatSecondsZh,
+  isSiliconFlowAsrModelUnavailable,
   parseGroqQuotaHeaders,
   parseRetryAfterSeconds
 } from "../utils/asrTranscription.js";
 
 describe("asrTranscription helpers", () => {
+  it.each([
+    [400, '{"code":20012,"message":"Model does not exist. Please check it carefully."}', true],
+    [400, '{"code":"20012"}', true],
+    [400, '{"code":20015,"message":"Invalid audio"}', false],
+    [503, "Service unavailable", false]
+  ])("recognizes SiliconFlow model rejection for HTTP %s and %s", (status, body, expected) => {
+    expect(isSiliconFlowAsrModelUnavailable(status, body)).toBe(expected);
+  });
+
   it("parses Groq quota headers", () => {
     const headers = new Headers({
       "x-ratelimit-remaining-tokens": "1234",

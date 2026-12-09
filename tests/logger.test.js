@@ -99,4 +99,36 @@ describe("AIPluginLogger", () => {
 
     expect(entries.map((entry) => entry.level)).toEqual(["info", "warn", "error"]);
   });
+
+  it("stores provider error text in diagnostics while removing embedded credentials", () => {
+    const entries = [];
+    const logger = globalThis.AIPluginLogger.create("asr", {
+      getDebugMode: () => false,
+      onEntry: (entry) => entries.push(entry),
+      printConsole: false
+    });
+    const providerError = 'Authentication failed: token expired. {"api_key":"opaque-test-value"}';
+
+    logger.warn("asr_blocked", {
+      code: "HTTP_401",
+      status: 401,
+      detail: {
+        error_message: "Groq API Key 无效，请检查设置中的 Groq API Key。",
+        provider_error_message: providerError,
+        stack_preview: "Authorization: Bearer example-auth-value",
+        messages: [{ content: "private prompt" }]
+      }
+    });
+
+    expect(entries[0]).toMatchObject({
+      code: "HTTP_401",
+      status: 401,
+      detail: {
+        error_message: "Groq API Key 无效，请检查设置中的 Groq API Key。",
+        provider_error_message: 'Authentication failed: token expired. {"api_key":"[Filtered]"}',
+        stack_preview: "Authorization: Bearer [Filtered]",
+        messages: "[Filtered]"
+      }
+    });
+  });
 });

@@ -1,0 +1,119 @@
+name: Prepare GitHub Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check release version
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'));
+          const tag = process.env.GITHUB_REF_NAME;
+          const lock = readJson('package-lock.json');
+          const versions = {
+            manifest: readJson('manifest.json').version,
+            package: readJson('package.json').version,
+            lockfile: lock.version,
+            lockfilePackage: lock.packages[''].version
+          };
+          if (!/^v\d+\.\d+\.\d+$/.test(tag) || Object.values(versions).some((version) => `v${version}` !== tag)) {
+            throw new Error(`Release tag ${tag} does not match ${JSON.stringify(versions)}`);
+          }
+          NODE
+
+      - name: Require both final release notes
+        run: npm run release:notes -- --require-final
+      - name: Save release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes-${{ github.ref_name }}
+          path: dist/release-notes/${{ github.ref_name }}/
+          if-no-files-found: error
+      - run: npm ci
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - name: Build release packages
+        run: |
+          npm run build:release
+          npm run build:firefox:source
+      - name: Test the packaged Chrome extension
+        run: npx playwright test
+
+      - name: Retain browser failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-${{ github.ref_name }}
+          path: test-results/
+          if-no-files-found: ignore
+
+      - name: Save verified release ZIPs
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ github.ref_name }}
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            dist/bilitato-chrome-${{ github.ref_name }}.zip
+            dist/bilitato-edge-${{ github.ref_name }}.zip
+            dist/bilitato-firefox-${{ github.ref_name }}.zip
+            dist/bilitato-firefox-${{ github.ref_name }}-source.zip
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-${{ github.ref_name }}
+          path: release-packages
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes-${{ github.ref_name }}
+          path: release-drafts
+      - name: Create GitHub Release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          packages=(
+            "release-packages/bilitato-chrome-$tag.zip"
+            "release-packages/bilitato-edge-$tag.zip"
+            "release-packages/bilitato-firefox-$tag.zip"
+            "release-packages/bilitato-firefox-$tag-source.zip"
+          )
+          for package in "${packages[@]}"; do
+            if [[ ! -s "$package" ]]; then
+              echo "Missing release package: $package" >&2
+              exit 1
+            fi
+          done
+          gh release create "$tag" "${packages[@]}" --verify-tag --draft \
+            --notes-file release-drafts/github-release.md --title "Bilitato $tag"

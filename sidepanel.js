@@ -63,6 +63,7 @@ const state = {
 };
 
 const app = document.getElementById("app");
+let stateRefreshId = 0;
 
 function escapeHtml(value) {
     return String(value ?? "")
@@ -136,17 +137,10 @@ function logPartScopeDiagnostic(event, detail = {}, dedupeKey = "") {
 }
 
 function isCacheForActiveVideo(cache, tabState) {
-    if (!cache) return false;
-    const activeBvid = String(tabState?.activeBvid || "").trim().toLowerCase();
-    const cacheBvid = String(cache?.bvid || "").trim().toLowerCase();
-    if (activeBvid && cacheBvid && activeBvid !== cacheBvid) return false;
-    const activeCid = Number(tabState?.activeCid || 0);
-    const cacheCid = Number(cache?.cid || 0);
-    if (activeCid > 0 && cacheCid > 0 && activeCid !== cacheCid) return false;
-    const activeTid = String(tabState?.activeTid || "").trim();
-    const cacheTid = String(cache?.tid || "").trim();
-    if (activeTid && cacheTid && activeTid !== cacheTid) return false;
-    return true;
+    return globalThis.BilitatoPartCache.matchesPart(cache, {
+        bvid: tabState?.activeBvid, cid: tabState?.activeCid,
+        tid: tabState?.activeTid, partCount: tabState?.activePartCount
+    });
 }
 
 function getLatestMetricText() {
@@ -295,8 +289,10 @@ async function getActiveTab() {
 }
 
 async function refreshState({ quiet = false, hydrate = false, refreshFeedback = false } = {}) {
+    const refreshId = ++stateRefreshId;
     try {
         const tab = await getActiveTab();
+        if (refreshId !== stateRefreshId) return;
         if (!tab?.id) {
             await restoreHiddenEmbedded();
             state.tabId = 0;
@@ -331,6 +327,7 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
             skipCloud: !hydrate,
             refreshFeedback
         });
+        if (refreshId !== stateRefreshId) return;
         if (!result?.ok) throw new Error(result?.error || "读取视频状态失败");
         const nextBvid = String(result.tabState?.activeBvid || result.cache?.bvid || result.bvid || "");
         const nextCid = result.tabState && Object.prototype.hasOwnProperty.call(result.tabState, "activeCid")
@@ -386,7 +383,10 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
         state.activeBvid = nextBvid;
         state.activePartKey = nextPartKey;
         state.tabState = result.tabState || null;
-        state.cache = isCacheForActiveVideo(result.cache, state.tabState) ? result.cache : null;
+        const nextCache = isCacheForActiveVideo(result.cache, state.tabState) ? result.cache : null;
+        state.cache = nextCid > 0 && isCacheForActiveVideo(state.cache, state.tabState)
+            ? globalThis.BilitatoPartCache.preserveSubtitle(nextCache, state.cache)
+            : nextCache;
         state.settings = result.settings || {};
         logPartScopeDiagnostic("bootstrap_cache_applied", {
             selected: !!state.cache,
@@ -399,8 +399,11 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
             state.initialized = true;
         }
         state.providers = result.providers || {};
-        state.settingsUiOptions = await contentAction("get-settings-ui-options").catch(() => state.settingsUiOptions);
+        const settingsUiOptions = await contentAction("get-settings-ui-options").catch(() => state.settingsUiOptions);
+        if (refreshId !== stateRefreshId) return;
         const subtitleOptionState = await contentAction("get-subtitle-options").catch(() => null);
+        if (refreshId !== stateRefreshId) return;
+        state.settingsUiOptions = settingsUiOptions;
         state.subtitleOptions = Array.isArray(subtitleOptionState?.options) ? subtitleOptionState.options : [];
         state.activeSubtitleId = String(subtitleOptionState?.activeId || state.cache?.subtitleLanguage || "");
         state.feedback = result.feedback || null;
@@ -425,6 +428,7 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
         checkLatestVersionAvailability().catch(() => {});
         if (hydrate) refreshAnnouncementUnreadState().catch(() => {});
     } catch (error) {
+        if (refreshId !== stateRefreshId) return;
         if (!quiet) {
             state.error = error?.message || "读取失败";
             state.errorCode = error?.code || "";
@@ -831,7 +835,7 @@ function taskErrorHtml(task, retryAction) {
     const message = error.message || state.tabState?.lastError || "任务失败，请重试";
     const mapper = globalThis.BilitatoContentErrorMessages;
     if (mapper?.mapErrorToView && mapper?.renderErrorPanel) {
-        const view = mapper.mapErrorToView({ ...error, message });
+        const view = mapper.mapErrorToView({ ...error, message }, "任务失败，请重试", { provider: state.settings?.provider || "" });
         if (view && view.presentation !== "toast") return mapper.renderErrorPanel(view, retryAction);
     }
     return `<div class="task-error-card"><strong>${status === "timeout" ? "处理超时" : "处理失败"}</strong><span>${escapeHtml(message)}</span><div class="task-error-actions"><button class="btn secondary" data-action="${retryAction}">重试</button><button class="btn secondary" data-nav="settings">去设置</button></div></div>`;
@@ -1170,7 +1174,6 @@ function renderSettings() {
     const mimoTokenPlanRegion = normalizeMimoTokenPlanRegionInput(settings.mimoTokenPlanRegion);
     const mimoTokenPlanRegionMode = normalizeMimoTokenPlanRegionModeInput(settings.mimoTokenPlanRegionMode);
     const mimoTokenPlanRegionSelection = mimoTokenPlanRegionMode === "auto" ? "auto" : mimoTokenPlanRegion;
-    const mimoTokenPlanRegionVisible = settings.provider === "mimo" || asrProvider === "mimo" ? "" : "settings-hidden";
     const guidedVisible = promptSettings.mode === "custom" ? "settings-hidden" : "";
     const customPromptVisible = promptSettings.mode === "custom" ? "" : "settings-hidden";
     const cloudCachePrefs = normalizeCloudCachePrefs(state.cloudCachePrefs);
@@ -1197,7 +1200,7 @@ function renderSettings() {
                     <div class="field"><label>Base URL</label><input id="setting-base-url" value="${escapeHtml(settings.customBaseUrl || "")}" placeholder="示例：https://api.example.com/v1"></div>
                     <button type="button" class="panel-btn ghost" data-action="authorize-custom-origin">授权当前域名</button>
                 </div>
-                <div id="setting-mimo-token-plan-region-field" class="field ${mimoTokenPlanRegionVisible}"><label>MiMo Token Plan 区域</label><select id="setting-mimo-token-plan-region"><option value="auto" ${mimoTokenPlanRegionSelection === "auto" ? "selected" : ""}>自动（当前：${MIMO_TOKEN_PLAN_REGION_LABELS[mimoTokenPlanRegion]}）</option>${Object.entries(MIMO_TOKEN_PLAN_REGION_LABELS).map(([value, label]) => `<option value="${value}" ${mimoTokenPlanRegionSelection === value ? "selected" : ""}>固定为${label}</option>`).join("")}</select><div class="settings-model-hint">自动模式默认从中国大陆开始，鉴权或区域不匹配时尝试其他区域并记住成功结果；普通 sk- 密钥不受影响。</div></div>
+                <span data-mimo-region-slot="main" hidden></span>
             </div>
             <div class="settings-group">
                 <div class="settings-group-title" id="setting-asr-section">ASR 音频识别</div>
@@ -1216,6 +1219,8 @@ function renderSettings() {
                     <div class="settings-provider-url">${DEFAULT_MIMO_ASR_BASE_URL}</div>
                     <div class="field"><label>小米 MiMo API Key</label>${secretField("setting-mimo-key", settings.mimoApiKey, "示例：sk-xxxxx / tp-xxxxx")}</div>
                     <div class="field"><label>小米 MiMo 模型</label><input id="setting-mimo-model" value="${DEFAULT_MIMO_ASR_MODEL}" readonly></div>
+                    <span data-mimo-region-slot="asr" hidden></span>
+                    <div data-mimo-region-field class="field settings-hidden"><label for="setting-mimo-token-plan-region">MiMo Token Plan 区域</label><select id="setting-mimo-token-plan-region"><option value="auto" ${mimoTokenPlanRegionSelection === "auto" ? "selected" : ""}>自动（当前：${MIMO_TOKEN_PLAN_REGION_LABELS[mimoTokenPlanRegion]}）</option>${Object.entries(MIMO_TOKEN_PLAN_REGION_LABELS).map(([value, label]) => `<option value="${value}" ${mimoTokenPlanRegionSelection === value ? "selected" : ""}>固定为${label}</option>`).join("")}</select><div class="settings-model-hint">自动模式默认从中国大陆开始，鉴权或区域不匹配时尝试其他区域并记住成功结果；普通 sk- 密钥不受影响。</div></div>
                 </div>
             </div>
             <div class="settings-group">
@@ -1337,6 +1342,7 @@ function render() {
     else if (state.activePage === "export") content = renderExport();
     else content = renderCC();
     renderShell(content);
+    if (state.activePage === "settings") updateMimoRegionPlacement();
     requestAnimationFrame(() => {
         enhanceSettingsSelects();
         bindSubtitleFollow();
@@ -1508,9 +1514,11 @@ async function runTask(tasks, label) {
 }
 
 function startChatStream(text) {
+    if (state.chatStreaming) return;
     const messageId = `side_${Date.now().toString(36)}`;
     const requestPartKey = getActivePartKey();
     state.chatDraft = "";
+    state.chatGuideHidden = true;
     state.chatStreaming = { messageId, question: text, answer: "", partKey: requestPartKey };
     state.error = "";
     render();
@@ -1582,10 +1590,13 @@ function startChatStream(text) {
             return;
         }
         if (message.type === "error") {
+            const completed = state.chatStreaming;
+            if (completed && !state.chatDraft) state.chatDraft = completed.question;
             state.error = message.error || "聊天失败";
             state.chatStreaming = null;
             state.chatPort = null;
             port.disconnect();
+            render();
             refreshState({ quiet: true });
         }
     });
@@ -1757,13 +1768,8 @@ async function handleAction(actionNode) {
         return;
     }
     if (action === "chat-suggest") {
-        const input = document.getElementById("chat-input");
-        if (input) {
-            state.chatDraft = String(actionNode.dataset.text || "");
-            state.chatGuideHidden = true;
-            input.value = state.chatDraft;
-            input.focus();
-        }
+        const text = String(actionNode.dataset.text || "").trim();
+        if (text) startChatStream(text);
         return;
     }
     if (action === "transcribe") return contentAction("transcribe");
@@ -2134,6 +2140,13 @@ app.addEventListener("input", (event) => {
     }
 });
 
+function updateMimoRegionPlacement() {
+    globalThis.BilitatoContentSettings.placeMimoRegionField(app, {
+        provider: document.getElementById("setting-provider")?.value,
+        asrProvider: document.getElementById("setting-asr-provider")?.value
+    });
+}
+
 app.addEventListener("change", (event) => {
     if (event.target.id === "chat-reasoning-effort") {
         state.settings = {
@@ -2164,8 +2177,7 @@ app.addEventListener("change", (event) => {
             ?.classList.toggle("settings-hidden", event.target.value !== "modelscope");
         document.getElementById("setting-custom-provider-fields")
             ?.classList.toggle("settings-hidden", event.target.value !== "custom");
-        document.getElementById("setting-mimo-token-plan-region-field")
-            ?.classList.toggle("settings-hidden", event.target.value !== "mimo" && document.getElementById("setting-asr-provider")?.value !== "mimo");
+        updateMimoRegionPlacement();
         const modelSelect = document.getElementById("setting-model-select");
         const modelInput = document.getElementById("setting-model");
         const apiInput = document.getElementById("setting-api-key");
@@ -2193,8 +2205,7 @@ app.addEventListener("change", (event) => {
         document.getElementById("setting-asr-groq-fields")?.classList.toggle("settings-hidden", event.target.value !== "groq");
         document.getElementById("setting-asr-siliconflow-fields")?.classList.toggle("settings-hidden", event.target.value !== "siliconflow");
         document.getElementById("setting-asr-mimo-fields")?.classList.toggle("settings-hidden", event.target.value !== "mimo");
-        document.getElementById("setting-mimo-token-plan-region-field")
-            ?.classList.toggle("settings-hidden", event.target.value !== "mimo" && document.getElementById("setting-provider")?.value !== "mimo");
+        updateMimoRegionPlacement();
     }
     if (event.target.id === "setting-prompt-mode") {
         document.getElementById("setting-prompt-guided-fields")?.classList.toggle("settings-hidden", event.target.value === "custom");

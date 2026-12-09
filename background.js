@@ -1,3 +1,4 @@
+import "./content/partCache.js";
 import SubtitleProcessor from "./utils/subtitleProcessor.js";
 import { robustJSONParse } from "./utils/jsonParse.js";
 import { callAI, callAIStream, PROVIDERS, resolveProviderScopedModel } from "./utils/providerAdapter.js";
@@ -26,6 +27,7 @@ import {
 import {
     buildGroqQuotaLine,
     buildGroqTranscriptionPrompt,
+    isSiliconFlowAsrModelUnavailable,
     parseGroqQuotaHeaders,
     parseRetryAfterSeconds
 } from "./utils/asrTranscription.js";
@@ -1990,6 +1992,7 @@ chrome.runtime.onInstalled.addListener(async (details = {}) => {
 
 chrome.tabs.onRemoved?.addListener((tabId) => {
     abortTabOperations(tabId, "aborted");
+    lastSubtitleSync.delete(tabId);
 });
 
 chrome.tabs.onUpdated?.addListener((tabId, changeInfo) => {
@@ -2338,8 +2341,11 @@ async function handleMessage(msg, sender) {
     }
     const tabId = msg.tabId || sender.tab?.id;
     if (msg.action === "SUBTITLE_CAPTURED") {
-        await handleSubtitleCaptured(tabId, msg.payload);
-        return {};
+        try {
+            return await handleSubtitleCaptured(tabId, msg.payload) || { status: "failed" };
+        } catch (error) {
+            return { ...serializeAppError(error), status: "failed" };
+        }
     }
     if (msg.action === "SET_ACTIVE_PART") {
         if (!tabId) return {};
@@ -2351,11 +2357,12 @@ async function handleMessage(msg, sender) {
             activeCid: Number.isFinite(cid) && cid > 0 ? cid : 0,
             activeTid: String(msg?.tid || "").trim() || null,
             activePartCount: Math.max(0, Math.floor(Number(msg?.partCount || 0))),
+            subtitleNavigationId: String(msg.navigationId || ""),
             updatedAt: Date.now()
         });
-        if (Number.isFinite(cid) && cid > 0 && Number(msg?.partCount || 0) === 1 && !String(msg?.tid || "").trim()) {
+        if (Number.isFinite(cid) && cid > 0 && Number(msg?.partCount || 0) === 1 && Number(msg?.tid || 1) === 1) {
             await promotePendingSinglePartCache(bvid, cid).catch(() => {});
-            await promotePendingSinglePartTaskState(tabId, bvid, cid).catch(() => {});
+            await promotePendingSinglePartTaskState(tabId, bvid, cid, String(msg.navigationId || "")).catch(() => {});
         }
         return {};
     }
@@ -2448,7 +2455,7 @@ async function handleMessage(msg, sender) {
     }
     if (msg.action === "GET_BOOTSTRAP") {
         if (!tabId) return { tabState: null, cache: null };
-        const tabState = await getTabState(tabId);
+        let tabState = await getTabState(tabId);
         const settings = await getResolvedSettings();
         if (tabState?.activeBvid && msg?.skipCloud !== true) {
             await hydrateCloudCacheIfNeeded(tabState.activeBvid, CLOUD_CACHE_KEYS, settings, {
@@ -2457,6 +2464,7 @@ async function handleMessage(msg, sender) {
                 partCount: Number(tabState?.activePartCount || 0)
             });
         }
+        tabState = await getTabState(tabId);
         const rawCache = tabState?.activeBvid ? await getCache(tabState.activeBvid) : null;
         const cache = selectCachePart(rawCache, {
             bvid: tabState?.activeBvid || "",
@@ -2810,6 +2818,12 @@ function isAsrSubtitleSource(source) {
 function isNoTimestampSubtitleSource(source) {
     const value = String(source || "").toLowerCase();
     return value === "siliconflow" || value === "funasr" || value === "mimo";
+}
+
+function buildProcessedSubtitle(rawSubtitle, subtitleSource) {
+    return isNoTimestampSubtitleSource(subtitleSource)
+        ? rawSubtitle
+        : SubtitleProcessor.process(rawSubtitle);
 }
 
 function isNoTimestampSubtitleCache(cache = {}) {
@@ -3455,6 +3469,10 @@ class ContentProvider {
         if (!bvid) throw new Error("未找到视频标识，无法转录");
         const cid = Number(payload?.cid || tabState?.activeCid || 0);
         const tid = payload?.tid || tabState?.activeTid || null;
+        const navigationId = payload?.navigationId || tabState?.subtitleNavigationId || "";
+        const scope = { navigationId, bvid, cid };
+        const updateProgressState = (patch) => updateTabState(tabId, patch, navigationId);
+        const notifyProgress = (status) => notifyTranscribeStatus(tabId, { ...scope, ...status });
         const title = String(payload?.title || "").trim();
         const normalizedSettings = await getResolvedSettings();
         const requestedAsrProvider = String(normalizedSettings.asrProvider || "groq").toLowerCase();
@@ -3538,19 +3556,18 @@ class ContentProvider {
                     ...payloadAudioSummary
                 }
             });
-            await updateTabState(tabId, {
+            await updateProgressState({
                 activeBvid: bvid,
                 activeCid: Number.isFinite(cid) ? cid : 0,
                 activeTid: tid || null,
-                subtitleSource,
                 transcriptionProgress: 5,
                 updatedAt: Date.now()
             });
-            await notifyTranscribeStatus(tabId, { stage: "start", level: "info", text: "检测到无字幕，正在转录音轨...", progress: 5, bvid });
+            await notifyProgress({ stage: "start", level: "info", text: "正在转录音轨...", progress: 5 });
             if (asrProvider === "groq") {
-                await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: 12, updatedAt: Date.now() });
-                await notifyTranscribeStatus(tabId, { stage: "connectivity_check", level: "info", text: "正在检查 Groq 服务器连接...", progress: 12, bvid });
-                await this.ensureGroqConnectivity(asrApiKey, tabId, bvid, operationController.signal, asrBaseUrl);
+                await updateProgressState({ transcriptionProgress: 12, updatedAt: Date.now() });
+                await notifyProgress({ stage: "connectivity_check", level: "info", text: "正在检查 Groq 服务器连接...", progress: 12 });
+                await this.ensureGroqConnectivity(asrApiKey, tabId, bvid, operationController.signal, asrBaseUrl, scope);
             }
             const media = await this.extractAudioSourceFromTab(tabId, { ...payload, asrProvider });
             if (!media?.url) throw new Error("未提取到音轨地址，可能是付费视频、CDN 限制或页面未完成加载");
@@ -3590,14 +3607,17 @@ class ContentProvider {
                     }
                 });
             }
-            await updateTabState(tabId, {
+            if ((mediaPageBvid && mediaPageBvid !== bvid) || (cid > 0 && effectiveCid !== cid)) {
+                throw createAppError("PART_IDENTITY_MISMATCH", "音轨与当前分 P 不一致，请重试");
+            }
+            await updateProgressState({
                 activeBvid: bvid,
                 activeCid: Number.isFinite(effectiveCid) ? effectiveCid : 0,
                 activeTid: effectiveTid,
                 transcriptionProgress: 20,
                 updatedAt: Date.now()
             });
-            await notifyTranscribeStatus(tabId, { stage: "download", level: "info", text: "正在下载音轨...", progress: 20, bvid });
+            await notifyProgress({ stage: "download", level: "info", text: "正在下载音轨...", progress: 20 });
             const audioFetchStartedAt = Date.now();
             const shouldAllowOversizeDownload = true;
             const audioFetchResult = await this.fetchAudioResourceWithFallback(
@@ -3611,8 +3631,8 @@ class ContentProvider {
             );
             const audioBlob = audioFetchResult.blob;
             const selectedAudioUrl = audioFetchResult.url;
-            await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: 56, updatedAt: Date.now() });
-            await notifyTranscribeStatus(tabId, { stage: "prepare_upload", level: "info", text: `下载完成，正在准备上传到 ${asrDisplayName}...`, progress: 56, bvid });
+            await updateProgressState({ transcriptionProgress: 56, updatedAt: Date.now() });
+            await notifyProgress({ stage: "prepare_upload", level: "info", text: `下载完成，正在准备上传到 ${asrDisplayName}...`, progress: 56 });
             const audioFetchMs = Date.now() - audioFetchStartedAt;
             const audioDigest = await summarizeAudioBlob(audioBlob);
             assertAsrAudioNotReused(bvid, audioDigest, {
@@ -3638,8 +3658,8 @@ class ContentProvider {
             let transcription;
             const asrRequestStartedAt = Date.now();
             if (asrProvider === "mimo" || audioBlob.size >= asrMaxAudioBytes) {
-                await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: 58, updatedAt: Date.now() });
-                await notifyTranscribeStatus(tabId, {
+                await updateProgressState({ transcriptionProgress: 58, updatedAt: Date.now() });
+                await notifyProgress({
                     stage: "chunk_prepare",
                     level: "info",
                     text: asrProvider === "mimo"
@@ -3656,6 +3676,7 @@ class ContentProvider {
                         asrModel,
                         maxAudioBytes: asrMaxAudioBytes,
                         audioUrl: selectedAudioUrl,
+                        scope,
                         signal: operationController.signal
                     })
                     : await this.requestGroqChunkedTranscription(audioBlob, {
@@ -3670,22 +3691,23 @@ class ContentProvider {
                         mimoTokenPlanRegionMode,
                         maxAudioBytes: asrMaxAudioBytes,
                         audioUrl: selectedAudioUrl,
+                        scope,
                         signal: operationController.signal
                     });
             } else {
                 const audioFile = new File([audioBlob], "audio.m4a", { type: audioBlob.type || "audio/mp4" });
-                await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: 55, updatedAt: Date.now() });
+                await updateProgressState({ transcriptionProgress: 55, updatedAt: Date.now() });
 
                 let fakeProgress = 55;
-                await notifyTranscribeStatus(tabId, { stage: "upload", level: "info", text: `正在上传音轨到 ${asrDisplayName}...`, progress: fakeProgress, bvid });
+                await notifyProgress({ stage: "upload", level: "info", text: `正在上传音轨到 ${asrDisplayName}...`, progress: fakeProgress });
 
                 let uploadStageActive = true;
                 const progressTimer = setInterval(() => {
                     if (!uploadStageActive || operationController.signal.aborted) return;
                     const inc = 2 + Math.floor(Math.random() * 2);
                     fakeProgress = Math.min(88, fakeProgress + inc);
-                    updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: fakeProgress, updatedAt: Date.now() }).catch(() => {});
-                    notifyTranscribeStatus(tabId, {
+                    updateProgressState({ transcriptionProgress: fakeProgress, updatedAt: Date.now() }).catch(() => {});
+                    notifyProgress({
                         stage: "upload",
                         level: "info",
                         text: `正在上传音轨到 ${asrDisplayName}...`,
@@ -3696,8 +3718,8 @@ class ContentProvider {
 
                 try {
                     transcription = asrProvider === "siliconflow"
-                        ? await this.requestSiliconFlowTranscription(audioFile, asrApiKey, asrModel, tabId, bvid, operationController.signal)
-                        : await this.requestGroqTranscription(audioFile, asrApiKey, asrModel, tabId, bvid, title || media.title || "", operationController.signal, asrBaseUrl);
+                        ? await this.requestSiliconFlowTranscription(audioFile, asrApiKey, asrModel, tabId, bvid, operationController.signal, scope)
+                        : await this.requestGroqTranscription(audioFile, asrApiKey, asrModel, tabId, bvid, title || media.title || "", operationController.signal, asrBaseUrl, scope);
                 } finally {
                     uploadStageActive = false;
                     clearInterval(progressTimer);
@@ -3719,34 +3741,35 @@ class ContentProvider {
                 }
             });
 
-            await notifyTranscribeStatus(tabId, { stage: "parse", level: "info", text: `${asrDisplayName} 正在解析中文字幕...`, progress: 90, bvid });
-            await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: 90, updatedAt: Date.now() });
+            await notifyProgress({ stage: "parse", level: "info", text: `${asrDisplayName} 正在解析中文字幕...`, progress: 90 });
+            await updateProgressState({ transcriptionProgress: 90, updatedAt: Date.now() });
             const rows = this.mapTranscriptionToRows(transcription.data, { noTimestamp: asrProvider === "siliconflow" || asrProvider === "mimo" });
             if (!rows.length) throw new Error("转录返回为空，未生成可用字幕");
-            await handleSubtitleCaptured(tabId, {
+            const stored = await handleSubtitleCaptured(tabId, {
                 bvid,
                 cid: Number.isFinite(effectiveCid) ? effectiveCid : 0,
                 tid: effectiveTid,
+                navigationId,
                 title: title || media.title || "",
                 subtitle: rows,
                 source: subtitleSource
             });
-            await updateTabState(tabId, {
-                activeBvid: bvid,
-                activeCid: Number.isFinite(effectiveCid) ? effectiveCid : 0,
-                activeTid: effectiveTid,
-                subtitleSource,
-                transcriptionProgress: 100,
-                updatedAt: Date.now()
-            });
-            await notifyTranscribeStatus(tabId, {
-                stage: "done",
-                level: "success",
-                text: "转录成功，已写入字幕",
-                progress: 100,
-                quotaLine: buildGroqQuotaLine(transcription.quota),
-                bvid
-            });
+            if (stored?.status !== "stored") throw createAppError("ASR_SUBTITLE_SAVE_FAILED", "转录字幕暂未写入缓存，请重试");
+            const active = await getTabState(tabId);
+            if (normalizeBvid(active?.activeBvid) === bvid && Number(active?.activeCid || 0) === stored.cid
+                && (!navigationId || active.subtitleNavigationId === navigationId)) {
+                await updateProgressState({ subtitleSource, transcriptionProgress: 100, updatedAt: Date.now() });
+                await notifyProgress({
+                    stage: "done",
+                    level: "success",
+                    text: "转录成功，已写入字幕",
+                    progress: 100,
+                    quotaLine: buildGroqQuotaLine(transcription.quota),
+                    bvid,
+                    cid: stored.cid,
+                    navigationId
+                });
+            }
             logASR.info("asr_success", {
                 bvid,
                 task: "asr",
@@ -3813,8 +3836,8 @@ class ContentProvider {
                     })
                 }, normalizedSettings);
             }
-            await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: 0, updatedAt: Date.now() });
-            await notifyTranscribeStatus(tabId, {
+            await updateProgressState({ transcriptionProgress: 0, updatedAt: Date.now() });
+            await notifyProgress({
                 stage: "error",
                 level: "error",
                 text: error?.message || "转录失败，请重试",
@@ -3837,7 +3860,8 @@ class ContentProvider {
                 detail: {
                     run_id: asrRunId,
                     tab_id: tabId,
-                    cid: Number.isFinite(cid) ? cid : 0
+                    cid: Number.isFinite(cid) ? cid : 0,
+                    asr_model: asrModel
                 }
             });
             if (usageBlocked) logASR.warn("asr_blocked", failureLog);
@@ -4196,7 +4220,7 @@ class ContentProvider {
         throw lastError || new Error("所有音轨 CDN 均下载失败");
     }
 
-    static async ensureGroqConnectivity(groqApiKey, tabId, bvid = "", externalSignal = null, baseUrl = DEFAULT_GROQ_BASE_URL) {
+    static async ensureGroqConnectivity(groqApiKey, tabId, bvid = "", externalSignal = null, baseUrl = DEFAULT_GROQ_BASE_URL, scope = {}) {
         const controller = new AbortController();
         const forwardAbort = () => controller.abort(externalSignal?.reason || "aborted");
         if (externalSignal) {
@@ -4212,15 +4236,19 @@ class ContentProvider {
                 signal: controller.signal
             });
             if (!response.ok) {
-                const detail = await response.text().catch(() => "");
+                const responseText = await response.text().catch(() => "");
+                const detail = groqApiKey ? responseText.replaceAll(groqApiKey, "[Filtered]") : responseText;
                 if (response.status === 401) {
-                    throw createAppError("HTTP_401", "Groq API Key 无效，请检查设置中的 Groq API Key。", { status: response.status });
+                    throw createAppError("HTTP_401", "Groq API Key 无效，请检查设置中的 Groq API Key。", {
+                        status: response.status,
+                        providerErrorMessage: detail
+                    });
                 }
                 if (response.status === 403) {
                     throw createAppError(
                         "ASR_GROQ_ACCESS_BLOCKED",
                         "Groq 服务器拒绝了当前网络请求（Forbidden），请检查代理或设备是否能正常访问国际互联网后重试。",
-                        { status: response.status, detail: detail.slice(0, 180) }
+                        { status: response.status, detail: detail.slice(0, 180), providerErrorMessage: detail }
                     );
                 }
                 throw createHttpError(response.status, `Groq 连接预检失败（HTTP ${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
@@ -4260,6 +4288,7 @@ class ContentProvider {
                 }
             });
             await notifyTranscribeStatus(tabId, {
+                ...scope,
                 stage: "error",
                 level: "error",
                 text: appError.message,
@@ -4273,7 +4302,7 @@ class ContentProvider {
         }
     }
 
-    static async requestGroqTranscription(audioFile, groqApiKey, groqModel, tabId, bvid = "", videoTitle = "", externalSignal = null, baseUrl = DEFAULT_GROQ_BASE_URL) {
+    static async requestGroqTranscription(audioFile, groqApiKey, groqModel, tabId, bvid = "", videoTitle = "", externalSignal = null, baseUrl = DEFAULT_GROQ_BASE_URL, scope = {}) {
         const providerLabel = "Groq";
         const formData = new FormData();
         formData.append("file", audioFile);
@@ -4326,7 +4355,7 @@ class ContentProvider {
                 status: response.status
             },
             updatedAt: Date.now()
-        });
+        }, scope.navigationId);
         if (!response.ok) {
             const detail = await response.text().catch(() => "");
             if (response.status === 429) {
@@ -4339,8 +4368,9 @@ class ContentProvider {
                         status: response.status
                     },
                     updatedAt: Date.now()
-                });
+                }, scope.navigationId);
                 await notifyTranscribeStatus(tabId, {
+                    ...scope,
                     stage: "error",
                     level: "error",
                     text: retryAfterSec > 0 ? `${providerLabel} 限流，请等待 ${retryAfterSec} 秒后重试` : `${providerLabel} 限流，请稍后重试`,
@@ -4354,6 +4384,7 @@ class ContentProvider {
             throw createHttpError(response.status, `${providerLabel} 转录失败（${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
         }
         await notifyTranscribeStatus(tabId, {
+            ...scope,
             stage: "upload",
             level: "info",
             text: "上传进度：100%",
@@ -4405,8 +4436,9 @@ class ContentProvider {
             if (chunks.some((chunk) => chunk.bytes >= maxAudioBytes)) {
                 throw createAppError("ASR_CHUNKING_UNSUPPORTED", "自动切片后单段音轨仍超出限制，请稍后再试");
             }
-            await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: 68, updatedAt: Date.now() });
+            await updateTabState(tabId, { transcriptionProgress: 68, updatedAt: Date.now() }, options.scope?.navigationId);
             await notifyTranscribeStatus(tabId, {
+                ...options.scope,
                 stage: "upload",
                 level: "info",
                 text: `正在转录 ${chunks.length} 段音轨...`,
@@ -4414,6 +4446,7 @@ class ContentProvider {
                 bvid
             });
             const chunkResult = await requestOffscreenChunkTranscriptionAll({
+                ...options.scope,
                 sessionId: chunkSessionId,
                 provider,
                 tabId,
@@ -4432,7 +4465,7 @@ class ContentProvider {
                 && chunkResult?.mimoTokenPlanRegion) {
                 await rememberMimoTokenPlanRegion(chunkResult.mimoTokenPlanRegion).catch(() => {});
             }
-            await recordAsrChunkingDebugState(tabId, chunkResult?.diagnostics || null);
+            await recordAsrChunkingDebugState(tabId, chunkResult?.diagnostics || null, options.scope?.navigationId);
             return {
                 data: {
                     text: mergedRows.map((row) => row.text).join(" ").trim(),
@@ -4500,8 +4533,9 @@ class ContentProvider {
             if (chunks.some((chunk) => chunk.bytes >= maxAudioBytes)) {
                 throw createAppError("ASR_CHUNKING_UNSUPPORTED", "自动切片后单段音轨仍超出限制，请稍后再试");
             }
-            await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: 68, updatedAt: Date.now() });
+            await updateTabState(tabId, { transcriptionProgress: 68, updatedAt: Date.now() }, options.scope?.navigationId);
             await notifyTranscribeStatus(tabId, {
+                ...options.scope,
                 stage: "upload",
                 level: "info",
                 text: `正在转录 ${chunks.length} 段音轨...`,
@@ -4509,6 +4543,7 @@ class ContentProvider {
                 bvid
             });
             const chunkResult = await requestOffscreenChunkTranscriptionAll({
+                ...options.scope,
                 sessionId: chunkSessionId,
                 provider: "siliconflow",
                 tabId,
@@ -4517,7 +4552,7 @@ class ContentProvider {
                 model: asrModel
             });
             const mergedRows = Array.isArray(chunkResult?.rows) ? chunkResult.rows : [];
-            await recordAsrChunkingDebugState(tabId, chunkResult?.diagnostics || null);
+            await recordAsrChunkingDebugState(tabId, chunkResult?.diagnostics || null, options.scope?.navigationId);
             return {
                 data: {
                     text: mergedRows.map((row) => row.text).join(" ").trim()
@@ -4542,7 +4577,7 @@ class ContentProvider {
         }
     }
 
-    static async requestSiliconFlowTranscription(audioFile, apiKey, model, tabId, bvid = "", externalSignal = null) {
+    static async requestSiliconFlowTranscription(audioFile, apiKey, model, tabId, bvid = "", externalSignal = null, scope = {}) {
         const formData = new FormData();
         formData.append("file", audioFile);
         formData.append("model", model || "FunAudioLLM/SenseVoiceSmall");
@@ -4588,11 +4623,15 @@ class ContentProvider {
             if (response.status === 429) {
                 throw createAppError("ASR_RATE_LIMIT", "硅基流动限流，请稍后重试", { status: response.status });
             }
+            if (isSiliconFlowAsrModelUnavailable(response.status, detail)) {
+                throw createAppError("ASR_SILICONFLOW_MODEL_UNAVAILABLE", "硅基流动转录模型不可用", { status: response.status });
+            }
             const error = createHttpError(response.status, `硅基流动转录失败（${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
             error.code = "ASR_SILICONFLOW_FAILED";
             throw error;
         }
         await notifyTranscribeStatus(tabId, {
+            ...scope,
             stage: "upload",
             level: "info",
             text: "上传进度：100%",
@@ -4654,11 +4693,13 @@ async function notifyTranscribeStatus(tabId, payload) {
         retry_after: Number(payload?.retryAfterSec || 0)
     });
     if (Number(payload?.retryAfterSec || 0) > 0) {
-        startRetryCountdown(tabId, Number(payload.retryAfterSec), payload?.bvid || "");
+        startRetryCountdown(tabId, Number(payload.retryAfterSec), {
+            bvid: payload.bvid, cid: payload.cid, navigationId: payload.navigationId
+        });
     }
 }
 
-function startRetryCountdown(tabId, retryAfterSec, bvid = "") {
+function startRetryCountdown(tabId, retryAfterSec, scope = {}) {
     const maxSeconds = Math.max(0, Math.floor(retryAfterSec || 0));
     if (!maxSeconds) return;
     let remain = maxSeconds;
@@ -4673,7 +4714,7 @@ function startRetryCountdown(tabId, retryAfterSec, bvid = "") {
                     level: "info",
                     text: "可以重试转录了",
                     retryAfterSec: 0,
-                    bvid
+                    ...scope
                 });
             } catch (_) {}
             return;
@@ -4685,7 +4726,7 @@ function startRetryCountdown(tabId, retryAfterSec, bvid = "") {
                 level: "info",
                 text: `请等待 ${remain} 秒后重试`,
                 retryAfterSec: remain,
-                bvid
+                ...scope
             });
         } catch (_) {
             clearInterval(timer);
@@ -4755,7 +4796,9 @@ async function resolveSubtitleCaptureIdentity(tabId, payload = {}) {
             rawBvid = String(results?.[0]?.result || "").trim();
         } catch (_) {}
     }
-    if (!rawBvid) return { cid: currentCid, partCount: currentPartCount };
+    if (!rawBvid || normalizeBvid(rawBvid) !== normalizeBvid(payload?.bvid)) {
+        return { cid: currentCid, partCount: currentPartCount };
+    }
 
     const pageResolved = await resolveBiliPagelistIdentityInPage(
         tabId,
@@ -4825,6 +4868,11 @@ async function handleSubtitleCaptured(tabId, payload) {
     const cid = Number(resolvedIdentity.cid || payload.cid || 0);
     const tid = payload.tid || null;
     const partCount = Math.max(0, Math.floor(Number(resolvedIdentity.partCount || payload?.partCount || 0)));
+    const navigationId = String(payload.navigationId || "");
+    if (!(cid > 0)) {
+        logBackground.info("subtitle_waiting_for_identity", { bvid, detail: { p: payload.p, navigation_id: navigationId } });
+        return { status: "pending_identity", cid, partCount };
+    }
     const subtitleSource = String(payload?.source || "official");
     const subtitleLanguage = String(payload?.subtitleLanguage || "").trim();
     const subtitleLanguageLabel = String(payload?.subtitleLanguageLabel || subtitleLanguage || "").trim();
@@ -4845,8 +4893,9 @@ async function handleSubtitleCaptured(tabId, payload) {
     const existing = await getCache(bvid);
     const existingPart = selectCachePart(existing, { bvid, cid, tid, partCount }) || {};
     const rawSubtitle = normalizeRawSubtitle(payload.subtitle || []);
+    if (!rawSubtitle.length) return { status: "failed", message: "字幕没有可保存的内容" };
     const rawHash = makeSubtitleHash(rawSubtitle);
-    if (existingPart?.rawHash && existingPart.rawHash === rawHash) {
+    if (existingPart?.rawHash === rawHash && isEqualJSON(existingPart.rawSubtitle, rawSubtitle)) {
         logBackground.debug("subtitle_duplicate_ignore", { bvid, tab_id: tabId, raw_hash: rawHash });
         logBackground.info("subtitle_read_skipped", {
             task: "subtitle",
@@ -4889,17 +4938,6 @@ async function handleSubtitleCaptured(tabId, payload) {
             });
             nextCache = await getCache(bvid);
         }
-        await updateTabState(tabId, {
-            activeBvid: bvid,
-            activeCid: Number.isFinite(cid) ? cid : 0,
-            activeTid: tid,
-            activePartCount: partCount,
-            subtitleSource,
-            subtitleLanguage,
-            subtitleLanguageLabel,
-            transcriptionProgress: isAsrSubtitleSource(subtitleSource) ? 100 : 0,
-            updatedAt: Date.now()
-        });
         if (isAsrSubtitleSource(subtitleSource)) {
             const settings = await getResolvedSettings();
             queueBackgroundOperation("cloud_subtitle_cache", () => persistCloudSubtitlePatch(bvid, settings, nextCache, {
@@ -4910,12 +4948,13 @@ async function handleSubtitleCaptured(tabId, payload) {
             }), { bvid, cid });
         }
         const nextPartCache = selectCachePart(nextCache, { bvid, cid, tid, partCount });
-        if (nextPartCache) await pushSubtitleSyncToTab(tabId, bvid, nextPartCache, "duplicate");
-        return;
+        if (hasTaskResult(nextPartCache, "subtitle")) {
+            await pushSubtitleSyncToTab(tabId, bvid, nextPartCache, "duplicate", navigationId);
+            return { status: "stored", cid, partCount };
+        }
+        return { status: "failed", cid, partCount };
     }
-    const processedSubtitle = isNoTimestampSubtitleSource(subtitleSource)
-        ? rawSubtitle
-        : SubtitleProcessor.process(rawSubtitle);
+    const processedSubtitle = buildProcessedSubtitle(rawSubtitle, subtitleSource);
     const processedHash = makeSubtitleHash(processedSubtitle);
     if (rawSubtitle.length > 0 && processedSubtitle.length === 0) {
         const first = rawSubtitle[0] || {};
@@ -4962,25 +5001,6 @@ async function handleSubtitleCaptured(tabId, payload) {
             part_count: partCount
         }
     });
-    await updateTabState(tabId, {
-        activeBvid: bvid,
-        activeCid: Number.isFinite(cid) ? cid : 0,
-        activeTid: tid,
-        activePartCount: partCount,
-        subtitleSource,
-        subtitleLanguage,
-        subtitleLanguageLabel,
-        transcriptionProgress: isAsrSubtitleSource(subtitleSource) ? 100 : 0,
-        lastError: "",
-        taskStatus: {
-            summary: "idle",
-            segments: "idle",
-            rumors: "idle",
-            chat: "idle"
-        },
-        taskErrors: {},
-        updatedAt: Date.now()
-    });
     const latestCache = await getCache(bvid);
     const latestPartCache = selectCachePart(latestCache, { bvid, cid, tid, partCount });
     if (isAsrSubtitleSource(subtitleSource)) {
@@ -4992,10 +5012,14 @@ async function handleSubtitleCaptured(tabId, payload) {
             tid
         }), { bvid, cid });
     }
-    if (latestPartCache) await pushSubtitleSyncToTab(tabId, bvid, latestPartCache, "fresh");
+    if (hasTaskResult(latestPartCache, "subtitle")) {
+        await pushSubtitleSyncToTab(tabId, bvid, latestPartCache, "fresh", navigationId);
+        return { status: "stored", cid, partCount };
+    }
+    return { status: "failed", cid, partCount };
 }
 
-async function pushSubtitleSyncToTab(tabId, bvid, cache, reason) {
+async function pushSubtitleSyncToTab(tabId, bvid, cache, reason, navigationId = "") {
     if (!tabId || !bvid) {
         logBackground.warn("subtitle_sync_discarded", {
             task: "subtitle",
@@ -5005,10 +5029,19 @@ async function pushSubtitleSyncToTab(tabId, bvid, cache, reason) {
         });
         return;
     }
-    const key = String(tabId);
     const normalizedBvid = normalizeBvid(bvid);
-    const prev = lastSubtitleSync.get(key);
-    if (reason !== "duplicate" && prev && prev.bvid === normalizedBvid && Date.now() - Number(prev.at || 0) < 300) {
+    const tabState = await getTabState(tabId);
+    if (normalizeBvid(tabState?.activeBvid) !== normalizedBvid
+        || Number(tabState?.activeCid || 0) !== Number(cache.cid || 0)
+        || (navigationId && tabState?.subtitleNavigationId !== navigationId)) {
+        logBackground.info("subtitle_sync_discarded", {
+            bvid: normalizedBvid, detail: { reason: "inactive_navigation", cid: cache.cid, navigation_id: navigationId }
+        });
+        return;
+    }
+    const key = `${tabId}|${navigationId || tabState.subtitleNavigationId || ""}|${normalizedBvid}|${cache.cid}`;
+    const prev = lastSubtitleSync.get(tabId);
+    if (prev?.key === key && prev.updatedAt === cache.updatedAt && prev.identity === cache.rawHash && prev.language === cache.subtitleLanguage) {
         logBackground.info("subtitle_sync_skipped", {
             task: "subtitle",
             bvid: normalizedBvid,
@@ -5016,8 +5049,8 @@ async function pushSubtitleSyncToTab(tabId, bvid, cache, reason) {
         });
         return;
     }
-    lastSubtitleSync.set(key, { bvid: normalizedBvid, at: Date.now() });
-    const tabState = await getTabState(tabId);
+    const delivery = { key, updatedAt: cache.updatedAt, identity: cache.rawHash, language: cache.subtitleLanguage };
+    lastSubtitleSync.set(tabId, delivery);
     try {
         const action = reason === "duplicate" ? "UPDATE_STATE" : "SUBTITLE_READY";
         const safeCache = normalizeCacheForUI(cache, normalizedBvid);
@@ -5027,6 +5060,7 @@ async function pushSubtitleSyncToTab(tabId, bvid, cache, reason) {
             cache: safeCache,
             subtitle: Array.isArray(safeCache?.rawSubtitle) ? safeCache.rawSubtitle : [],
             tabState: tabState || null,
+            navigationId: navigationId || tabState.subtitleNavigationId || "",
             reason
         });
         logBackground.info("subtitle_sync_sent", {
@@ -5040,6 +5074,7 @@ async function pushSubtitleSyncToTab(tabId, bvid, cache, reason) {
             }
         });
     } catch (error) {
+        if (lastSubtitleSync.get(tabId) === delivery) lastSubtitleSync.delete(tabId);
         logBackground.warn("subtitle_sync_failed", {
             task: "subtitle",
             bvid: normalizedBvid,
@@ -5108,16 +5143,6 @@ function normalizeTaskContext(raw) {
     };
 }
 
-function isCacheForTaskContext(cache = {}, taskContext = {}) {
-    const contextCid = Number(taskContext?.cid || 0);
-    const cacheCid = Number(cache?.cid || 0);
-    if (contextCid > 0 && cacheCid > 0 && contextCid !== cacheCid) return false;
-    const contextTid = String(taskContext?.tid || "").trim();
-    const cacheTid = String(cache?.tid || "").trim();
-    if (contextTid && cacheTid && contextTid !== cacheTid) return false;
-    return true;
-}
-
 function createVideoCachePartKey(bvid, cid) {
     const normalizedBvid = normalizeBvid(bvid);
     const normalizedCid = String(cid || "").trim();
@@ -5127,7 +5152,7 @@ function createVideoCachePartKey(bvid, cid) {
 function isPendingSinglePartContext(context = {}) {
     return !(Number(context?.cid || 0) > 0)
         && Number(context?.partCount || 0) === 1
-        && !String(context?.tid || "").trim();
+        && Number(context?.tid || 1) === 1;
 }
 
 function createVideoCachePartKeyForContext(bvid, context = {}) {
@@ -5176,38 +5201,35 @@ function selectCachePart(cache = {}, context = {}) {
     if (!cache || typeof cache !== "object") return cache;
     const cid = Number(context?.cid || 0);
     if (!(cid > 0)) {
-        if (Number(context?.partCount || 0) !== 1 || String(context?.tid || "").trim()) return null;
+        if (Number(context?.partCount || 0) !== 1 || Number(context?.tid || 1) !== 1) return null;
         const pendingPartKey = createVideoCachePartKeyForContext(cache.bvid || context.bvid, context);
         const pendingPart = pendingPartKey && cache.parts && typeof cache.parts === "object"
             ? cache.parts[pendingPartKey]
             : null;
         if (pendingPart && typeof pendingPart === "object") {
-            return { ...cache, ...cloneData(pendingPart), parts: cache.parts, subtitleVariants: cache.subtitleVariants };
+            return globalThis.BilitatoPartCache.mergePart(cache, cloneData(pendingPart));
         }
         const parts = cache.parts && typeof cache.parts === "object"
             ? Object.values(cache.parts).filter((part) => part && Number(part.cid || 0) > 0)
             : [];
         if (parts.length === 1) {
-            return { ...cache, ...cloneData(parts[0]), parts: cache.parts, subtitleVariants: cache.subtitleVariants };
+            return globalThis.BilitatoPartCache.mergePart(cache, cloneData(parts[0]));
         }
-        const hasRootSubtitle = Array.isArray(cache?.rawSubtitle) && cache.rawSubtitle.length
-            || Array.isArray(cache?.processedSubtitle) && cache.processedSubtitle.length;
-        return parts.length === 0 && (Number(cache.cid || 0) > 0 || hasRootSubtitle)
-            ? { ...cache, cid: Number(cache.cid || 0), pendingSinglePart: !(Number(cache.cid || 0) > 0) }
-            : null;
+        return parts.length === 0 && Number(cache.cid || 0) > 0 ? cache : null;
     }
     const partKey = createVideoCachePartKey(cache.bvid || context.bvid, cid);
     const part = partKey && cache.parts && typeof cache.parts === "object" ? cache.parts[partKey] : null;
     if (part && typeof part === "object") {
-        return { ...cache, ...cloneData(part), parts: cache.parts, subtitleVariants: cache.subtitleVariants };
+        return globalThis.BilitatoPartCache.mergePart(cache, cloneData(part));
     }
+    if (Number(cache.cid || 0) === cid && (cache.rawSubtitle?.length || cache.processedSubtitle?.length)) return cache;
     return null;
 }
 
 function getPartCacheForContext(cache = {}, bvid = "", context = {}) {
     const identity = resolvePartContext(bvid, context);
     const selected = selectCachePart(cache, identity);
-    if (!selected || !isCacheForTaskContext(selected, identity)) return null;
+    if (!globalThis.BilitatoPartCache.matchesPart(selected, identity)) return null;
     return selected;
 }
 
@@ -5251,6 +5273,9 @@ async function executeTasksForTab(tabId, tasks, force, taskContext = {}, request
     if (!bvid) throw new Error("未获取到视频字幕");
     const requestIdentity = resolvePartContext(bvid, taskContext);
     if (!requestIdentity.partKey) throw createAppError("PART_IDENTITY_PENDING", "正在识别当前分 P，请稍候再试");
+    if (requestIdentity.cid > 0 && requestIdentity.partCount === 1 && Number(requestIdentity.tid || 1) === 1) {
+        await promotePendingSinglePartCache(bvid, requestIdentity.cid);
+    }
     logPartScopeDiagnostic("task_request_identity", {
         tabId,
         feature: tasks.join(","),
@@ -5273,19 +5298,32 @@ async function executeTasksForTab(tabId, tasks, force, taskContext = {}, request
     const taskResults = {};
 
     if (hasSummarySegments) {
-        await setTaskStatus(tabId, ["summary", "segments"], "processing", "", taskContext);
-        const pairedResults = await runSummarySegmentsTasks(tabId, bvid, force, resolvedSettings, taskContext);
-        taskResults.summary = !!pairedResults?.summary?.ok;
-        taskResults.segments = !!pairedResults?.segments?.ok;
+        await setTaskStatus(tabId, ["summary", "segments"], "processing", "", requestIdentity);
+        try {
+            const pairedResults = await runSummarySegmentsTasks(tabId, bvid, force, resolvedSettings, taskContext);
+            taskResults.summary = !!pairedResults?.summary?.ok;
+            taskResults.segments = !!pairedResults?.segments?.ok;
+        } catch (error) {
+            const status = error?.code === "ABORTED" ? "idle" : resolveStatusByError(error);
+            await setTaskStatusMap(
+                tabId,
+                { summary: status, segments: status },
+                status === "idle" ? "" : error.message,
+                { summary: error, segments: error },
+                requestIdentity,
+                { onlyProcessing: true }
+            );
+            throw error;
+        }
     }
 
     if (otherTasks.length) {
-        await setTaskStatus(tabId, otherTasks, "processing", "", taskContext);
-        await Promise.all(otherTasks.map((task) => runSingleTask(tabId, bvid, task, force, resolvedSettings, taskContext)));
-        await setTaskStatus(tabId, otherTasks, "done", "", taskContext);
-        otherTasks.forEach((task) => {
+        await setTaskStatus(tabId, otherTasks, "processing", "", requestIdentity);
+        await Promise.all(otherTasks.map(async (task) => {
+            await runSingleTask(tabId, bvid, task, force, resolvedSettings, taskContext);
+            await setTaskStatus(tabId, [task], "done", "", requestIdentity);
             taskResults[task] = true;
-        });
+        }));
     }
 
     logBackground.info("task_finish", { tab_id: tabId, bvid, tasks });
@@ -5307,14 +5345,19 @@ async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {
         selected: !!cache,
         ...(cache ? buildPartScopeCacheMeta(cache) : {})
     });
-    if (!cache) throw createMissingSubtitleError();
+    if (!cache) {
+        const error = createMissingSubtitleError();
+        await setTaskStatusMap(tabId, { [task]: "error" }, error.message, { [task]: error }, identity);
+        throw error;
+    }
     if (!force && cache?.[task]) return cache[task];
-    const key = `${identity.partKey || bvid}|${task}`;
+    const key = `${identity.partKey || bvid}|${task}|${cache.rawHash || ""}|${cache.updatedAt || 0}`;
     const startedAt = Date.now();
     const taskId = String(taskContext?.sentryTaskId || "").trim() || createUsageTaskId(task);
     const usageTaskContext = {
         ...taskContext,
         ...identity,
+        subtitleSnapshot: cache,
         tabId,
         usageTaskId: taskId,
         usageFeatureName: task,
@@ -5428,12 +5471,13 @@ async function runSummarySegmentsTasks(tabId, bvid, force, settings, taskContext
             segments: { ok: true, data: cache.segments, error: null }
         };
     }
-    const key = `${identity.partKey || bvid}|summary_segments`;
+    const key = `${identity.partKey || bvid}|summary_segments|${cache.rawHash || ""}|${cache.updatedAt || 0}`;
     const startedAt = Date.now();
     const taskId = String(taskContext?.sentryTaskId || "").trim() || createUsageTaskId("summary_segments_merged");
     const usageTaskContext = {
         ...taskContext,
         ...identity,
+        subtitleSnapshot: cache,
         tabId,
         usageTaskId: taskId,
         usageFeatureName: "summary_segments_merged",
@@ -5610,8 +5654,9 @@ async function runChatForTab(tabId, text, messageId, requestedBvid = "", taskCon
             const aiRes = await callAIWithTimeout(resolvedSettings, [{ role: "user", content: prompt }], TASK_TIMEOUT_MS, { tabId, component: "chat", bvid });
             lastMetrics = aiRes.metrics || null;
             await appendMetrics(bvid, tabId, "chat", aiRes.metrics, identity);
+            const answerText = requireChatAnswer(aiRes);
             await reportFeatureUsage("chat", bvid, resolvedSettings, aiRes.metrics);
-            return aiRes.text.trim();
+            return answerText;
         });
         const mergedHistory = [
             ...history,
@@ -5640,7 +5685,7 @@ async function runChatForTab(tabId, text, messageId, requestedBvid = "", taskCon
         const status = isTimeoutError(error) ? "timeout" : "error";
         await reportDailyFeatureUsage("chat", resolvedSettings, {
             durationMs: Date.now() - startedAt,
-            tokens: 0
+            tokens: error?.responseTokens || 0
         }, resolveUsageStatusByError(error), resolveUsageErrorCode(error, "CHAT_FAILED"), {
             bvid,
             title: cache?.title || ""
@@ -5654,6 +5699,7 @@ async function runChatForTab(tabId, text, messageId, requestedBvid = "", taskCon
             bvid,
             title: cache?.title || "",
             tabId,
+            tokenCount: error?.responseTokens || 0,
             ...buildUsageErrorPayload(error, { startedAt, errorCode: "CHAT_FAILED" })
         }, resolvedSettings);
         if (status === "timeout") {
@@ -5664,6 +5710,18 @@ async function runChatForTab(tabId, text, messageId, requestedBvid = "", taskCon
         await setTaskStatus(tabId, ["chat"], status, error.message || "聊天失败", identity);
         throw error;
     }
+}
+
+function requireChatAnswer(result, streamedText = "") {
+    const answer = String(result.text || "").trim() || streamedText.trim();
+    if (!answer) {
+        throw createAppError("CHAT_EMPTY_RESPONSE", "模型没有返回聊天内容", {
+            responseTokens: Number(result.metrics?.tokens || 0),
+            responseFinishReason: result.responseMeta?.finishReason || "",
+            responseReasoningChars: Number(result.responseMeta?.reasoningChars || 0)
+        });
+    }
+    return answer;
 }
 
 async function runChatForPort(port, msg) {
@@ -5737,8 +5795,9 @@ async function runChatForPort(port, msg) {
             }, abortController, { tabId, component: "chat", bvid });
             lastMetrics = aiRes.metrics || null;
             await appendMetrics(bvid, tabId, "chat", aiRes.metrics, identity);
+            const answerText = requireChatAnswer(aiRes, streamedAnswerText);
             await reportFeatureUsage("chat", bvid, resolvedSettings, aiRes.metrics);
-            return String(aiRes.text || streamedAnswerText || "").trim();
+            return answerText;
         });
         const mergedHistory = [
             ...history,
@@ -5799,7 +5858,7 @@ async function runChatForPort(port, msg) {
         const status = isTimeoutError(error) ? "timeout" : "error";
         await reportDailyFeatureUsage("chat", resolvedSettings, {
             durationMs: Date.now() - startedAt,
-            tokens: 0
+            tokens: error?.responseTokens || 0
         }, resolveUsageStatusByError(error), resolveUsageErrorCode(error, "CHAT_STREAM_FAILED"), {
             bvid,
             title: cache?.title || ""
@@ -5813,26 +5872,39 @@ async function runChatForPort(port, msg) {
             bvid,
             title: cache?.title || "",
             tabId,
+            tokenCount: error?.responseTokens || 0,
             ...buildUsageErrorPayload(error, { startedAt, errorCode: "CHAT_STREAM_FAILED", metadata: { stream: true } })
         }, resolvedSettings);
         if (status === "timeout") {
             logBackground.error("task_timeout", buildFailureLog(error, { tab_id: tabId, bvid, task: "chat_stream", code: error?.code || "TIMEOUT" }));
         } else {
-            logBackground.error("task_abort", buildFailureLog(error, { tab_id: tabId, bvid, task: "chat_stream" }));
+            logBackground.error("task_abort", buildFailureLog(error, {
+                tab_id: tabId,
+                bvid,
+                task: "chat_stream",
+                detail: error?.code === "CHAT_EMPTY_RESPONSE" ? {
+                    finish_reason: error.responseFinishReason,
+                    reasoning_chars: error.responseReasoningChars,
+                    response_chars: 0
+                } : {}
+            }));
         }
         await setTaskStatus(tabId, ["chat"], status, error.message || "聊天失败", identity);
-        safePortPost(port, { type: "error", messageId, partKey: identity.partKey, error: error.message || "聊天失败" });
-        throw error;
+        captureBackgroundError(error, { source: "chat_stream_port", task: "chat", messageId });
+        safePortPost(port, {
+            type: "error",
+            messageId,
+            partKey: identity.partKey,
+            error: error.message || "聊天失败",
+            ...serializeAppError(error)
+        });
     } finally {
         chatAbortControllers.delete(abortKey);
     }
 }
 
 async function requestTaskResult(bvid, task, settings, taskContext = {}) {
-    const cloudTasks = ["summary", "segments", "rumors"].includes(task) ? ["subtitle", task] : [task];
-    await hydrateCloudCacheIfNeeded(bvid, cloudTasks, settings, taskContext);
-    const rawCache = await getCache(bvid);
-    const cache = getPartCacheForContext(rawCache, bvid, taskContext);
+    const cache = taskContext.subtitleSnapshot || getPartCacheForContext(await getCache(bvid), bvid, taskContext);
     if (!cache) throw createMissingSubtitleError();
     const subtitlePayloadOptions = task === "segments"
         ? { purpose: "segments", mode: "quality" }
@@ -6174,6 +6246,11 @@ function createSummarySegmentsResult() {
 function sanitizeSummaryOutput(text) {
     let value = String(text || "").trim();
     if (!value) return "";
+    if (/^[\[{]/.test(value)) {
+        try {
+            if (typeof JSON.parse(value) === "object") return "";
+        } catch (_) {}
+    }
     value = value
         .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "")
         .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking>/gi, "")
@@ -6884,7 +6961,8 @@ async function requestOffscreenGroqChunkTranscription(payload = {}) {
     if (!response?.ok) {
         throw createAppError(
             response?.code || "ASR_CHUNKING_FAILED",
-            response?.error || "音轨切片失败，请稍后重试"
+            response?.error || "音轨切片失败，请稍后重试",
+            { status: response?.status }
         );
     }
     return response.result || {};
@@ -6908,24 +6986,27 @@ async function handleOffscreenChunkProgress(payload = {}) {
     const chunkIndex = Math.max(1, Number(payload?.chunkIndex || 1));
     const chunkCount = Math.max(chunkIndex, Number(payload?.chunkCount || chunkIndex));
     if (!tabId || !bvid) return;
+    const navigationId = String(payload.navigationId || "");
     const progress = 62 + Math.min(24, Math.round((chunkIndex / Math.max(1, chunkCount)) * 24));
     const rangeText = `${formatPlaybackTime(Number(payload?.startSec || 0))}-${formatPlaybackTime(Number(payload?.endSec || 0))}`;
-    await updateTabState(tabId, { activeBvid: bvid, transcriptionProgress: progress, updatedAt: Date.now() });
+    await updateTabState(tabId, { transcriptionProgress: progress, updatedAt: Date.now() }, navigationId);
     await notifyTranscribeStatus(tabId, {
         stage: "upload",
         level: "info",
         text: `正在转录第 ${chunkIndex}/${chunkCount} 段音轨...`,
         progress,
-        bvid
+        bvid,
+        cid: payload.cid,
+        navigationId
     });
     await recordAsrChunkingProgressState(tabId, {
         chunkIndex,
         chunkCount,
         rangeText
-    });
+    }, navigationId);
 }
 
-async function recordAsrChunkingProgressState(tabId, patch = {}) {
+async function recordAsrChunkingProgressState(tabId, patch = {}, navigationId = "") {
     if (!tabId) return;
     const current = await getTabState(tabId);
     const taskRetryState = { ...(current?.taskRetryState || {}) };
@@ -6937,7 +7018,7 @@ async function recordAsrChunkingProgressState(tabId, patch = {}) {
         ...patch,
         updatedAt: Date.now()
     };
-    await updateTabState(tabId, { taskRetryState, updatedAt: Date.now() });
+    await updateTabState(tabId, { taskRetryState, updatedAt: Date.now() }, navigationId);
 }
 
 function consumeDebugForceFirstSegmentsFailure(taskContext = {}) {
@@ -6978,7 +7059,7 @@ async function clearSegmentsDebugState(tabId) {
     await updateTabState(tabId, { taskRetryState, updatedAt: Date.now() });
 }
 
-async function recordAsrChunkingDebugState(tabId, diagnostics = null) {
+async function recordAsrChunkingDebugState(tabId, diagnostics = null, navigationId = "") {
     if (!tabId) return;
     const current = await getTabState(tabId);
     const taskRetryState = { ...(current?.taskRetryState || {}) };
@@ -6989,7 +7070,7 @@ async function recordAsrChunkingDebugState(tabId, diagnostics = null) {
         boundaries,
         updatedAt: Date.now()
     };
-    await updateTabState(tabId, { taskRetryState, updatedAt: Date.now() });
+    await updateTabState(tabId, { taskRetryState, updatedAt: Date.now() }, navigationId);
 }
 
 function buildPrimarySegmentsPrompt({ settings, cache, subtitleText, mode, guided, customPrompts, taskContext, promptTaskContext, forceFull = false }) {
@@ -7618,14 +7699,16 @@ function resolveTaskOutcomeCategory(error, status = "") {
     return "plugin_logic_failed";
 }
 
-async function setTaskStatusMap(tabId, statusMap, lastError = "", errorMap = {}, partContext = {}) {
+async function setTaskStatusMap(tabId, statusMap, lastError = "", errorMap = {}, partContext = {}, options = {}) {
     return runWithTaskStateLock(tabId, async () => {
         const current = await getTabState(tabId);
         const identity = resolvePartContext(current?.activeBvid || "", partContext);
         const partState = getTaskStateForPart(current, identity);
         const taskStatus = { ...partState.taskStatus };
         const taskErrors = { ...partState.taskErrors };
-        for (const task of Object.keys(statusMap || {})) {
+        const tasks = Object.keys(statusMap || {}).filter((task) => !options.onlyProcessing || taskStatus[task] === "processing");
+        if (!tasks.length) return;
+        for (const task of tasks) {
             const status = statusMap[task];
             if (!status) continue;
             taskStatus[task] = status;
@@ -7726,8 +7809,7 @@ async function applySummarySegmentsResults(tabId, bvid, results, options = {}) {
 }
 
 async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskContext = {}) {
-    const rawCache = await getCache(bvid);
-    const cache = getPartCacheForContext(rawCache, bvid, taskContext);
+    const cache = taskContext.subtitleSnapshot || getPartCacheForContext(await getCache(bvid), bvid, taskContext);
     if (!cache) throw createMissingSubtitleError();
     const summarySubtitleOptions = { purpose: "general" };
     const segmentsSubtitleOptions = { purpose: "segments", mode: "quality" };
@@ -8153,8 +8235,7 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
 }
 
 async function runSummarySegmentsInEfficiency(tabId, bvid, force, settings, taskContext = {}) {
-    const rawCache = await getCache(bvid);
-    const cache = getPartCacheForContext(rawCache, bvid, taskContext);
+    const cache = taskContext.subtitleSnapshot || getPartCacheForContext(await getCache(bvid), bvid, taskContext);
     if (!cache) throw createMissingSubtitleError();
     const subtitlePayloadOptions = { purpose: "segments", mode: "efficiency" };
     const subtitleText = getSubtitlePayload(cache, subtitlePayloadOptions);
@@ -8580,53 +8661,29 @@ async function runSummarySegmentsInEfficiency(tabId, bvid, force, settings, task
         }
         if (!segmentsResolved) {
             if (shouldAutoRetrySegmentsError(segmentsFailureError)) {
-                const retriedSegments = await retrySegmentsWithAutoFallbacks({
-                    tabId,
-                    bvid,
-                    cache,
-                    settings,
-                    taskContext,
-                    subtitleText,
-                    promptMode: mode,
-                    guided,
-                    customPrompts,
-                    mode: "efficiency",
-                    originalError: segmentsFailureError,
-                    initialDurationMs: aiRes.metrics?.latencyMs || 0
-                });
-                results.segments = { ok: true, data: retriedSegments, error: null };
-                segmentsResolved = true;
-                segmentsFailureError = null;
+                try {
+                    const retriedSegments = await retrySegmentsWithAutoFallbacks({
+                        tabId,
+                        bvid,
+                        cache,
+                        settings,
+                        taskContext,
+                        subtitleText,
+                        promptMode: mode,
+                        guided,
+                        customPrompts,
+                        mode: "efficiency",
+                        originalError: segmentsFailureError,
+                        initialDurationMs: aiRes.metrics?.latencyMs || 0
+                    });
+                    results.segments = { ok: true, data: retriedSegments, error: null };
+                    segmentsResolved = true;
+                    segmentsFailureError = null;
+                } catch (retryError) {
+                    segmentsFailureError = mergeSegmentsResponseAttempts(normalizeSegmentsTaskError(retryError), segmentsFailureError);
+                }
             }
         }
-        if (!segmentsResolved) {
-            await recordSegmentsDebugState(tabId, {
-                status: "error",
-                stage: "final_error",
-                mode: "efficiency",
-                code: String(segmentsFailureError?.code || ""),
-                message: segmentsFailureError?.message || "分段最终失败"
-            }, `efficiency 分段最终失败：${String(segmentsFailureError?.code || "") || "UNKNOWN"}`);
-            logAI.error("segments_parse_failed", {
-                bvid,
-                task: "segments",
-                code: segmentsFailureError?.code || "SEGMENTS_MISSING_PROTOCOL",
-                detail: {
-                    mode: "efficiency",
-                    full_text_chars: fullText.length,
-                    segments_start_index: fullText.indexOf("<<<SEGMENTS_START>>>"),
-                    segments_end_index: fullText.indexOf("<<<SEGMENTS_END>>>")
-                }
-            });
-            throw (segmentsFailureError || createAppError("SEGMENTS_MISSING_PROTOCOL", "模型漏掉了分段部分"));
-        }
-        await recordSegmentsDebugState(tabId, {
-            status: "done",
-            stage: "complete",
-            mode: "efficiency",
-            segmentCount: Array.isArray(results?.segments?.data) ? results.segments.data.length : 0,
-            message: "分段生成完成"
-        }, `efficiency 分段成功，共 ${Array.isArray(results?.segments?.data) ? results.segments.data.length : 0} 段`);
         if (!results.summary.ok) {
             const summaryPrompt = buildPrompt({
                 type: "summary",
@@ -8657,6 +8714,34 @@ async function runSummarySegmentsInEfficiency(tabId, bvid, force, settings, task
                 await applySummarySegmentsResults(tabId, bvid, { summary: results.summary }, { taskContext });
             }
         }
+        if (!segmentsResolved) {
+            await recordSegmentsDebugState(tabId, {
+                status: "error",
+                stage: "final_error",
+                mode: "efficiency",
+                code: String(segmentsFailureError?.code || ""),
+                message: segmentsFailureError?.message || "分段最终失败"
+            }, `efficiency 分段最终失败：${String(segmentsFailureError?.code || "") || "UNKNOWN"}`);
+            logAI.error("segments_parse_failed", {
+                bvid,
+                task: "segments",
+                code: segmentsFailureError?.code || "SEGMENTS_MISSING_PROTOCOL",
+                detail: {
+                    mode: "efficiency",
+                    full_text_chars: fullText.length,
+                    segments_start_index: fullText.indexOf("<<<SEGMENTS_START>>>"),
+                    segments_end_index: fullText.indexOf("<<<SEGMENTS_END>>>")
+                }
+            });
+            throw (segmentsFailureError || createAppError("SEGMENTS_MISSING_PROTOCOL", "模型漏掉了分段部分"));
+        }
+        await recordSegmentsDebugState(tabId, {
+            status: "done",
+            stage: "complete",
+            mode: "efficiency",
+            segmentCount: Array.isArray(results?.segments?.data) ? results.segments.data.length : 0,
+            message: "分段生成完成"
+        }, `efficiency 分段成功，共 ${Array.isArray(results?.segments?.data) ? results.segments.data.length : 0} 段`);
         if (results.summary.ok) {
             logSummaryQualitySummary(bvid, String(results.summary.data || ""), {
                 subtitleChars: subtitleText.length,
@@ -9301,6 +9386,7 @@ function buildFailureLog(error, base = {}) {
         ...(base.detail || {}),
         error_name: String(error?.name || "Error"),
         error_message: String(error?.message || error || "请求失败"),
+        ...(error?.providerErrorMessage ? { provider_error_message: error.providerErrorMessage } : {}),
         stack_preview: String(error?.stack || "").split("\n").slice(0, 3).join("\n")
     };
     return {
@@ -10296,9 +10382,10 @@ async function getTabState(tabId) {
     return data[key] || null;
 }
 
-async function updateTabState(tabId, patch) {
+async function updateTabState(tabId, patch, navigationId = "") {
     const key = `tabState_${tabId}`;
     const current = await getTabState(tabId);
+    if (navigationId && current?.subtitleNavigationId !== navigationId) return current;
     const merged = {
         tabId,
         activeBvid: null,
@@ -10326,6 +10413,12 @@ async function updateTabState(tabId, patch) {
             tid: current?.activeTid,
             partCount: current?.activePartCount
         });
+        if (normalizeBvid(current?.activeBvid) !== normalizeBvid(merged.activeBvid)
+            || Number(current?.activeCid || 0) !== Number(merged.activeCid || 0)
+            || Number(current?.activeTid || 1) !== Number(merged.activeTid || 1)) {
+            if (!Object.prototype.hasOwnProperty.call(patch, "subtitleSource")) merged.subtitleSource = "";
+            if (!Object.prototype.hasOwnProperty.call(patch, "transcriptionProgress")) merged.transcriptionProgress = 0;
+        }
         const stored = nextPartKey && merged.taskStateByPart?.[nextPartKey];
         const hasExplicitTaskState = Object.prototype.hasOwnProperty.call(patch || {}, "taskStatus");
         const projected = hasExplicitTaskState
@@ -10507,15 +10600,18 @@ function normalizeVideoCacheDirectory(cache = {}, bvid = "") {
         || Array.isArray(rootSubtitle.processedSubtitle) && rootSubtitle.processedSubtitle.length;
     if (!hasRootSubtitle) {
         const latestSubtitlePart = Object.values(parts)
-            .filter((part) => (
+            .filter((part) => Number(part?.cid || 0) > 0 && (
                 Array.isArray(part?.rawSubtitle) && part.rawSubtitle.length
                 || Array.isArray(part?.processedSubtitle) && part.processedSubtitle.length
             ))
             .sort((left, right) => Number(right?.updatedAt || 0) - Number(left?.updatedAt || 0))[0];
         if (latestSubtitlePart) {
+            const rootCidChanged = Number(rootSubtitle.cid || 0) !== Number(latestSubtitlePart.cid);
             TOP_LEVEL_SUBTITLE_CACHE_FIELDS.forEach((field) => {
                 if (Object.prototype.hasOwnProperty.call(latestSubtitlePart, field)) {
                     rootSubtitle[field] = cloneData(latestSubtitlePart[field]);
+                } else if (field !== "title" && rootCidChanged) {
+                    delete rootSubtitle[field];
                 }
             });
         }
@@ -10677,13 +10773,15 @@ function buildQuotaSafeCacheFallback(current = {}, merged = {}) {
     };
 }
 
-async function mergeCacheByBvid(bvid, patch) {
+async function mergeCacheByBvid(bvid, patchOrBuild) {
     const normalized = normalizeBvid(bvid);
     if (!normalized) return {};
     const previous = cacheWriteLocks.get(normalized) || Promise.resolve();
     const next = previous.catch(() => {}).then(async () => {
         const key = `cache_${normalized}`;
         const current = normalizeVideoCacheDirectory(await getCache(normalized), normalized);
+        const patch = typeof patchOrBuild === "function" ? patchOrBuild(current) : patchOrBuild;
+        if (!patch) return false;
         const parts = current.parts && typeof current.parts === "object" ? cloneData(current.parts) : {};
         const patchCid = Object.prototype.hasOwnProperty.call(patch || {}, "cid")
             ? Number(patch?.cid || 0)
@@ -10723,15 +10821,15 @@ async function mergeCacheByBvid(bvid, patch) {
             const partPatch = getPartCacheFields(patch);
             const currentRootCid = Number(current?.cid || 0);
             const inheritedRootSubtitle = (hasSubtitlePatch || patchIdentity.pendingSinglePart)
-                && (currentRootCid === 0 || currentRootCid === patchCid)
+                && currentRootCid === patchCid
                 ? TOP_LEVEL_SUBTITLE_CACHE_FIELDS.reduce((acc, field) => {
                     if (Object.prototype.hasOwnProperty.call(current, field)) acc[field] = cloneData(current[field]);
                     return acc;
                 }, {})
                 : {};
             parts[partKey] = {
-                ...currentPart,
                 ...inheritedRootSubtitle,
+                ...currentPart,
                 ...partPatch,
                 bvid: normalized,
                 cid: patchCid,
@@ -10739,6 +10837,11 @@ async function mergeCacheByBvid(bvid, patch) {
                 tid: Object.prototype.hasOwnProperty.call(patch, "tid") ? patch.tid : (currentPart.tid || null),
                 updatedAt: Number(patch?.updatedAt || Date.now())
             };
+            if (hasSubtitlePatch && currentRootCid !== patchCid) {
+                for (const field of TOP_LEVEL_SUBTITLE_CACHE_FIELDS) {
+                    if (field !== "title") rootSubtitlePatch[field] = cloneData(parts[partKey][field]);
+                }
+            }
             if (patchCid > 0 && Array.isArray(patch?.rawSubtitle) && patch.rawSubtitle.length) {
                 const language = String(patch.subtitleLanguage || parts[partKey].subtitleLanguage || "default").trim() || "default";
                 const subtitleKey = createSubtitleCacheKey({ bvid: normalized, cid: patchCid, language });
@@ -10774,6 +10877,9 @@ async function mergeCacheByBvid(bvid, patch) {
             updatedAt: Number(patch?.updatedAt || Date.now()),
             parts
         };
+        for (const field of Object.keys(rootSubtitlePatch)) {
+            if (merged[field] === undefined) delete merged[field];
+        }
         if (isEqualJSON(current, merged)) {
             cacheMemory.set(normalized, cloneData(merged));
             return merged;
@@ -10998,14 +11104,18 @@ function buildCloudPatchFromRow(row, tasks) {
     (Array.isArray(tasks) ? tasks : []).forEach((task) => {
         if (task === "subtitle") {
             const rawSubtitle = normalizeRawSubtitle(Array.isArray(row?.raw_subtitle) ? row.raw_subtitle : []);
-            const processedSubtitle = normalizeRawSubtitle(Array.isArray(row?.processed_subtitle) ? row.processed_subtitle : []);
+            const subtitleSource = String(row?.subtitle_source || "");
+            const storedProcessedSubtitle = normalizeRawSubtitle(row?.processed_subtitle);
+            const processedSubtitle = storedProcessedSubtitle.length
+                ? storedProcessedSubtitle
+                : buildProcessedSubtitle(rawSubtitle, subtitleSource);
             if (!rawSubtitle.length && !processedSubtitle.length) return;
             patch.title = String(row?.title || "");
             patch.rawSubtitle = rawSubtitle;
             patch.processedSubtitle = processedSubtitle;
             patch.rawHash = makeSubtitleHash(rawSubtitle);
             patch.processedHash = makeSubtitleHash(processedSubtitle);
-            patch.subtitleSource = String(row?.subtitle_source || "");
+            patch.subtitleSource = subtitleSource;
             patch.subtitleUploadCount = Math.max(0, Number(row?.subtitle_upload_count || 0));
             patch.subtitleUploadedAt = String(row?.subtitle_uploaded_at || "");
             return;
@@ -11065,7 +11175,7 @@ function buildCloudPartFilter(bvid, partContext = {}) {
 async function fetchCloudVideoCacheRow(bvid, tasks, settings, partContext = {}) {
     if (!isSupabaseEnabled(settings)) return null;
     const { identity, params } = buildCloudPartFilter(bvid, partContext);
-    const allowPendingSinglePartCid = !(identity.cid > 0) && identity.partCount === 1 && !identity.tid;
+    const allowPendingSinglePartCid = !(identity.cid > 0) && identity.partCount === 1 && Number(identity.tid || 1) === 1;
     if (!identity.bvid || (!(identity.cid > 0) && !allowPendingSinglePartCid)) return null;
     logPartScopeDiagnostic("cloud_read_query", {
         bvid: identity.bvid,
@@ -11124,7 +11234,7 @@ async function fetchCloudVideoCacheRow(bvid, tasks, settings, partContext = {}) 
 
 async function hydrateCloudCacheIfNeeded(bvid, tasks, settings, partContext = {}) {
     const identity = resolvePartContext(bvid, partContext);
-    const allowPendingSinglePartCid = !(identity.cid > 0) && identity.partCount === 1 && !identity.tid;
+    const allowPendingSinglePartCid = !(identity.cid > 0) && identity.partCount === 1 && Number(identity.tid || 1) === 1;
     if (!(identity.cid > 0) && !allowPendingSinglePartCid) {
         logPartScopeDiagnostic("cloud_hydrate_deferred", {
             bvid: identity.bvid,
@@ -11152,27 +11262,30 @@ async function hydrateCloudCacheIfNeeded(bvid, tasks, settings, partContext = {}
     try {
         const row = await fetchCloudVideoCacheRow(bvid, missingTasks, settings, identity);
         if (!row) return { hydratedTasks: [], cache: current };
-        const patch = buildCloudPatchFromRow(row, missingTasks);
-        const hydratedTasks = missingTasks.filter((task) => hasTaskResult(patch, task));
-        if (!hydratedTasks.length) return { hydratedTasks: [], cache: current };
         const resolvedCid = Number(row?.cid || identity.cid || 0);
-        await mergeCacheByBvid(bvid, {
-            ...(resolvedCid > 0 ? { cid: resolvedCid } : {}),
-            ...(identity.tid ? { tid: identity.tid } : {}),
-            ...patch,
-            ...buildTaskSourcePatch(hydratedTasks, "cloud"),
-            cloudSyncedAt: Date.now(),
-            updatedAt: Date.now()
+        const resolvedIdentity = { ...identity, cid: resolvedCid };
+        let hydratedTasks = [];
+        const merged = await mergeCacheByBvid(bvid, (latest) => {
+            const latestPart = selectCachePart(latest, resolvedIdentity);
+            const stillMissing = missingTasks.filter((task) => !hasTaskResult(latestPart, task));
+            const patch = buildCloudPatchFromRow(row, stillMissing);
+            hydratedTasks = stillMissing.filter((task) => hasTaskResult(patch, task));
+            if (!hydratedTasks.length) return null;
+            return {
+                cid: resolvedCid,
+                tid: identity.tid || latestPart?.tid || "",
+                partCount: identity.partCount,
+                ...patch,
+                ...buildTaskSourcePatch(hydratedTasks, "cloud"),
+                cloudSyncedAt: Date.now(),
+                updatedAt: Date.now()
+            };
         });
+        const latest = merged || await getCache(bvid);
+        const cache = selectCachePart(latest, resolvedIdentity) || {};
+        if (!hydratedTasks.length) return { hydratedTasks, cache };
         logCache.info("cloud_cache_backfill", { bvid: normalizeBvid(bvid), tasks: hydratedTasks });
-        const latest = await getCache(bvid);
-        return {
-            hydratedTasks,
-            cache: selectCachePart(latest, {
-                ...identity,
-                cid: resolvedCid
-            }) || {}
-        };
+        return { hydratedTasks, cache };
     } catch (error) {
         logBackground.error("cloud_cache_fetch_fail", {
             bvid: normalizeBvid(bvid),
@@ -11196,7 +11309,12 @@ function buildSupabaseVideoPatch(bvid, settings, patch, partContext = {}) {
         row.raw_subtitle = normalizeRawSubtitle(Array.isArray(patch.rawSubtitle) ? patch.rawSubtitle : []);
     }
     if (Object.prototype.hasOwnProperty.call(patch, "processedSubtitle")) {
-        row.processed_subtitle = normalizeRawSubtitle(Array.isArray(patch.processedSubtitle) ? patch.processedSubtitle : []);
+        const processedSubtitle = normalizeRawSubtitle(patch.processedSubtitle);
+        const isDuplicate = isNoTimestampSubtitleSource(patch.subtitleSource)
+            && row.raw_subtitle?.length > 0
+            && JSON.stringify(row.raw_subtitle) === JSON.stringify(processedSubtitle);
+        // Send an empty array explicitly so an upsert replaces any previous processed copy.
+        row.processed_subtitle = isDuplicate ? [] : processedSubtitle;
     }
     if (Object.prototype.hasOwnProperty.call(patch, "subtitleSource")) {
         row.subtitle_source = String(patch.subtitleSource || "");
@@ -11507,15 +11625,16 @@ async function sendFeatureUsage(featureName, bvid, settings, metrics) {
     }
 }
 
-async function promotePendingSinglePartTaskState(tabId, bvid, cid) {
+async function promotePendingSinglePartTaskState(tabId, bvid, cid, navigationId = "") {
     const pendingKey = createVideoCachePartKeyForContext(bvid, { cid: 0, partCount: 1, tid: "" });
     const resolvedKey = createVideoCachePartKey(bvid, cid);
     const current = await getTabState(tabId);
     const pendingState = pendingKey && current?.taskStateByPart?.[pendingKey];
-    if (!pendingState || !resolvedKey) return false;
+    if (!pendingState || !resolvedKey || normalizeBvid(current.activeBvid) !== normalizeBvid(bvid)
+        || Number(current.activeCid || 0) !== Number(cid)) return false;
     const taskStateByPart = { ...(current.taskStateByPart || {}), [resolvedKey]: cloneData(pendingState) };
     delete taskStateByPart[pendingKey];
-    await updateTabState(tabId, { taskStateByPart, ...pendingState, updatedAt: Date.now() });
+    await updateTabState(tabId, { taskStateByPart, ...pendingState, updatedAt: Date.now() }, navigationId);
     return true;
 }
 
@@ -11523,23 +11642,24 @@ async function promotePendingSinglePartCache(bvid, cid) {
     const normalizedBvid = normalizeBvid(bvid);
     const resolvedCid = Number(cid || 0);
     if (!normalizedBvid || !(resolvedCid > 0)) return false;
-    const directory = await getCache(normalizedBvid);
-    const parts = directory?.parts && typeof directory.parts === "object" ? cloneData(directory.parts) : {};
     const pendingKey = `${normalizedBvid}::${SINGLE_PART_PENDING_SUFFIX}`;
     const resolvedKey = createVideoCachePartKey(normalizedBvid, resolvedCid);
-    const pendingPart = parts[pendingKey];
-    if (!pendingPart || !resolvedKey) return false;
-    const resolvedPart = parts[resolvedKey] && typeof parts[resolvedKey] === "object" ? parts[resolvedKey] : {};
-    const promotedPart = { ...cloneData(pendingPart), ...cloneData(resolvedPart), bvid: normalizedBvid, cid: resolvedCid };
-    DERIVED_PART_CACHE_FIELDS.forEach((field) => {
-        if (Object.prototype.hasOwnProperty.call(pendingPart, field)) promotedPart[field] = cloneData(pendingPart[field]);
+    const result = await mergeCacheByBvid(normalizedBvid, (directory) => {
+        const pendingPart = directory.parts[pendingKey];
+        if (!pendingPart) return null;
+        const parts = cloneData(directory.parts);
+        const resolvedPart = parts[resolvedKey] || {};
+        const promotedPart = { ...cloneData(pendingPart), ...resolvedPart, bvid: normalizedBvid, cid: resolvedCid };
+        DERIVED_PART_CACHE_FIELDS.forEach((field) => {
+            if (Object.prototype.hasOwnProperty.call(pendingPart, field)) promotedPart[field] = cloneData(pendingPart[field]);
+        });
+        delete promotedPart.pendingSinglePart;
+        delete promotedPart.partCount;
+        parts[resolvedKey] = promotedPart;
+        delete parts[pendingKey];
+        return { parts, updatedAt: Date.now() };
     });
-    delete promotedPart.pendingSinglePart;
-    delete promotedPart.partCount;
-    parts[resolvedKey] = promotedPart;
-    delete parts[pendingKey];
-    await mergeCacheByBvid(normalizedBvid, { parts, updatedAt: Date.now() });
-    return true;
+    return !!result;
 }
 
 async function promotePendingSinglePartCacheForTab(bvid, tabId) {
@@ -11548,7 +11668,7 @@ async function promotePendingSinglePartCacheForTab(bvid, tabId) {
     if (normalizeBvid(tabState?.activeBvid || "") !== normalizeBvid(bvid)
         || !(Number(tabState?.activeCid || 0) > 0)
         || Number(tabState?.activePartCount || 0) !== 1
-        || String(tabState?.activeTid || "").trim()) return false;
+        || Number(tabState?.activeTid || 1) !== 1) return false;
     return promotePendingSinglePartCache(bvid, Number(tabState.activeCid));
 }
 

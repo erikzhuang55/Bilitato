@@ -17,23 +17,50 @@ describe("contentErrorMessages", () => {
 
   it("adds ModelScope account binding guidance and retry for auth errors", () => {
     const view = messages.mapErrorToView(
-      { code: "HTTP_401", message: "API Error 401" },
+      { code: "HTTP_401", message: 'API Error 401: {"error":{"message":"Please bind your Alibaba Cloud account before use."}}' },
       "请求失败",
       { provider: "modelscope" }
     );
     const html = messages.renderErrorPanel(view, "run-summary");
 
-    expect(view.extraMessage).toContain("ModelScope");
-    expect(view.extraMessage).toContain("阿里云");
+    expect(view.code).toBe("MODELSCOPE_ALIYUN_BIND_REQUIRED");
     expect(view.secondaryAction).toBe("retry");
-    expect(html).toContain("请务必确保您的 ModelScope 账号已绑定阿里云");
-    expect(html).toContain("修改 API");
+    expect(html).toContain("ModelScope 要求先绑定阿里云账号");
     expect(html).toContain("https://modelscope.cn/my/settings/account");
     expect(html).toContain("assets/ui/aliyun.png");
     expect(html).toContain("ModelScope 绑定阿里云账号示意");
     expect(html).toContain('data-action="goto-setup-guide"');
     expect(html).toContain('data-action="run-summary"');
     expect(html).toContain('data-action="go-summary"');
+  });
+
+  it("does not direct invalid ModelScope tokens to Alibaba Cloud binding", () => {
+    const view = messages.mapErrorToView(
+      { code: "HTTP_401", message: "Authentication failed, please make sure that a valid ModelScope token is supplied." },
+      "请求失败",
+      { provider: "modelscope" }
+    );
+    expect(view).toMatchObject({ title: "API Key 无效", action: "goto-setup-guide" });
+    expect(view.helper).toBeUndefined();
+  });
+
+  it.each([
+    ["HTTP_403", "For account security, please complete your profile via email verification.", "MODELSCOPE_EMAIL_REQUIRED", "前往 ModelScope 验证邮箱"],
+    ["HTTP_429", "request_quota_exceeded", "HTTP_429_INSUFFICIENT_QUOTA", "前往 ModelScope 刷新额度"]
+  ])("offers the relevant ModelScope account action for %s", (code, message, expectedCode, actionText) => {
+    const view = messages.mapErrorToView({ code, message }, "请求失败", { provider: "modelscope" });
+    expect(view.code).toBe(expectedCode);
+    expect(messages.renderErrorPanel(view)).toContain(actionText);
+  });
+
+  it("opens ASR settings when SiliconFlow rejects the transcription model", () => {
+    const view = messages.mapErrorToView({ code: "ASR_SILICONFLOW_MODEL_UNAVAILABLE" });
+    expect(messages.renderErrorPanel(view, "transcription-start")).toContain('data-action="asr-open-settings"');
+  });
+
+  it("offers manual retry when chat returns no answer", () => {
+    const view = messages.mapErrorToView({ code: "CHAT_EMPTY_RESPONSE" });
+    expect(messages.renderErrorPanel(view, "chat-retry")).toContain('data-action="chat-retry"');
   });
 
   it("maps retryable errors to panel guidance", () => {

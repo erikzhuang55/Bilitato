@@ -1,6 +1,6 @@
 {
   "name": "bilitato",
-  "version": "1.6.6",
+  "version": "1.6.7",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,9 +8,11 @@
     "build:firefox": "npm run build:vendor:realtime && node scripts/build-release.js --target=firefox",
     "build:firefox:source": "node scripts/build-firefox-source.js",
     "build:vendor:realtime": "esbuild scripts/remoteConfigRealtimeSource.js --bundle --format=esm --platform=browser --target=chrome116,firefox115 --outfile=vendor/remoteConfigRealtime.js",
+    "release:notes": "node scripts/prepare-release-notes.js",
     "commitlint": "commitlint --from HEAD~1 --to HEAD --verbose",
     "prepare": "husky",
     "test": "vitest run",
+    "test:e2e": "npm run build:release -- --target=chrome && playwright test",
     "test:reasoning:live": "node scripts/smokeReasoningEffort.js",
     "test:watch": "vitest",
     "models:validate": "node scripts/modelCatalogValidator.js",
@@ -19,6 +21,7 @@
   "devDependencies": {
     "@commitlint/cli": "^21.0.1",
     "@commitlint/config-conventional": "^21.0.1",
+    "@playwright/test": "1.65.2",
     "@supabase/realtime-js": "2.111.0",
     "esbuild": "0.28.1",
     "fflate": "^0.8.2",

@@ -95,9 +95,20 @@
         };
     }
 
+    function placeMimoRegionField(root, { provider, asrProvider }) {
+        const field = root?.querySelector("[data-mimo-region-field]");
+        if (!field) return;
+        const slot = root.querySelector(asrProvider === "mimo"
+            ? '[data-mimo-region-slot="asr"]'
+            : '[data-mimo-region-slot="main"]');
+        if (slot && slot.nextElementSibling !== field) slot.after(field);
+        field.classList.toggle("settings-hidden", provider !== "mimo" && asrProvider !== "mimo");
+    }
+
     globalThis.BilitatoContentSettings = {
         DEFAULT_PROMPT_SETTINGS,
         TASK_PROMPTS_DEFAULT,
-        normalizePromptSettingsState
+        normalizePromptSettingsState,
+        placeMimoRegionField
     };
 })();

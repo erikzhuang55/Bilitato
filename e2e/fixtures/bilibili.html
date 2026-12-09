@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Bilitato E2E 视频</title>
+<script>
+  const bvid = location.pathname.split("/").at(-1);
+  window.__INITIAL_STATE__ = {
+    videoData: { bvid, aid: 120001, pages: [
+      { page: 1, cid: 120011, part: "第一集", duration: 30 },
+      { page: 2, cid: 120012, part: "第二集", duration: 30 }
+    ] }
+  };
+</script>
+<body style="display:flex;gap:20px">
+  <main id="bilibili-player" class="bpx-player-container" style="width:560px">
+    <div class="bpx-player-video-area"><video width="560" height="315"></video></div>
+    <div class="bpx-player-control-bottom">
+      <button class="bpx-player-ctrl-play" type="button">播放</button>
+      <button class="bpx-player-ctrl-subtitle" type="button">字幕设置</button>
+      <span class="bpx-player-ctrl-subtitle-major-inner">
+        <button class="bpx-player-ctrl-subtitle-language-item" type="button"><span class="bpx-player-ctrl-subtitle-language-item-text">中文</span></button>
+        <button class="bpx-player-ctrl-subtitle-close-switch" type="button">关闭字幕</button>
+      </span>
+    </div>
+    <button id="part-two" type="button">切到第 2 P</button>
+  </main>
+  <aside class="right-container" style="width:420px"><div class="right-container-inner"></div></aside>
+  <script>
+    document.querySelector(".bpx-player-ctrl-subtitle-language-item").addEventListener("click", () => {
+      const part = new URL(location.href).searchParams.get("p") || "1";
+      fetch(`/bfs/ai_subtitle/part-${part}.json`).then((response) => response.json());
+    });
+    document.querySelector("#part-two").addEventListener("click", () => history.pushState(null, "", "?p=2"));
+  </script>
+</body>
+</html>

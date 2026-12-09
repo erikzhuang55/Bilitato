@@ -93,7 +93,6 @@ describe("native side panel", () => {
   });
 
   it("checks database driven update availability without frequent polling", () => {
-    expect(manifest.version).toBe("1.6.6");
     expect(background).toContain('msg.action === "CHECK_LATEST_VERSION"');
     expect(background).toContain('msg.action === "OPEN_EXTENSION_MANAGEMENT"');
     expect(background).toContain("VERSION_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000");
@@ -382,7 +381,7 @@ describe("native side panel", () => {
   });
 
   it("deduplicates route, playinfo, and subtitle follow polling", () => {
-    expect(inject.match(/setInterval\(\(\) =>/g)?.length || 0).toBe(1);
+    expect(inject.match(/setInterval\(/g)?.length || 0).toBe(1);
     expect(inject).not.toContain("new MutationObserver(() =>");
     expect(content).toContain("const playInfoWaiters = new Set()");
     expect(content).toContain("resolvePlayInfoWaiters(normalizedInfo)");

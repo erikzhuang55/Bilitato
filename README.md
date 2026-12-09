@@ -197,3 +197,14 @@ Bilitato生成过的总结和分段会自动保存在本地，下次打开同一
 3.其他大家提出的建议和意见。
 
 欢迎使用。
+
+## 准备 GitHub Release
+
+1. 同步 `manifest.json`、`package.json` 和 `package-lock.json` 中的版本号。
+2. 先预览并确认 GitHub Release Notes 和插件内更新说明，再把定稿分别录入 `release-notes/v<version>.md` 和 `content/contentReleaseNotice.js`。
+3. 将发布工作流和本次改动提交到同一个发布提交，再创建并推送对应标签，例如 `v1.6.7`。
+4. 等 GitHub Actions 完成单元测试、打包和 Chromium 验收。在 GitHub Releases 打开草稿，核对 ZIP 和发布说明，再点 **Publish release**。
+
+工作流会附上 Chrome、Edge、Firefox ZIP 和 Firefox 审核源码包。浏览器测试失败时，可在该次运行的 Artifacts 下载截图和操作轨迹。
+
+发版前可以运行 `npm run release:notes`，输出在 `dist/release-notes/v<version>/`。缺少定稿时，会从上个版本标签以来的功能、修复和性能提交生成待核对的草稿。发布工作流会在打包前检查两份定稿是否都已录入，并在 Artifacts 中提供副本。

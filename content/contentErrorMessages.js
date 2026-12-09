@@ -7,6 +7,18 @@
             action: "goto-setup-guide",
             presentation: "modal"
         },
+        MODELSCOPE_ALIYUN_BIND_REQUIRED: {
+            title: "ModelScope 账号未绑定阿里云",
+            message: "ModelScope 要求先绑定阿里云账号。完成绑定后再重试。",
+            actionText: "去设置",
+            action: "goto-setup-guide",
+            presentation: "panel"
+        },
+        MODELSCOPE_EMAIL_REQUIRED: {
+            title: "ModelScope 账号需要验证邮箱",
+            message: "请在 ModelScope 账号设置中完成邮箱验证，然后重试。",
+            presentation: "panel"
+        },
         ALIYUN_REALNAME_REQUIRED: {
             title: "阿里云账号未实名",
             message: "当前 Provider 要求关联的阿里云账号先完成实名认证。完成实名后再重试，或切换到其他 Provider。",
@@ -333,6 +345,20 @@
             secondaryAction: "goto-cc-tab",
             presentation: "panel"
         },
+        CHAT_EMPTY_RESPONSE: {
+            title: "模型没有返回聊天内容",
+            message: "你可以重试原问题，或切换模型后重新发送。",
+            actionText: "重试",
+            action: "retry",
+            presentation: "panel"
+        },
+        ASR_SILICONFLOW_MODEL_UNAVAILABLE: {
+            title: "硅基流动转录模型不可用",
+            message: "请在音频识别设置中检查硅基流动的转录模型名称，或换一个可用的转录模型。",
+            actionText: "打开音频识别设置",
+            action: "asr-open-settings",
+            presentation: "panel"
+        },
         ASR_RATE_LIMIT: {
             title: "转录请求太频繁",
             message: "Groq 转录额度或频率已超限。当前常见限制为 RPM 20、ASH 7.2K（每小时约 2 小时音频），具体以 Groq 控制台 Limits 页面为准。请等待提示时间后再试，或切换到硅基流动继续生成。",
@@ -386,7 +412,7 @@
         }
     };
 
-    function inferErrorCode(errorInput) {
+    function inferErrorCode(errorInput, provider = "") {
         const code = String(errorInput?.code || "").trim();
         const message = String(errorInput?.message || errorInput || "");
         const genericCodes = new Set([
@@ -402,6 +428,8 @@
             "UNKNOWN"
         ]);
         if (code && !genericCodes.has(code)) return code;
+        if (/Please bind your Alibaba Cloud account before use/i.test(message)) return "MODELSCOPE_ALIYUN_BIND_REQUIRED";
+        if (provider === "modelscope" && /email verification|verify your email/i.test(message)) return "MODELSCOPE_EMAIL_REQUIRED";
         if (/(?:invalid|incorrect|wrong|bad|expired|missing)\s+(?:api\s*)?key|api\s*key\s+(?:is\s+)?(?:invalid|incorrect|wrong|expired|missing)|invalid_api_key|unauthorized api key|authentication.*(?:failed|invalid)|鉴权失败|认证失败|密钥.*(?:无效|错误|过期)|API\s*Key.*(?:无效|错误|过期|不正确)|令牌.*(?:无效|错误|过期)/i.test(message)) return "HTTP_401";
         if (/User location is not supported for the API use|location is not supported|unsupported.*location|地区.*不支持|所在地.*不支持/i.test(message)) return "API_LOCATION_UNSUPPORTED";
         if (/real-name verified|实名认证|实名.*验证|Please make sure your associated Aliyun account is real-name verified/i.test(message)) return "ALIYUN_REALNAME_REQUIRED";
@@ -448,7 +476,8 @@
     }
 
     function mapErrorToView(errorInput, fallbackMessage = "请求失败", context = {}) {
-        const code = inferErrorCode(errorInput);
+        const provider = String(context?.provider || errorInput?.provider || "").toLowerCase();
+        const code = inferErrorCode(errorInput, provider);
         const base = ERROR_VIEW_MAP[code] || {
             title: "请求失败",
             message: String(errorInput?.message || errorInput || fallbackMessage),
@@ -462,16 +491,18 @@
         if (code === "UNKNOWN" && context?.surface === "panel") {
             view.presentation = "panel";
         }
-        const provider = String(context?.provider || errorInput?.provider || "").toLowerCase();
-        if (code === "HTTP_401" && provider === "modelscope") {
-            view.extraMessage = "请务必确保您的 ModelScope 账号已绑定阿里云！";
+        const modelScopeAccountUrl = "https://modelscope.cn/my/settings/account";
+        if (code === "MODELSCOPE_ALIYUN_BIND_REQUIRED") {
             view.helper = {
                 type: "modelscope-bind",
-                url: "https://modelscope.cn/my/settings/account"
+                url: modelScopeAccountUrl
             };
-            view.actionText = "修改 API";
-            view.secondaryActionText = "重试";
-            view.secondaryAction = "retry";
+        }
+        if (code === "MODELSCOPE_EMAIL_REQUIRED") {
+            view.helper = { url: modelScopeAccountUrl, label: "前往 ModelScope 验证邮箱" };
+        }
+        if (provider === "modelscope" && (code === "HTTP_429_INSUFFICIENT_QUOTA" || code === "HTTP_402_INSUFFICIENT_BALANCE")) {
+            view.helper = { url: modelScopeAccountUrl, label: "前往 ModelScope 刷新额度" };
         }
         if (code === "ALIYUN_REALNAME_REQUIRED") {
             view.extraMessage = "如果你正在使用 ModelScope 或阿里云链路，请先完成阿里云实名认证后再试。";
@@ -525,7 +556,9 @@
                     <img class="modelscope-bind-image" src="${safe(aliyunImageUrl)}" alt="ModelScope 绑定阿里云账号示意">
                     <button class="modelscope-bind-open" type="button" data-action="open-external-url" data-url="${safe(view.helper.url || "")}">打开 ModelScope 账号设置</button>
                 </div>`
-            : "";
+            : view.helper?.label
+                ? `<button class="modelscope-bind-open" type="button" data-action="open-external-url" data-url="${safe(view.helper.url)}">${safe(view.helper.label)}</button>`
+                : "";
         const buttons = primaryButton || secondaryButton || backButton
             ? `<div class="error-actions">${primaryButton}${secondaryButton}${backButton}</div>`
             : "";

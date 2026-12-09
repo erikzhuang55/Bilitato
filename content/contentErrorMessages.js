@@ -352,6 +352,13 @@
             action: "retry",
             presentation: "panel"
         },
+        CHAT_STREAM_DISCONNECTED: {
+            title: "聊天连接已断开",
+            message: "原问题已保留，点击重试可以重新发送。",
+            actionText: "重试",
+            action: "retry",
+            presentation: "panel"
+        },
         ASR_SILICONFLOW_MODEL_UNAVAILABLE: {
             title: "硅基流动转录模型不可用",
             message: "请在音频识别设置中检查硅基流动的转录模型名称，或换一个可用的转录模型。",

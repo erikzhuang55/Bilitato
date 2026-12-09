@@ -143,3 +143,33 @@ test("uses the new part's subtitles after a previous subtitle response arrives l
   expect(prompts[0]).toContain(subtitles[2].normalize("NFKC"));
   expect(prompts[0]).not.toContain(subtitles[1].normalize("NFKC"));
 });
+
+test("exits chat loading and retries the original question after the background port disconnects", async ({ browserContext }) => {
+  const question = "帮我翻译成英文稿";
+  const { panel, prompts } = await openVideo(browserContext);
+  await readSubtitle(panel, 1);
+  const worker = browserContext.serviceWorkers()[0];
+  await worker.evaluate(() => {
+    function disconnectFirstChat(port) {
+      if (port.name !== "chat-stream") return;
+      chrome.runtime.onConnect.removeListener(disconnectFirstChat);
+      port.onMessage.addListener((message) => {
+        if (message.action === "RUN_CHAT_STREAM") port.disconnect();
+      });
+    }
+    chrome.runtime.onConnect.addListener(disconnectFirstChat);
+  });
+
+  await panel.getByRole("button", { name: "聊天", exact: true }).click();
+  await panel.getByRole("button", { name: question, exact: true }).click();
+
+  await expect(panel.getByText("聊天连接已断开", { exact: true })).toBeVisible();
+  await expect(panel.locator(".chat-loading-only")).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
+  await expect.poll(() => prompts.filter((prompt) => prompt.includes(question)).length).toBe(1);
+  await panel.getByRole("button", { name: "重试", exact: true }).click();
+  await expect.poll(() => prompts.filter((prompt) => prompt.includes(question)).length).toBe(2);
+  await expect(panel.locator(".chat-item.assistant").last()).toHaveText(summaries[1]);
+  await expect(panel.getByRole("button", { name: "停止", exact: true })).toHaveCount(0);
+  expect(prompts.at(-1)).toContain(question);
+});

@@ -4148,11 +4148,10 @@ function bindPanelDelegatedEvents() {
             return;
         }
         if (action === "chat-retry") {
-            const messageId = appState.panelErrors?.chat?.retryMessageId;
-            const question = appState.chatPending.find((item) => item.id === `u_${messageId}`);
-            if (question && !appState.chatActiveMessageId) {
-                appState.chatPending = appState.chatPending.filter((item) => item.id !== question.id);
-                handleSendChat(question.content);
+            const retry = appState.panelErrors?.chat;
+            if (retry?.retryQuestion && !appState.chatActiveMessageId) {
+                appState.chatPending = appState.chatPending.filter((item) => item.id !== `u_${retry.retryMessageId}`);
+                handleSendChat(retry.retryQuestion);
             }
             return;
         }
@@ -7959,11 +7958,11 @@ function getChatStreamPort() {
     const port = chrome.runtime.connect({ name: "chat-stream" });
     port.onMessage.addListener(onChatStreamMessage);
     port.onDisconnect.addListener(() => {
-        const activeMessageId = String(appState.chatActiveMessageId || "");
-        if (activeMessageId) {
-            finishAsymptoticPseudoProgress(buildChatProgressTaskId(activeMessageId), true);
-        }
+        if (appState.chatPort !== port) return;
         appState.chatPort = null;
+        const messageId = appState.chatActiveMessageId;
+        if (!messageId) return;
+        onChatStreamMessage({ type: "error", messageId, code: "CHAT_STREAM_DISCONNECTED" });
     });
     appState.chatPort = port;
     return port;
@@ -7972,7 +7971,7 @@ function getChatStreamPort() {
 function onChatStreamMessage(message) {
     const type = String(message?.type || "");
     const messageId = String(message?.messageId || "");
-    if (!messageId) return;
+    if (!messageId || messageId !== appState.chatActiveMessageId) return;
     const currentPartKey = `${normalizeBvidCase(resolveCurrentBvid() || "").toLowerCase()}::${Number(resolveCid() || 0)}`;
     const messagePartKey = String(message?.partKey || "");
     if (messagePartKey && messagePartKey !== currentPartKey) {
@@ -8039,7 +8038,16 @@ function onChatStreamMessage(message) {
         const error = view?.message || String(message?.error || message?.message || "请求失败");
         if (view?.presentation !== "toast") {
             const panelError = setPanelError("chat", errorInput, "请求失败");
-            if (panelError) panelError.retryMessageId = messageId;
+            if (panelError) {
+                const userId = `u_${messageId}`;
+                const history = Array.isArray(appState.cache?.history) ? appState.cache.history : [];
+                const question = (appState.chatPending || []).find((item) => item.id === userId)
+                    || history.find((item) => item.id === userId);
+                if (question?.content) {
+                    panelError.retryMessageId = messageId;
+                    panelError.retryQuestion = question.content;
+                }
+            }
             appState.chatPending = (appState.chatPending || []).filter((item) => item.id !== assistantId);
             appState.chatStreamingId = "";
             appState.chatActiveMessageId = "";

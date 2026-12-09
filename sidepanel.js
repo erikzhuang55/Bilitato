@@ -1533,7 +1533,7 @@ function startChatStream(text) {
         requestedTid: String(state.tabState?.activeTid || state.cache?.tid || "")
     });
     port.onMessage.addListener((message) => {
-        if (String(message?.messageId || "") !== messageId) return;
+        if (state.chatPort !== port || String(message?.messageId || "") !== messageId) return;
         const messagePartKey = String(message?.partKey || "");
         const currentPartKey = getActivePartKey();
         if (messagePartKey && messagePartKey !== currentPartKey) {
@@ -1601,7 +1601,14 @@ function startChatStream(text) {
         }
     });
     port.onDisconnect.addListener(() => {
-        if (state.chatPort === port) state.chatPort = null;
+        if (state.chatPort !== port) return;
+        state.chatPort = null;
+        const interrupted = state.chatStreaming;
+        if (interrupted?.messageId !== messageId) return;
+        if (!state.chatDraft) state.chatDraft = interrupted.question;
+        state.chatStreaming = null;
+        state.error = "聊天连接已断开，原问题已保留，可以重新发送。";
+        render();
     });
     port.postMessage({
         action: "RUN_CHAT_STREAM",

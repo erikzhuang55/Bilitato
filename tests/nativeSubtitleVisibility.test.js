@@ -5,13 +5,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const inject = readFileSync(new URL("../inject.js", import.meta.url), "utf8");
 const bvid = "BV1a23456789";
 
-function setupPlayer({ closeWorks = true, subtitleFetch = async () => subtitleResponse("测试") } = {}) {
+function setupPlayer({ closeWorks = true, trackInitiallyReady = true, subtitleFetch = async () => subtitleResponse("测试") } = {}) {
   vi.useFakeTimers();
   const actions = [];
   const messages = [];
   const handlers = new Map();
   let style = null;
   let nativeEnabled = true;
+  let trackReady = trackInitiallyReady;
   const trigger = { dispatchEvent() {}, click() {} };
   const language = {
     click: () => { actions.push("open"); nativeEnabled = true; },
@@ -34,7 +35,7 @@ function setupPlayer({ closeWorks = true, subtitleFetch = async () => subtitleRe
     dispatchEvent() {},
     querySelector: (selector) => selector.includes("close-switch") ? close
       : selector.includes("ctrl-subtitle") ? trigger : null,
-    querySelectorAll: (selector) => selector.includes("language-item-text") ? [language] : []
+    querySelectorAll: (selector) => selector.includes("language-item-text") && trackReady ? [language] : []
   };
   const window = {
     fetch: subtitleFetch,
@@ -53,11 +54,16 @@ function setupPlayer({ closeWorks = true, subtitleFetch = async () => subtitleRe
   return {
     actions,
     messages,
+    showTrack: () => { trackReady = true; },
     mask: () => style?.textContent || "",
     nativeVisible: () => nativeEnabled && !style?.textContent.includes(".bpx-player-video-subtitle"),
-    click: (name, isTrusted = true) => handlers.get("click")({
-      isTrusted, target: name === "close" ? close : language
-    }),
+    click: (name, isTrusted = true) => {
+      const selectedTrack = {
+        textContent: name === "English" ? "English" : language.textContent,
+        closest: (selector) => selector.includes("language-item") ? selectedTrack : null
+      };
+      handlers.get("click")({ isTrusted, target: name === "close" ? close : selectedTrack });
+    },
     usePluginOverlay: () => handlers.get("message")({
       source: window, data: { type: "BILI_USE_PLUGIN_SUBTITLE_OVERLAY", bvid, p: 1 }
     }),
@@ -76,6 +82,33 @@ function subtitleResponse(content) {
 afterEach(() => vi.useRealTimers());
 
 describe("native subtitle visibility", () => {
+  it.each([
+    { elapsedMs: 4500, expectedOpens: 1 },
+    { elapsedMs: 5500, expectedOpens: 0 }
+  ])("only selects tracks that appear inside the probe window (track at $elapsedMs ms)", async ({ elapsedMs, expectedOpens }) => {
+    const player = setupPlayer({ trackInitiallyReady: false });
+    await vi.advanceTimersByTimeAsync(2000 + elapsedMs);
+    player.showTrack();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(player.actions.filter((action) => action === "open")).toHaveLength(expectedOpens);
+  });
+
+  it.each([
+    { selection: "English", enabled: true },
+    { selection: "close", enabled: false }
+  ])("does not select a late track after the viewer chooses $selection", async ({ selection, enabled }) => {
+    const player = setupPlayer({ trackInitiallyReady: false });
+    await vi.advanceTimersByTimeAsync(2500);
+    player.click(selection);
+    player.showTrack();
+    await vi.advanceTimersByTimeAsync(5500);
+
+    expect(player.actions).not.toContain("open");
+    expect(player.messages.filter(({ type }) => type === "BILI_NATIVE_SUBTITLE_PREFERENCE")).toEqual([
+      { type: "BILI_NATIVE_SUBTITLE_PREFERENCE", bvid, p: 1, enabled }
+    ]);
+  });
+
   it("opens the native track for capture and actually clicks close even when its menu already looks selected", async () => {
     const player = setupPlayer();
     expect(player.nativeVisible()).toBe(false);

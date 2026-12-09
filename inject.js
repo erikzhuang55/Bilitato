@@ -358,9 +358,10 @@
             autoTriggerTimer = setTimeout(() => autoTriggerLoop(reason), 1000);
             return;
         }
-        autoTriggerStarted = true;
-        performSilentAutoTrigger();
-        emitLog("subtitle_autotrigger", { reason, attempts: autoTriggerAttempts });
+        if (performSilentAutoTrigger()) {
+            autoTriggerStarted = true;
+            emitLog("subtitle_autotrigger", { reason, attempts: autoTriggerAttempts });
+        }
     }
 
     function stopAutoTriggerFlow({ preserveMask = false } = {}) {
@@ -443,6 +444,7 @@
         const session = silentSession;
         if (session?.finishTimer) clearTimeout(session.finishTimer);
         if (session?.captureTimer) clearTimeout(session.captureTimer);
+        if (session?.trackProbeTimer) clearTimeout(session.trackProbeTimer);
         silentSession = null;
         if (releaseMask) removeStealthMask();
     }
@@ -451,6 +453,7 @@
         const session = silentSession;
         if (!session || session.finishing) return;
         clearTimeout(session.captureTimer);
+        clearTimeout(session.trackProbeTimer);
         session.finishing = true;
         const retryDelays = [0, 80, 200, 400, 800];
         const tryClose = (attempt) => {
@@ -489,14 +492,14 @@
         return blindSilentOpen();
     }
 
-    function beginSilentSession(routeKey) {
+    function beginSilentSession(routeKey, onCaptureTimeout = finishSilentSession) {
         cancelSilentSession({ releaseMask: false });
         silentSession = {
             id: ++silentSessionSeq,
             routeKey,
             finishTimer: null,
             finishing: false,
-            captureTimer: setTimeout(finishSilentSession, 5000)
+            captureTimer: setTimeout(onCaptureTimeout, 5000)
         };
         applyStealthMask();
         return silentSession.id;
@@ -507,21 +510,40 @@
         const routeKey = getRouteVideoKey();
         if (manualOverrideRouteKey === routeKey) return false;
         if (silentSession?.routeKey === routeKey) return false;
-        const sessionId = beginSilentSession(routeKey);
-        const selectTrack = () => {
+        const subtitleControl = document.querySelector(".bpx-player-ctrl-subtitle, .bilibili-player-video-btn-subtitle");
+        if (!subtitleControl) return false;
+
+        const startedAt = Date.now();
+        beginSilentSession(routeKey, () => {
+            if (session.trackProbeTimer && getRouteVideoKey() === routeKey
+                && manualOverrideRouteKey !== routeKey && !isSubtitleCaptured && !pendingSubtitleDelivery) {
+                logSubtitleDiagnostic("auto_track_probe_exhausted", { routeKey, elapsedMs: Date.now() - startedAt });
+            }
+            finishSilentSession();
+        });
+        const session = silentSession;
+        let triedControlClick = false;
+        const probeTrack = (firstProbe = false) => {
+            session.trackProbeTimer = null;
+            if (silentSession !== session || session.finishing || getRouteVideoKey() !== routeKey
+                || manualOverrideRouteKey === routeKey || isSubtitleCaptured || pendingSubtitleDelivery) return;
             const entries = getSubtitleLanguageEntries();
             const track = entries.find(({ label }) => label.includes("中文"))
                 || entries.find(({ label }) => label && label !== "关闭");
-            return !!track && dispatchSubtitleClick(track.item);
+            if (track) {
+                dispatchSubtitleClick(track.item);
+                logSubtitleDiagnostic("auto_track_selected", { routeKey, elapsedMs: Date.now() - startedAt });
+                return;
+            }
+            if (firstProbe) openSubtitleMenuForSwitch();
+            else if (!triedControlClick) {
+                triedControlClick = true;
+                dispatchSubtitleClick(subtitleControl);
+            }
+            session.trackProbeTimer = setTimeout(probeTrack, 250);
         };
-        if (selectTrack()) return true;
-        const ccBtn = document.querySelector(".bpx-player-ctrl-subtitle");
-        openSubtitleMenuForSwitch();
-        setTimeout(() => {
-            if (isSubtitleCaptured || silentSession?.id !== sessionId || silentSession.finishing || getRouteVideoKey() !== routeKey) return;
-            if (!selectTrack()) dispatchSubtitleClick(ccBtn);
-        }, 100);
-        return !!ccBtn;
+        probeTrack(true);
+        return true;
     }
 
     function normalizeSubtitleLabel(value) {

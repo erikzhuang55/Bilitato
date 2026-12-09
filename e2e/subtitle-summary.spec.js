@@ -8,9 +8,10 @@ const videoUrl = "https://www.bilibili.com/video/BV1a23456789";
 const videoPage = await readFile(new URL("./fixtures/bilibili.html", import.meta.url), "utf8");
 const subtitles = {
   1: "第一集讲的是苹果果园，苹果树在春天开花。",
-  2: "第二集讲的是天文望远镜，用来观测月球。"
+  2: "第二集讲的是天文望远镜，用来观测月球。",
+  3: "第三集讲的是珊瑚礁和热带海洋生态。"
 };
-const summaries = { 1: "苹果果园测试总结", 2: "天文望远镜测试总结" };
+const summaries = { 1: "苹果果园测试总结", 2: "天文望远镜测试总结", 3: "珊瑚礁测试总结" };
 
 const test = base.extend({
   browserContext: async ({}, use) => {
@@ -44,17 +45,18 @@ const test = base.extend({
   }
 });
 
-async function openVideo(context, { beforeSubtitle } = {}) {
+async function openVideo(context, { beforeSubtitle, partTwoMenuDelay = 0 } = {}) {
   const prompts = [];
   await context.route(/^https?:\/\//, async (route) => {
     const url = new URL(route.request().url());
     if (url.hostname === "www.bilibili.com" && url.pathname === new URL(videoUrl).pathname) {
       return route.fulfill({ contentType: "text/html; charset=utf-8", body: videoPage });
     }
-    const subtitlePart = /^\/bfs\/ai_subtitle\/part-([12])\.json$/.exec(url.pathname)?.[1];
+    const subtitlePart = /^\/bfs\/ai_subtitle\/part-([123])\.json$/.exec(url.pathname)?.[1];
     if (url.hostname === "www.bilibili.com" && subtitlePart) {
-      await beforeSubtitle?.(Number(subtitlePart));
-      return route.fulfill({ json: { body: [{ from: 0, to: 5, content: subtitles[subtitlePart] }] } });
+      const response = await beforeSubtitle?.(Number(subtitlePart));
+      if (response === "abort") return route.abort();
+      return route.fulfill(response ?? { json: { body: [{ from: 0, to: 5, content: subtitles[subtitlePart] }] } });
     }
     if (url.hostname === "api.openai.com" && url.pathname === "/v1/chat/completions") {
       const request = route.request().postDataJSON();
@@ -73,7 +75,7 @@ async function openVideo(context, { beforeSubtitle } = {}) {
   });
 
   const page = await context.newPage();
-  await page.goto(videoUrl);
+  await page.goto(partTwoMenuDelay ? `${videoUrl}?partTwoMenuDelay=${partTwoMenuDelay}` : videoUrl);
   const panel = page.locator("#__bili_ai_plugin_root__");
   await expect(panel.getByRole("button", { name: "字幕", exact: true })).toBeVisible({ timeout: 12000 });
   return { page, panel, prompts };
@@ -119,6 +121,97 @@ test("shows loading while official subtitles are in flight and enables summary w
   await panel.getByRole("button", { name: "总结", exact: true }).click();
   await expect(panel.getByRole("button", { name: "生成 AI 总结", exact: true })).toBeEnabled();
 });
+
+test("automatically reads the new part when its official subtitle track appears late", async ({ browserContext }) => {
+  const { page, panel } = await openVideo(browserContext, { partTwoMenuDelay: 1000 });
+  await readSubtitle(panel, 1);
+
+  await page.getByRole("button", { name: "切到第 2 P" }).click();
+  await expect(page).toHaveURL(/\?p=2$/);
+
+  await expect(panel.getByText(subtitles[2], { exact: true })).toBeVisible({ timeout: 8000 });
+  await expect(panel.getByText(subtitles[1], { exact: true })).toHaveCount(0);
+});
+
+test("keeps C's subtitle and summary after A → B → C when B returns late", async ({ browserContext }) => {
+  const bRequested = Promise.withResolvers();
+  const bResponse = Promise.withResolvers();
+  const { page, panel, prompts } = await openVideo(browserContext, { beforeSubtitle: (part) => {
+    if (part !== 2) return;
+    bRequested.resolve();
+    return bResponse.promise;
+  } });
+  await readSubtitle(panel, 1);
+
+  await page.getByRole("button", { name: "合集 B", exact: true }).click();
+  try {
+    await bRequested.promise;
+    await page.getByRole("button", { name: "合集 C", exact: true }).click();
+    await expect(page).toHaveURL(/BV1c23456789$/);
+  } finally {
+    bResponse.resolve();
+  }
+
+  await readSubtitle(panel, 3);
+  await expect(panel.locator(".cc-text")).toHaveText([subtitles[3]]);
+  await requestSummary(panel);
+  await expect(panel.locator(".summary-result-text")).toHaveText(summaries[3]);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain(subtitles[3].normalize("NFKC"));
+  expect(prompts[0]).not.toContain(subtitles[1].normalize("NFKC"));
+  expect(prompts[0]).not.toContain(subtitles[2].normalize("NFKC"));
+});
+
+test("isolates cached subtitles when navigating between different videos in a collection", async ({ browserContext }) => {
+  const bRequested = Promise.withResolvers();
+  const bResponse = Promise.withResolvers();
+  const { page, panel } = await openVideo(browserContext, { beforeSubtitle: (part) => {
+    if (part !== 2) return;
+    bRequested.resolve();
+    return bResponse.promise;
+  } });
+  await readSubtitle(panel, 1);
+  const worker = browserContext.serviceWorkers()[0];
+  const cacheKey = `cache_${new URL(videoUrl).pathname.split("/").at(-1).toLowerCase()}`;
+  await expect.poll(() => worker.evaluate(async (key) => Boolean((await chrome.storage.local.get(key))[key]), cacheKey)).toBe(true);
+
+  await page.getByRole("button", { name: "合集 B", exact: true }).click();
+  try {
+    await bRequested.promise;
+    await expect(panel.getByText(subtitles[1], { exact: true })).toHaveCount(0);
+  } finally {
+    bResponse.resolve();
+  }
+  await readSubtitle(panel, 2);
+
+  await page.getByRole("button", { name: "合集 A", exact: true }).click();
+  await readSubtitle(panel, 1);
+  await expect(panel.locator(".cc-text")).toHaveText([subtitles[1]]);
+});
+
+for (const { label, failure } of [
+  { label: "empty response", failure: { json: { body: [] } } },
+  { label: "HTTP 403", failure: { status: 403, json: { message: "Forbidden" } } },
+  { label: "network failure", failure: "abort" }
+]) {
+  test(`recovers official subtitles and summary after a first request with ${label}`, async ({ browserContext }) => {
+    let requests = 0;
+    const { page, panel, prompts } = await openVideo(browserContext, { beforeSubtitle: () => {
+      requests += 1;
+      return requests === 1 ? failure : undefined;
+    } });
+    await expect.poll(() => requests).toBe(1);
+    await expect(panel.getByText(/未检测到字幕/).first()).toBeVisible({ timeout: 12000 });
+    await expect(panel.locator(".cc-text")).toHaveCount(0);
+
+    await page.getByRole("button", { name: "字幕设置", exact: true }).click();
+    await page.getByRole("button", { name: "中文", exact: true }).click();
+    await readSubtitle(panel, 1);
+    await requestSummary(panel);
+    await expect(panel.locator(".summary-result-text")).toHaveText(summaries[1]);
+    expect(prompts[0]).toContain(subtitles[1].normalize("NFKC"));
+  });
+}
 
 test("uses the new part's subtitles after a previous subtitle response arrives late (feedback 769b1b95)", async ({ browserContext }) => {
   const oldResponse = Promise.withResolvers();

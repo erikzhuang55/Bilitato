@@ -23,14 +23,40 @@
       </span>
     </div>
     <button id="part-two" type="button">切到第 2 P</button>
+    <button type="button" data-episode="1">合集 A</button>
+    <button type="button" data-episode="2">合集 B</button>
+    <button type="button" data-episode="3">合集 C</button>
   </main>
   <aside class="right-container" style="width:420px"><div class="right-container-inner"></div></aside>
   <script>
     document.querySelector(".bpx-player-ctrl-subtitle-language-item").addEventListener("click", () => {
-      const part = new URL(location.href).searchParams.get("p") || "1";
+      const part = new URL(location.href).searchParams.get("p") || document.body.dataset.episode || "1";
       fetch(`/bfs/ai_subtitle/part-${part}.json`).then((response) => response.json());
     });
-    document.querySelector("#part-two").addEventListener("click", () => history.pushState(null, "", "?p=2"));
+    const firstVideo = window.__INITIAL_STATE__.videoData;
+    document.querySelectorAll("[data-episode]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const episode = Number(button.dataset.episode);
+        const video = episode === 1 ? firstVideo : {
+          bvid: episode === 2 ? "BV1b23456789" : "BV1c23456789",
+          aid: 120001 + episode,
+          pages: [{ page: 1, cid: 120020 + episode, part: `合集第 ${episode} 集`, duration: 30 }]
+        };
+        document.body.dataset.episode = episode;
+        window.__INITIAL_STATE__.videoData = video;
+        history.pushState(null, "", `/video/${video.bvid}`);
+      });
+    });
+    const partTwoMenuDelay = Number(new URL(location.href).searchParams.get("partTwoMenuDelay"));
+    document.querySelector("#part-two").addEventListener("click", () => {
+      if (partTwoMenuDelay > 0) {
+        const track = document.querySelector(".bpx-player-ctrl-subtitle-language-item");
+        const menu = track.parentElement;
+        track.remove();
+        setTimeout(() => menu.prepend(track), partTwoMenuDelay);
+      }
+      history.pushState(null, "", "?p=2");
+    });
   </script>
 </body>
 </html>

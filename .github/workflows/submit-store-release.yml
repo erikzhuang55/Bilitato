@@ -1,5 +1,5 @@
 name: Submit to browser stores
-run-name: Submit ${{ inputs.tag }} to browser stores${{ inputs.dry_run && ' (check only)' || '' }}
+run-name: Submit ${{ inputs.tag }} to browser stores${{ inputs.chrome_auth_check && ' (Chrome OIDC check)' || inputs.dry_run && ' (check only)' || '' }}
 
 on:
   workflow_dispatch:
@@ -24,6 +24,10 @@ on:
         description: 只验包，不连接商店
         type: boolean
         default: true
+      chrome_auth_check:
+        description: 只读验证 Chrome OIDC（须同时勾选「只验包」和 Chrome）
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,14 +47,19 @@ jobs:
           EDGE: ${{ inputs.edge }}
           FIREFOX: ${{ inputs.firefox }}
           DRY_RUN: ${{ inputs.dry_run }}
+          CHROME_AUTH_CHECK: ${{ inputs.chrome_auth_check }}
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo 'Use a release tag such as v1.6.7.' >&2
             exit 1
           fi
-          if [[ "$DRY_RUN" != true && "$GITHUB_REF" != refs/heads/main ]]; then
-            echo 'Use the main branch for a store submission.' >&2
+          if [[ "$CHROME_AUTH_CHECK" == true && ( "$DRY_RUN" != true || "$CHROME" != true ) ]]; then
+            echo 'Chrome OIDC checks require dry_run and Chrome to be selected.' >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" != refs/heads/main && ( "$DRY_RUN" != true || "$CHROME_AUTH_CHECK" == true ) ]]; then
+            echo 'Use the main branch for store access.' >&2
             exit 1
           fi
           files=()
@@ -102,29 +111,69 @@ jobs:
           overwrite: true
 
   chrome:
-    name: Submit to Chrome Web Store
-    if: ${{ inputs.chrome && !inputs.dry_run }}
+    name: ${{ inputs.chrome_auth_check && 'Verify Chrome Web Store OIDC' || 'Submit to Chrome Web Store' }}
+    if: ${{ inputs.chrome && (!inputs.dry_run || inputs.chrome_auth_check) }}
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: chrome-web-store
     concurrency: chrome-web-store
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !inputs.dry_run }}
         with:
           name: store-release
           path: packages
+      - name: Require the OIDC configuration for verification
+        if: ${{ inputs.chrome_auth_check }}
+        shell: bash
+        env:
+          PROVIDER: ${{ vars.CWS_WIF_PROVIDER }}
+          SERVICE_ACCOUNT: ${{ vars.CWS_SERVICE_ACCOUNT_EMAIL }}
+        run: |
+          if [[ -z "$PROVIDER" || -z "$SERVICE_ACCOUNT" ]]; then
+            echo 'Set CWS_WIF_PROVIDER and CWS_SERVICE_ACCOUNT_EMAIL on chrome-web-store.' >&2
+            exit 1
+          fi
       - name: Get a Chrome Web Store access token
         id: auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          credentials_json: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          workload_identity_provider: ${{ vars.CWS_WIF_PROVIDER }}
+          service_account: ${{ vars.CWS_SERVICE_ACCOUNT_EMAIL }}
+          credentials_json: ${{ vars.CWS_WIF_PROVIDER == '' && secrets.CWS_SERVICE_ACCOUNT_JSON || '' }}
           token_format: access_token
           access_token_scopes: https://www.googleapis.com/auth/chromewebstore
           access_token_lifetime: 1800s
           create_credentials_file: false
           export_environment_variables: false
+      - name: Read Bilitato status without submitting
+        if: ${{ inputs.chrome_auth_check }}
+        shell: bash
+        env:
+          CWS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+          ITEM_ID: ggddcgdafeeoijoaohcffinbefcbpcga
+        run: |
+          set -euo pipefail
+          if [[ ! "$PUBLISHER_ID" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
+            echo 'Invalid Chrome Web Store publisher ID.' >&2
+            exit 1
+          fi
+          url="https://chromewebstore.googleapis.com/v2/publishers/$PUBLISHER_ID/items/$ITEM_ID:fetchStatus"
+          printf 'header = "Authorization: Bearer %s"\n' "$CWS_TOKEN" |
+            curl --config - --silent --show-error --fail-with-body --max-time 30 "$url" |
+            jq -e --arg id "$ITEM_ID" '
+              if .itemId == $id then true
+              elif .error then error([.error.status, .error.details[]?.reason] | map(select(type == "string")) | join(" "))
+              else error("Unexpected Chrome Web Store item") end
+            ' > /dev/null
+          echo 'Chrome OIDC verified. No package was uploaded or submitted.' >> "$GITHUB_STEP_SUMMARY"
       - uses: hamzahamidi/publish-to-chrome-web-store@c8919147f8de0d6f1129bec36345e4a9aa638af9 # v1.2.2
+        if: ${{ !inputs.dry_run }}
         with:
           access-token: ${{ steps.auth.outputs.access_token }}
           publisher-id: ${{ vars.CWS_PUBLISHER_ID }}

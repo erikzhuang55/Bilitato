@@ -1,0 +1,185 @@
+name: Submit to browser stores
+run-name: Submit ${{ inputs.tag }} to browser stores${{ inputs.dry_run && ' (check only)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已公开的 GitHub Release 标签，例如 v1.6.7
+        type: string
+        required: true
+      chrome:
+        description: Chrome Web Store
+        type: boolean
+        default: true
+      edge:
+        description: Microsoft Edge Add-ons
+        type: boolean
+        default: true
+      firefox:
+        description: Firefox Add-ons
+        type: boolean
+        default: true
+      dry_run:
+        description: 只验包，不连接商店
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify GitHub Release packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download and verify selected packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          CHROME: ${{ inputs.chrome }}
+          EDGE: ${{ inputs.edge }}
+          FIREFOX: ${{ inputs.firefox }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Use a release tag such as v1.6.7.' >&2
+            exit 1
+          fi
+          if [[ "$DRY_RUN" != true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Use the main branch for a store submission.' >&2
+            exit 1
+          fi
+          files=()
+          if [[ "$CHROME" == true ]]; then files+=("bilitato-chrome-$RELEASE_TAG.zip"); fi
+          if [[ "$EDGE" == true ]]; then files+=("bilitato-edge-$RELEASE_TAG.zip"); fi
+          if [[ "$FIREFOX" == true ]]; then
+            files+=("bilitato-firefox-$RELEASE_TAG.zip" "bilitato-firefox-$RELEASE_TAG-source.zip")
+          fi
+          if ((${#files[@]} == 0)); then
+            echo 'Select at least one store.' >&2
+            exit 1
+          fi
+
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          jq -e --arg tag "$RELEASE_TAG" '
+            .tag_name == $tag and .draft == false and .prerelease == false
+          ' <<< "$release" > /dev/null
+
+          mkdir packages
+          for file in "${files[@]}"; do
+            digest=$(jq -er --arg name "$file" '
+              [.assets[] | select(.name == $name and .state == "uploaded")]
+              | if length == 1 then .[0].digest else error("Expected one uploaded asset: " + $name) end
+              | select(type == "string" and test("^sha256:[a-f0-9]{64}$"))
+            ' <<< "$release")
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir packages
+            printf '%s  %s\n' "${digest#sha256:}" "packages/$file" | sha256sum --check
+            unzip -tqq "packages/$file"
+            actual=$(unzip -p "packages/$file" manifest.json | jq -er '.version')
+            if [[ "$actual" != "${RELEASE_TAG#v}" ]]; then
+              echo "Unexpected manifest version in $file." >&2
+              exit 1
+            fi
+          done
+          jq -er '.body | select(type == "string" and length > 0)' <<< "$release" > packages/github-release.md
+          printf '### %s\n\nVerified release packages\n\n' "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+          printf -- '- \x60%s\x60\n' "${files[@]}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$DRY_RUN" == true ]]; then
+            printf '\nCheck only. No packages were sent to any store.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Share verified packages
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-release
+          path: packages/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  chrome:
+    name: Submit to Chrome Web Store
+    if: ${{ inputs.chrome && !inputs.dry_run }}
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: chrome-web-store
+    concurrency: chrome-web-store
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-release
+          path: packages
+      - name: Get a Chrome Web Store access token
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          credentials_json: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          access_token_lifetime: 1800s
+          create_credentials_file: false
+          export_environment_variables: false
+      - uses: hamzahamidi/publish-to-chrome-web-store@c8919147f8de0d6f1129bec36345e4a9aa638af9 # v1.2.2
+        with:
+          access-token: ${{ steps.auth.outputs.access_token }}
+          publisher-id: ${{ vars.CWS_PUBLISHER_ID }}
+          item-id: ggddcgdafeeoijoaohcffinbefcbpcga
+          zip: packages/bilitato-chrome-${{ inputs.tag }}.zip
+
+  edge:
+    name: Submit to Microsoft Edge Add-ons
+    if: ${{ inputs.edge && !inputs.dry_run }}
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: edge-add-ons
+    concurrency: edge-add-ons
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-release
+          path: packages
+      - uses: hamzahamidi/publish-to-edge-add-ons@4efbcdd7ee5fef9612ff586e4ad4a9adda919e02 # v1.0.0
+        with:
+          api-key: ${{ secrets.EDGE_API_KEY }}
+          client-id: ${{ secrets.EDGE_CLIENT_ID }}
+          product-id: ${{ vars.EDGE_PRODUCT_ID }}
+          zip: packages/bilitato-edge-${{ inputs.tag }}.zip
+
+  firefox:
+    name: Submit to Firefox Add-ons
+    if: ${{ inputs.firefox && !inputs.dry_run }}
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: firefox-add-ons
+    concurrency: firefox-add-ons
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: store-release
+          path: packages
+      - name: Prepare the approved release notes
+        id: notes
+        shell: bash
+        run: |
+          delimiter=$(cat /proc/sys/kernel/random/uuid)
+          {
+            printf 'body<<%s\n' "$delimiter"
+            cat packages/github-release.md
+            printf '%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+      - uses: hamzahamidi/publish-to-firefox-add-ons@d68c8e16ec0a95a8370cc3c77d85455627aa2441 # v1.1.0
+        with:
+          api-key: ${{ secrets.AMO_API_KEY }}
+          api-secret: ${{ secrets.AMO_API_SECRET }}
+          addon-id: bilitato@erikzhuang55
+          channel: listed
+          zip: packages/bilitato-firefox-${{ inputs.tag }}.zip
+          source: packages/bilitato-firefox-${{ inputs.tag }}-source.zip
+          release-notes: ${{ steps.notes.outputs.body }}

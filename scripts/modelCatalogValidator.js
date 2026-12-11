@@ -1,21 +1,23 @@
 import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import { setTimeout as wait } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { PROVIDERS } from '../utils/providerAdapter.js';
 
 const PROVIDER = 'modelscope';
 const DEFAULT_BASE_URL = 'https://api-inference.modelscope.cn/v1';
 const DEFAULT_TIMEOUT_MS = 45_000;
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_MAX_VALIDATIONS = 20;
-const TARGET_MODEL_PREFIXES = [
-  'Qwen/',
-  'deepseek-ai/',
-  'meituan-longcat/',
-  'MiniMax/',
-  'mistralai/',
-  'ZhipuAI/',
-];
+const BEIJING_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' });
+const MAX_ATTEMPTS = 3;
+const MAX_RETRY_WAIT_MS = 30_000;
 const EXCLUDED_MODEL_IDS = new Set([
   'ZhipuAI/GLM-4.7-Flash',
+  'deepseek-ai/DeepSeek-V4-Flash-0731',
+  'deepseek-ai/DeepSeek-V4-Pro',
+  'deepseek-ai/DeepSeek-V4.1-Flash',
+  'meituan-longcat/LongCat-Flash-Lite',
+  'MiniMax/MiniMax-M3',
 ]);
 
 function envNumber(name, fallback, minimum = 1) {
@@ -45,9 +47,11 @@ export function normalizeCatalog(payload) {
 
 export function isTargetTextModel(modelId) {
   const id = String(modelId || '').trim();
-  return !EXCLUDED_MODEL_IDS.has(id)
-    && TARGET_MODEL_PREFIXES.some((prefix) => id.startsWith(prefix))
-    && !/^Qwen\/.*(?:Image|VL)/i.test(id);
+  const name = id.split('/').at(-1);
+  return /^[^/:]+\/[^/:]+$/.test(id)
+    && !EXCLUDED_MODEL_IDS.has(id)
+    && !/Image|(?:^|[-_.])(?:VL|ASR|TTS|Embedding|Rerank|Video|Audio|PT|Base|GGUF|FP8|INT8|INT4|AWQ|GPTQ|NVFP4)(?:[-_.]|$)/i.test(name)
+    && !/^(?:InternVL|XiYanSQL)|(?:AntAngelMed|CompassJudger|[-_]Intent)(?:[-_]|$)/i.test(name);
 }
 
 export function diffCatalog(discoveredModels, knownModels) {
@@ -82,7 +86,7 @@ export function parseJsonContent(content) {
 
 export function classifyProbeResults(results) {
   if (results.every((result) => result.status === 'ok')) return 'available';
-  const priority = ['auth_error', 'rate_limited', 'unavailable', 'degraded', 'incompatible'];
+  const priority = ['auth_error', 'quota_exhausted', 'rate_limited', 'unavailable', 'degraded', 'incompatible'];
   return priority.find((status) => results.some((result) => result.status === status)) || 'incompatible';
 }
 
@@ -103,22 +107,37 @@ function sanitizeError(value) {
     .slice(0, 500);
 }
 
-async function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 function classifyHttpFailure(status, body) {
+  if ([400, 402, 403, 429].includes(status)
+    && /insufficient[_ -]?(?:quota|balance)|(?:quota|balance|magicubes?).{0,30}(?:exhausted|exceeded|insufficient|used up)|余额不足|额度不足|额度已用完|魔粒不足/i.test(body)) return 'quota_exhausted';
   if (status === 401 || status === 403) return 'auth_error';
   if (status === 429) return 'rate_limited';
-  if (status === 404 || /model.{0,30}(not found|does not exist|不存在)/i.test(body)) return 'unavailable';
   if (status >= 500) return 'degraded';
+  if (status === 404 || /no provider supported|model.{0,30}(not found|does not exist|不存在)/i.test(body)) return 'unavailable';
   return 'incompatible';
+}
+
+function retryDelayMs(header, attempt) {
+  if (header) {
+    const seconds = Number(header);
+    const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+    if (Number.isFinite(delay)) return Math.max(0, delay);
+  }
+  return 2000 * (2 ** (attempt - 1));
+}
+
+async function retryProbe(options) {
+  let attempt = 1;
+  for (;;) {
+    const { retryable, retryAfter, ...result } = await runProbe(options);
+    if (!retryable || attempt === MAX_ATTEMPTS) return { ...result, attempts: attempt };
+    const delay = retryDelayMs(retryAfter, attempt);
+    if (delay > MAX_RETRY_WAIT_MS || !options.takeRetry()) {
+      return { ...result, attempts: attempt, retryDeferred: true };
+    }
+    await wait(delay);
+    attempt += 1;
+  }
 }
 
 async function runProbe({ baseUrl, apiKey, model, kind, timeoutMs }) {
@@ -138,21 +157,25 @@ async function runProbe({ baseUrl, apiKey, model, kind, timeoutMs }) {
   const startedAt = Date.now();
 
   try {
-    const response = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
+    const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
-    }, timeoutMs);
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     const text = await response.text();
     const latencyMs = Date.now() - startedAt;
 
     if (!response.ok) {
+      const status = classifyHttpFailure(response.status, text);
       return {
         kind,
-        status: classifyHttpFailure(response.status, text),
+        status,
+        retryable: status === 'rate_limited' || status === 'degraded',
+        retryAfter: response.headers.get('Retry-After'),
         latencyMs,
         errorCode: `http_${response.status}`,
         errorMessage: sanitizeError(text || response.statusText),
@@ -209,11 +232,12 @@ async function runProbe({ baseUrl, apiKey, model, kind, timeoutMs }) {
     }
     return { kind, status: 'ok', latencyMs };
   } catch (error) {
-    const timedOut = error?.name === 'AbortError';
+    const timedOut = ['TimeoutError', 'AbortError'].includes(error?.name);
     return {
       kind,
       status: 'degraded',
       latencyMs: Date.now() - startedAt,
+      retryable: true,
       errorCode: timedOut ? 'timeout' : 'network_error',
       errorMessage: sanitizeError(error?.message),
     };
@@ -223,9 +247,9 @@ async function runProbe({ baseUrl, apiKey, model, kind, timeoutMs }) {
 async function validateModel(options) {
   const results = [];
   for (const kind of ['text', 'json', 'stream']) {
-    const result = await runProbe({ ...options, kind });
+    const result = await retryProbe({ ...options, kind });
     results.push(result);
-    if (['auth_error', 'rate_limited', 'unavailable', 'degraded'].includes(result.status)) break;
+    if (result.status !== 'ok') break;
   }
   const status = classifyProbeResults(results);
   return {
@@ -250,11 +274,38 @@ async function mapWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
+export function updateModelDays(previous, day, outcome) {
+  const days = previous ?? {};
+  if (outcome === 'skip' || days.lastDay > day) return days;
+  const sameDay = days.lastDay === day;
+  if (sameDay && (days.lastOutcome === 'success' || outcome === 'failure')) return days;
+  const beforeDay = sameDay ? days.beforeDay : days.lastOutcome || null;
+  const beforeCount = sameDay ? days.beforeCount : days.count || 0;
+  return {
+    lastDay: day,
+    lastOutcome: outcome,
+    count: beforeDay === outcome ? beforeCount + 1 : 1,
+    beforeDay,
+    beforeCount,
+  };
+}
+
+function hasSystemicFailure(validations) {
+  const organizations = new Set(validations.map(({ model }) => model.split('/')[0]));
+  return organizations.size >= 2 && validations.every(({ probes }) => {
+    const last = probes.at(-1);
+    return ['timeout', 'network_error', 'http_429'].includes(last?.errorCode) || /^http_5\d\d$/.test(last?.errorCode);
+  });
+}
+
 async function readStateFile(path) {
   if (!path) return { candidates: [] };
   try {
     const state = JSON.parse(await readFile(path, 'utf8'));
-    return { candidates: Array.isArray(state?.candidates) ? state.candidates : [] };
+    return {
+      candidates: Array.isArray(state?.candidates) ? state.candidates : [],
+      catalog: Array.isArray(state?.catalog) ? state.catalog : null,
+    };
   } catch (error) {
     if (error?.code === 'ENOENT') return { candidates: [] };
     throw new Error(`读取历史检测状态失败：${sanitizeError(error?.message)}`);
@@ -274,6 +325,9 @@ async function writeSummary(report) {
     `- 当前检测异常：${report.counts.unavailable}`,
     '',
   ];
+  if (report.runBlocker) lines.push(`本次跳过模型检测天数累计（${report.runBlocker}）。`, '');
+  if (report.readyForReview.length) lines.push('## 连续通过，待核对免费条件和入库价值', '', ...report.readyForReview.map(id => '- ' + id), '');
+  if (report.suggestedRemovals.length) lines.push('## 连续失败，建议移出预设', '', ...report.suggestedRemovals.map(id => '- ' + id), '');
   if (report.added.length) lines.push('## 新模型 / 新版本', '', ...report.added.map((id) => `- ${id}`), '');
   if (report.unavailable.length) lines.push('## 本次不可用或不兼容', '', ...report.unavailable.map((item) => `- ${item.model}: ${item.status}${item.errorCode ? ` (${item.errorCode})` : ''}`), '');
   if (report.statusChanges.length) lines.push('## 状态变化', '', ...report.statusChanges.map((item) => `- ${item.model}: ${item.from} → ${item.to}`), '');
@@ -292,43 +346,65 @@ export async function runValidator({ dryRun = false } = {}) {
 
   if (!dryRun && !apiKey) throw new Error('缺少 MODELSCOPE_API_KEY');
 
-  const catalogResponse = await fetchWithTimeout(`${baseUrl}/models`, { headers: { Accept: 'application/json' } }, timeoutMs);
+  const catalogResponse = await fetch(`${baseUrl}/models`, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   if (!catalogResponse.ok) throw new Error(`读取 ModelScope 模型目录失败：HTTP ${catalogResponse.status}`);
-  const discovered = normalizeCatalog(await catalogResponse.json()).filter(isTargetTextModel);
+  const catalog = normalizeCatalog(await catalogResponse.json());
+  if (!catalog.length) throw new Error('ModelScope 推理目录为空，本次跳过模型状态变更');
 
   const state = await readStateFile(statePath);
+  const discovered = catalog.filter(isTargetTextModel);
   const trackedCandidates = state.candidates.filter((row) => isTargetTextModel(row.model_id));
-  const knownModels = [...new Set(trackedCandidates.map((row) => row.model_id))];
-  const diff = diffCatalog(discovered, knownModels);
   const candidateById = new Map(trackedCandidates.map((row) => [row.model_id, row]));
-  const targets = apiKey
-    ? prioritizeValidationTargets(
-      discovered,
-      candidateById,
-    ).slice(0, maxValidations)
-    : [];
+  const catalogDiff = diffCatalog(catalog, state.catalog ?? []);
+  const presets = new Set(PROVIDERS.modelscope.models.filter(isTargetTextModel));
+  const eligible = discovered.filter((id) => {
+    const days = candidateById.get(id)?.days;
+    return !presets.has(id) && (days?.lastOutcome !== 'failure' || days.count < 3);
+  });
+  const targets = apiKey ? [
+    ...prioritizeValidationTargets(presets, candidateById),
+    ...prioritizeValidationTargets(eligible, candidateById),
+  ].slice(0, maxValidations) : [];
   const now = new Date().toISOString();
+  const day = BEIJING_DAY.format(new Date(now));
+
+  let retriesRemaining = 12;
+  function takeRetry() {
+    if (retriesRemaining === 0) return false;
+    retriesRemaining -= 1;
+    return true;
+  }
+
+  let accountBlocked = false;
+  async function validateTarget(model) {
+    if (accountBlocked) return null;
+    const result = await validateModel({ baseUrl, apiKey, model, timeoutMs, takeRetry });
+    if (['auth_error', 'quota_exhausted'].includes(result.status)) accountBlocked = true;
+    return { model, ...result };
+  }
 
   const validations = [];
   if (targets.length) {
-    const first = {
-      model: targets[0],
-      ...(await validateModel({ baseUrl, apiKey, model: targets[0], timeoutMs })),
-    };
-    validations.push(first);
-    if (first.status !== 'auth_error') {
-      validations.push(...await mapWithConcurrency(targets.slice(1), concurrency, async (model) => ({
-        model,
-        ...(await validateModel({ baseUrl, apiKey, model, timeoutMs })),
-      })));
+    validations.push(await validateTarget(targets[0]));
+    if (!accountBlocked) {
+      const remaining = await mapWithConcurrency(targets.slice(1), concurrency, validateTarget);
+      validations.push(...remaining.filter(Boolean));
     }
   }
 
+  const authFailed = validations.some((item) => item.status === 'auth_error');
+  const quotaExhausted = validations.some((item) => item.status === 'quota_exhausted');
+  const systemicFailure = hasSystemicFailure(validations);
+  const runBlocker = authFailed ? 'auth_error' : quotaExhausted ? 'quota_exhausted' : systemicFailure ? 'provider_outage' : null;
   const rows = [];
   for (const validation of validations) {
     const previous = candidateById.get(validation.model);
-    const available = validation.status === 'available';
-    const neutral = ['rate_limited', 'degraded', 'auth_error'].includes(validation.status);
+    const deferred = validation.probes.some((probe) => probe.retryDeferred);
+    const outcome = runBlocker || deferred ? 'skip' : validation.status === 'available' ? 'success' : 'failure';
+    const days = updateModelDays(previous?.days, day, outcome);
     rows.push({
       provider: PROVIDER,
       model_id: validation.model,
@@ -336,9 +412,9 @@ export async function runValidator({ dryRun = false } = {}) {
       first_seen_at: previous?.first_seen_at || now,
       last_seen_at: now,
       last_checked_at: now,
-      consecutive_successes: available ? Number(previous?.consecutive_successes || 0) + 1 : (neutral ? Number(previous?.consecutive_successes || 0) : 0),
-      consecutive_failures: available || neutral ? 0 : Number(previous?.consecutive_failures || 0) + 1,
-      missing_runs: 0,
+      consecutive_successes: days.lastOutcome === 'success' ? days.count : 0,
+      consecutive_failures: days.lastOutcome === 'failure' ? days.count : 0,
+      days,
       latency_ms: validation.latencyMs,
       last_error_code: validation.errorCode,
       last_error_message: validation.errorMessage,
@@ -346,38 +422,6 @@ export async function runValidator({ dryRun = false } = {}) {
     });
   }
 
-  for (const model of diff.added.filter((id) => !targets.includes(id))) {
-    rows.push({
-      provider: PROVIDER,
-      model_id: model,
-      status: 'candidate',
-      first_seen_at: now,
-      last_seen_at: now,
-      consecutive_successes: 0,
-      consecutive_failures: 0,
-      missing_runs: 0,
-      last_check: {},
-    });
-  }
-
-  for (const model of diff.missing) {
-    const previous = candidateById.get(model);
-    rows.push({
-      provider: PROVIDER,
-      model_id: model,
-      status: 'missing',
-      first_seen_at: previous?.first_seen_at || now,
-      last_checked_at: now,
-      consecutive_successes: Number(previous?.consecutive_successes || 0),
-      consecutive_failures: Number(previous?.consecutive_failures || 0),
-      missing_runs: Number(previous?.missing_runs || 0) + 1,
-      last_error_code: 'missing_from_catalog',
-      last_error_message: '模型未出现在本次 ModelScope 推理目录中；未自动删除',
-      last_check: {},
-    });
-  }
-
-  const authFailed = validations.some((item) => item.status === 'auth_error');
   const unavailable = validations.filter((item) => item.status !== 'available');
   const statusChanges = validations
     .filter((item) => candidateById.has(item.model) && candidateById.get(item.model)?.status !== item.status)
@@ -390,28 +434,40 @@ export async function runValidator({ dryRun = false } = {}) {
   const nextStateById = new Map(trackedCandidates.map((row) => [row.model_id, row]));
   for (const row of rows) nextStateById.set(row.model_id, row);
 
+  const stateCandidates = [...nextStateById.values()];
+  const readyForReview = stateCandidates.filter(({ model_id: id, status, days }) =>
+    !presets.has(id) && discovered.includes(id) && status === 'available' && days?.lastOutcome === 'success' && days.count >= 2
+  ).map((row) => row.model_id);
+  const suggestedRemovals = stateCandidates.filter(({ model_id: id, days }) =>
+    presets.has(id) && days?.lastOutcome === 'failure' && days.count >= 3
+  ).map((row) => row.model_id);
+
   const report = {
     provider: PROVIDER,
     dryRun,
     generatedAt: now,
-    isInitialRun: state.candidates.length === 0,
+    isInitialRun: !state.catalog,
+    runBlocker,
+    catalog,
     counts: {
-      discovered: discovered.length,
-      added: diff.added.length,
-      missing: diff.missing.length,
+      discovered: catalog.length,
+      candidateModels: discovered.length,
+      added: state.catalog ? catalogDiff.added.length : 0,
+      missing: catalogDiff.missing.length,
       validated: validations.length,
       unavailable: unavailable.length,
     },
     discovered,
-    added: diff.added,
-    missing: diff.missing,
+    added: state.catalog ? catalogDiff.added : [],
+    missing: catalogDiff.missing,
+    readyForReview,
+    suggestedRemovals,
     unavailable,
     statusChanges,
     validations,
-    stateCandidates: [...nextStateById.values()],
+    stateCandidates,
   };
   await writeSummary(report);
-  if (authFailed) throw new Error('ModelScope API Key 无效或无权限；本次未写入 Supabase');
   return report;
 }
 

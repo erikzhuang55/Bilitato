@@ -1,5 +1,5 @@
 name: Submit to browser stores
-run-name: Submit ${{ inputs.tag }} to browser stores${{ inputs.chrome_auth_check && ' (Chrome OIDC check)' || inputs.dry_run && ' (check only)' || '' }}
+run-name: ${{ inputs.chrome_upload_only && 'Upload' || 'Submit' }} ${{ inputs.tag }} to browser stores${{ inputs.chrome_upload_only && ' (Chrome draft only)' || inputs.chrome_auth_check && ' (Chrome OIDC check)' || inputs.dry_run && ' (check only)' || '' }}
 
 on:
   workflow_dispatch:
@@ -28,6 +28,10 @@ on:
         description: 只读验证 Chrome OIDC（须同时勾选「只验包」和 Chrome）
         type: boolean
         default: false
+      chrome_upload_only:
+        description: 仅上传 Chrome 草稿（只选 Chrome，关闭只验包）
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,6 +52,7 @@ jobs:
           FIREFOX: ${{ inputs.firefox }}
           DRY_RUN: ${{ inputs.dry_run }}
           CHROME_AUTH_CHECK: ${{ inputs.chrome_auth_check }}
+          CHROME_UPLOAD_ONLY: ${{ inputs.chrome_upload_only }}
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -56,6 +61,10 @@ jobs:
           fi
           if [[ "$CHROME_AUTH_CHECK" == true && ( "$DRY_RUN" != true || "$CHROME" != true ) ]]; then
             echo 'Chrome OIDC checks require dry_run and Chrome to be selected.' >&2
+            exit 1
+          fi
+          if [[ "$CHROME_UPLOAD_ONLY" == true && ( "$DRY_RUN" == true || "$CHROME" != true || "$EDGE" == true || "$FIREFOX" == true ) ]]; then
+            echo 'Chrome draft uploads require Chrome alone with dry_run disabled.' >&2
             exit 1
           fi
           if [[ "$GITHUB_REF" != refs/heads/main && ( "$DRY_RUN" != true || "$CHROME_AUTH_CHECK" == true ) ]]; then
@@ -111,7 +120,7 @@ jobs:
           overwrite: true
 
   chrome:
-    name: ${{ inputs.chrome_auth_check && 'Verify Chrome Web Store OIDC' || 'Submit to Chrome Web Store' }}
+    name: ${{ inputs.chrome_auth_check && 'Verify Chrome Web Store OIDC' || inputs.chrome_upload_only && 'Upload Chrome Web Store draft' || 'Submit to Chrome Web Store' }}
     if: ${{ inputs.chrome && (!inputs.dry_run || inputs.chrome_auth_check) }}
     needs: verify
     runs-on: ubuntu-latest
@@ -127,8 +136,8 @@ jobs:
         with:
           name: store-release
           path: packages
-      - name: Require the OIDC configuration for verification
-        if: ${{ inputs.chrome_auth_check }}
+      - name: Require the OIDC configuration
+        if: ${{ inputs.chrome_auth_check || inputs.chrome_upload_only }}
         shell: bash
         env:
           PROVIDER: ${{ vars.CWS_WIF_PROVIDER }}
@@ -173,16 +182,26 @@ jobs:
             ' > /dev/null
           echo 'Chrome OIDC verified. No package was uploaded or submitted.' >> "$GITHUB_STEP_SUMMARY"
       - uses: hamzahamidi/publish-to-chrome-web-store@c8919147f8de0d6f1129bec36345e4a9aa638af9 # v1.2.2
+        id: chrome_release
         if: ${{ !inputs.dry_run }}
         with:
           access-token: ${{ steps.auth.outputs.access_token }}
           publisher-id: ${{ vars.CWS_PUBLISHER_ID }}
           item-id: ggddcgdafeeoijoaohcffinbefcbpcga
           zip: packages/bilitato-chrome-${{ inputs.tag }}.zip
+          publish: ${{ !inputs.chrome_upload_only }}
+      - name: Record Chrome draft upload result
+        if: ${{ inputs.chrome_upload_only }}
+        shell: bash
+        env:
+          RESULT: ${{ steps.chrome_release.outputs.result }}
+          VERSION: ${{ steps.chrome_release.outputs.version }}
+        run: |
+          printf 'Chrome draft upload for %s: %s\n' "$VERSION" "$RESULT" >> "$GITHUB_STEP_SUMMARY"
 
   edge:
     name: Submit to Microsoft Edge Add-ons
-    if: ${{ inputs.edge && !inputs.dry_run }}
+    if: ${{ inputs.edge && !inputs.dry_run && !inputs.chrome_upload_only }}
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -202,7 +221,7 @@ jobs:
 
   firefox:
     name: Submit to Firefox Add-ons
-    if: ${{ inputs.firefox && !inputs.dry_run }}
+    if: ${{ inputs.firefox && !inputs.dry_run && !inputs.chrome_upload_only }}
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 25

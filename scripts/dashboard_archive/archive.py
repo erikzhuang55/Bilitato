@@ -1,0 +1,374 @@
+"""Export verified Parquet partitions and publish an aggregate-only shadow snapshot."""
+
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
+from http.client import HTTPSConnection, HTTPException
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from typing import Final
+
+import duckdb
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
+from source import DAY_ROWS, DETAIL_START, MIN_DAY, PAGE_BYTES, PAGE_ROWS, SHANGHAI, SOURCES, Source, bounds, page_sql
+
+PROJECT: Final = "qdksdauixnbgrgkilgac"
+BUCKET: Final = "bilitato-dashboard-archive"
+STATE: Final = "v1/manifest.json"
+MIB: Final = 1024 * 1024
+MAX_BYTES: Final = 48 * MIB
+MAX_OBJECT: Final = 5 * MIB
+ARCHIVE_LIMIT: Final = 192 * MIB
+ARCHIVE_REQUESTS: Final = 420
+MAX_DAYS: Final = 14
+WINDOW: Final = 31
+
+
+class ArchiveError(RuntimeError):
+    """An operational failure whose message can be shown in the workflow log."""
+
+
+@dataclass(slots=True)
+class Budget:
+    remaining: int = MAX_BYTES
+    queries: int = ARCHIVE_REQUESTS
+
+    def charge(self, size: int) -> None:
+        if size > self.remaining:
+            raise ArchiveError("Daily traffic budget exhausted")
+        self.remaining -= size
+
+    def query(self, allowance: int) -> None:
+        if self.queries == 0:
+            raise ArchiveError("Daily query budget exhausted")
+        self.queries -= 1
+        self.charge(allowance)
+
+
+class Storage:
+    def __init__(self, secret: str, budget: Budget) -> None:
+        self.secret = secret
+        self.budget = budget
+
+    def request(self, method: str, path: str, *, data: bytes | None = None,
+                limit: int, content_type: str = "application/json",
+                upsert: bool = False) -> tuple[int, bytes]:
+        self.budget.charge((len(data) if data else 0) + limit + 2048)
+        headers = {"apikey": self.secret, "Content-Type": content_type,
+                   "x-upsert": str(upsert).lower(), "Cache-Control": "no-cache"}
+        if not self.secret.startswith("sb_secret_"):
+            headers["Authorization"] = f"Bearer {self.secret}"
+        with closing(HTTPSConnection(f"{PROJECT}.supabase.co", timeout=20)) as connection:
+            connection.request(method, f"/storage/v1/{path}", body=data, headers=headers)
+            with connection.getresponse() as response:
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    raise ArchiveError("Storage response exceeded its limit")
+                self.budget.remaining += limit - len(body)
+                return response.status, body
+
+    def confirm_private(self) -> None:
+        status, body = self.request("GET", f"bucket/{BUCKET}", limit=4096)
+        if status != 200 or json.loads(body).get("public") is not False:
+            raise ArchiveError("Archive bucket missing or not private")
+
+    def get(self, path: str, limit: int, *, missing: bool = False) -> bytes | None:
+        status, body = self.request("GET", f"object/authenticated/{BUCKET}/{path}", limit=limit)
+        if status == 200:
+            return body
+        if missing and (status == 404 or (
+            status == 400 and str(json.loads(body).get("statusCode")) == "404"
+        )):
+            return None
+        raise ArchiveError(f"Storage download failed (HTTP {status})")
+
+    def put(self, path: str, body: bytes, *, upsert: bool = False,
+            binary: bool = False) -> int:
+        if len(body) > MAX_OBJECT:
+            raise ArchiveError("Object exceeds 5 MiB")
+        status, _ = self.request("POST", f"object/{BUCKET}/{path}", data=body, limit=4096,
+                                 content_type="application/octet-stream" if binary else "application/json",
+                                 upsert=upsert)
+        return status
+
+    def immutable(self, path: str, body: bytes, *, binary: bool = False) -> None:
+        if self.put(path, body, binary=binary) not in (200, 201, 400, 409):
+            raise ArchiveError("Immutable upload failed")
+        if self.get(path, max(len(body), 4096)) != body:
+            raise ArchiveError("Uploaded object differs from local bytes")
+
+    def publish(self, path: str, body: bytes) -> None:
+        if self.put(path, body, upsert=True) not in (200, 201):
+            raise ArchiveError("Could not update Storage pointer")
+
+
+def db_connect(dsn: str) -> psycopg.Connection:
+    settings = conninfo_to_dict(dsn)
+    host = settings.get("host", "")
+    if (host != f"db.{PROJECT}.supabase.co" and not host.endswith(".pooler.supabase.com")) or (
+        settings.get("user") not in ("bilitato_dashboard_archive", f"bilitato_dashboard_archive.{PROJECT}")
+    ) or (host.endswith(".pooler.supabase.com") and settings.get("user") != f"bilitato_dashboard_archive.{PROJECT}"):
+        raise ArchiveError("Expected the dedicated read-only archive login for this project")
+    connection = psycopg.connect(dsn, connect_timeout=10, sslmode="verify-full",
+                                  sslrootcert=os.environ["BILITATO_DB_CA"],
+                                  options="-c statement_timeout=5000 -c idle_in_transaction_session_timeout=15000",
+                                  prepare_threshold=None)
+    connection.read_only = True
+    connection.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    return connection
+
+
+def extract(connection: psycopg.Connection, budget: Budget, source: Source, day: date,
+            ndjson: Path) -> int:
+    window = bounds(source, day)
+    time_key = source.key[0]
+    budget.query(2048)
+    counted = connection.execute(
+        f"SELECT count(*) FROM (SELECT 1 FROM public.{source.table} "
+        f"WHERE {time_key} >= %s AND {time_key} < %s LIMIT {DAY_ROWS + 1}) AS bounded",
+        window,
+    ).fetchone()
+    if counted is None or not 0 <= counted[0] <= DAY_ROWS:
+        raise ArchiveError("Source day exceeds its row cap")
+    expected = counted[0]
+    after = []
+    written = 0
+    with ndjson.open("w", encoding="utf-8", newline="\n") as stream:
+        while written < expected:
+            budget.query(PAGE_BYTES + 4096)
+            row = connection.execute(page_sql(source, bool(after)), [*window, *after]).fetchone()
+            if row is None or row[0] is None:
+                raise ArchiveError("Source page exceeds its byte cap")
+            budget.remaining += PAGE_BYTES - len(row[0].encode("utf-8"))
+            records = json.loads(row[0])
+            if not 0 < len(records) <= min(PAGE_ROWS, expected - written):
+                raise ArchiveError("Source pagination failed its count check")
+            for record in records:
+                after = record.pop("cursor_key")
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            written += len(records)
+    return written
+
+
+def table_definition(source: Source) -> str:
+    return ", ".join(f"{name} {kind}" for name, kind, _ in source.columns)
+
+
+def parquet(db: duckdb.DuckDBPyConnection, source: Source, ndjson: Path,
+            dest: Path, expected: int) -> bytes:
+    db.execute(f"CREATE OR REPLACE TEMP TABLE partition_data ({table_definition(source)})")
+    if expected:
+        types = {name: kind for name, kind, _ in source.columns}
+        db.execute("INSERT INTO partition_data SELECT * FROM read_json(?, columns=?)", [str(ndjson), types])
+    db.table("partition_data").write_parquet(str(dest), compression="zstd")
+    check = db.execute("""
+      SELECT (SELECT count(*) FROM read_parquet(?)), count(*) FROM (
+        (SELECT * FROM partition_data EXCEPT ALL SELECT * FROM read_parquet(?))
+        UNION ALL
+        (SELECT * FROM read_parquet(?) EXCEPT ALL SELECT * FROM partition_data)
+      ) AS differences
+    """, [str(dest)] * 3).fetchone()
+    if check != (expected, 0):
+        raise ArchiveError("Parquet rows did not match the source partition")
+    return dest.read_bytes()
+
+
+def payload(value: dict) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str).encode()
+
+
+def digest(data: bytes) -> str:
+    return sha256(data).hexdigest()
+
+
+def dates(start: date, end: date) -> list[date]:
+    return [start + timedelta(days=n) for n in range((end - start).days + 1)]
+
+
+def partition_plan(today: date, archived: dict) -> list[date]:
+    last = today - timedelta(days=2)
+    # Cron can delete yesterday's cutoff day at 02:30 Shanghai time. Include both sides
+    # of the cutoff in case GitHub starts late or the previous run was missed.
+    days = [today - timedelta(days=n) for n in (8, 7, 91, 90, 2)]
+    days += dates(last - timedelta(days=WINDOW - 1), last)[::-1]
+    days += dates(MIN_DAY, last)
+    return [day for day in dict.fromkeys(days) if day >= MIN_DAY and str(day) not in archived][:MAX_DAYS]
+
+
+def archive_day(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str, work: Path,
+                day: date, remaining_storage: int) -> dict:
+    local = []
+    now = datetime.now(timezone.utc)
+    with db_connect(dsn) as connection:
+        for source in SOURCES:
+            if day < source.starts:
+                continue
+            ndjson = work / f"{source.table}.jsonl"
+            rows = extract(connection, storage.budget, source, day, ndjson)
+            local.append((source, rows, ndjson))
+    entries = {}
+    for source, rows, ndjson in local:
+        path = work / f"{day}-{source.table}.parquet"
+        data = parquet(db, source, ndjson, path, rows)
+        ndjson.unlink()
+        checksum = digest(data)
+        key = f"v1/parquet/{source.table}/{day}/{checksum}.parquet"
+        remaining_storage -= len(data)
+        if remaining_storage < 0:
+            raise ArchiveError("Archive reached its configured storage ceiling")
+        storage.immutable(key, data, binary=True)
+        (work / f"{checksum}.parquet").write_bytes(data)
+        entries[source.table] = {"key": key, "sha256": checksum, "bytes": len(data), "rows": rows}
+    local_now = now.astimezone(SHANGHAI)
+    prune_date = local_now.date() - timedelta(days=(local_now.hour, local_now.minute) < (2, 30))
+    age = (prune_date - day).days
+    return {"captured_at": now.isoformat(), "startup_and_exposure_may_be_pruned": age > 7,
+            "detail_may_be_pruned": age > 90, "sources": entries}
+
+
+def local_file(storage: Storage, work: Path, entry: dict) -> str:
+    path = work / f"{entry['sha256']}.parquet"
+    if not path.exists():
+        body = storage.get(entry["key"], max(entry["bytes"], 4096))
+        if body is None or len(body) != entry["bytes"] or digest(body) != entry["sha256"]:
+            raise ArchiveError("Archived Parquet failed verification")
+        path.write_bytes(body)
+    return str(path)
+
+
+def consume(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path, entries: list[dict],
+            source: Source) -> None:
+    files = [local_file(storage, work, entry) for entry in entries]
+    db.execute(f"CREATE OR REPLACE TEMP TABLE {source.table} ({table_definition(source)})")
+    if files:
+        db.execute(f"INSERT INTO {source.table} SELECT * FROM read_parquet(?)", [files])
+
+
+def update_users(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path,
+                 manifest: dict) -> None:
+    pending = [day["sources"] for key, day in manifest["days"].items() if key not in manifest["indexed_days"]]
+    if not pending:
+        return
+    for source in SOURCES:
+        if source.table != "usage_stats_daily":
+            consume(db, storage, work, [day[source.table] for day in pending if source.table in day], source)
+    db.execute("CREATE OR REPLACE TEMP TABLE previous_users (user_key VARCHAR, first_day DATE, install_day DATE)")
+    if manifest["users"]:
+        db.execute("INSERT INTO previous_users SELECT * FROM read_parquet(?)",
+                   [local_file(storage, work, manifest["users"])])
+    path = work / "users.parquet"
+    db.sql("""
+      SELECT user_key, min(first_day) AS first_day, min(install_day) AS install_day FROM (
+        SELECT * FROM previous_users
+        UNION ALL SELECT user_key, stat_date, NULL FROM usage_activity_daily
+        UNION ALL SELECT user_key, stat_date, NULL FROM usage_daily_unique_users
+        UNION ALL SELECT user_key, timezone('Asia/Shanghai', created_at)::date,
+          CASE WHEN event_name = 'extension_installed' THEN timezone('Asia/Shanghai', created_at)::date END
+          FROM usage_events
+      ) GROUP BY user_key ORDER BY user_key
+    """).write_parquet(str(path), compression="zstd")
+    data = path.read_bytes()
+    checksum = digest(data)
+    users = manifest["users"]
+    if users is None or users["sha256"] != checksum:
+        slot = 1 - users["slot"] if users else 0
+        key = f"v1/users/slot-{slot}.parquet"
+        sizes = manifest.setdefault("registry_slots", [0, 0])
+        manifest["stored_bytes"] += len(data) - sizes[slot]
+        sizes[slot] = len(data)
+        if manifest["stored_bytes"] > ARCHIVE_LIMIT:
+            raise ArchiveError("Archive reached its configured storage ceiling")
+        if storage.put(key, data, upsert=True, binary=True) not in (200, 201) or (
+            storage.get(key, max(len(data), 4096)) != data
+        ):
+            raise ArchiveError("User registry upload failed verification")
+        manifest["users"] = {"key": key, "sha256": checksum, "bytes": len(data), "slot": slot}
+    manifest["indexed_days"] = sorted(manifest["days"])
+    storage.publish(STATE, payload(manifest))
+
+
+def run() -> None:
+    today = datetime.now(SHANGHAI).date()
+    storage = Storage(os.environ["BILITATO_STORAGE_KEY"], Budget())
+    dsn = os.environ["BILITATO_ARCHIVE_DSN"]
+    storage.confirm_private()
+    status = storage.put(f"v1/budget/{today}.json", payload({"date": today}))
+    if status not in (200, 201):
+        raise ArchiveError(f"Daily claim unavailable (HTTP {status}); no source reads attempted")
+    state = storage.get(STATE, MIB, missing=True)
+    manifest = json.loads(state) if state is not None else {
+        "days": {}, "indexed_days": [], "users": None, "stored_bytes": 0,
+    }
+    config = {"threads": 1, "memory_limit": "512MB", "TimeZone": "UTC"}
+    with TemporaryDirectory() as directory, duckdb.connect(config=config) as db:
+        work = Path(directory)
+        for day in partition_plan(today, manifest["days"]):
+            # Leave budget for the registry, rolling Parquet reads and publication.
+            if storage.budget.remaining < 16 * MIB or storage.budget.queries < 35:
+                break
+            entry = archive_day(db, storage, dsn, work, day, ARCHIVE_LIMIT - manifest["stored_bytes"])
+            manifest["days"][str(day)] = entry
+            manifest["stored_bytes"] += sum(item["bytes"] for item in entry["sources"].values())
+            storage.publish(STATE, payload(manifest))
+            print(f"Verified archive partition {day}")
+        update_users(db, storage, work, manifest)
+        publish_snapshot(db, storage, dsn, work, manifest, today - timedelta(days=2))
+        used = (MAX_BYTES - storage.budget.remaining) / MIB
+        print(f"Charged {used:.2f} MiB and {ARCHIVE_REQUESTS - storage.budget.queries} database queries")
+
+
+def publish_snapshot(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str,
+                     work: Path, manifest: dict, end: date) -> None:
+    from snapshot import snapshot
+
+    window = dates(end - timedelta(days=WINDOW - 1), end)
+    if any(str(day) not in manifest["days"] for day in window) or manifest["users"] is None:
+        print("Backfill in progress; shadow snapshot was preserved")
+        return
+    for source in SOURCES:
+        consume(db, storage, work, [manifest["days"][str(day)]["sources"][source.table] for day in window], source)
+    db.execute("CREATE TEMP TABLE users AS SELECT * FROM read_parquet(?)",
+               [local_file(storage, work, manifest["users"])])
+    result = snapshot(db, end)
+    result["coverage"] = {
+        "archived_days": len(manifest["days"]),
+        "missing_days_from_source_baseline": len(dates(MIN_DAY, end)) - len(manifest["days"]),
+        "first_source_day": str(min(manifest["days"])),
+        "recent_source_days": [str(window[0]), str(end)],
+        "startup_exposure_prune_risk_days": sum(
+            manifest["days"][str(day)]["startup_and_exposure_may_be_pruned"] for day in window
+        ),
+        "detail_prune_risk_days": sum(manifest["days"][str(day)]["detail_may_be_pruned"] for day in window),
+    }
+    from snapshot import compare_legacy
+
+    storage.budget.query(PAGE_BYTES + 4096)
+    with db_connect(dsn) as connection:
+        report = compare_legacy(connection, result, storage.budget)
+    result["legacy_comparison"] = report
+    body = payload(result)
+    storage.immutable(f"v1/shadow/{end}/{digest(body)}.json", body)
+    if report["status"] != "pass":
+        raise ArchiveError("Legacy reconciliation failed; previous shadow pointer was preserved")
+    if manifest["stored_bytes"] + len(body) > ARCHIVE_LIMIT:
+        raise ArchiveError("Archive reached its configured storage ceiling")
+    manifest["stored_bytes"] += len(body)
+    storage.publish(STATE, payload(manifest))
+    storage.publish("v1/shadow/latest.json", body)
+    print(f"Published reconciled private shadow snapshot for {end}")
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except ArchiveError as exc:
+        sys.exit(str(exc))
+    except (OSError, HTTPException, psycopg.Error, duckdb.Error, KeyError, TypeError, ValueError) as exc:
+        # Exception detail can contain connection strings or telemetry values.
+        sys.exit(f"Dashboard archive failed ({type(exc).__name__}); previous snapshot preserved")

@@ -6,6 +6,8 @@ node_modules/.vite/
 .vite-temp/
 coverage/
 dist/
+__pycache__/
+.pytest_cache/
 
 # Logs
 *.log

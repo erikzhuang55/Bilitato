@@ -1,0 +1,64 @@
+name: Dashboard Parquet archive
+
+on:
+  schedule:
+    # 00:13 Asia/Shanghai, before the 02:30 legacy prune.
+    - cron: '13 16 * * *'
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/dashboard-archive.yml'
+      - 'scripts/dashboard_archive/**'
+      - 'tests/dashboard_archive/**'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate with synthetic data
+        run: |
+          python -m pip install -r scripts/dashboard_archive/requirements.txt pytest==8.4.2
+          PYTHONPATH=scripts/dashboard_archive python -m pytest tests/dashboard_archive -q
+
+  archive:
+    needs: verify
+    if: >-
+      github.repository == 'erikzhuang55/Bilitato' && github.ref == 'refs/heads/main' &&
+      github.event_name != 'push' && vars.BILITATO_DASHBOARD_ARCHIVE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: dashboard-archive
+    timeout-minutes: 18
+    concurrency:
+      group: bilitato-dashboard-archive-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install -r scripts/dashboard_archive/requirements.txt
+      - name: Verify and publish private shadow snapshot
+        env:
+          BILITATO_ARCHIVE_DSN: ${{ secrets.BILITATO_ARCHIVE_DSN }}
+          BILITATO_STORAGE_KEY: ${{ secrets.BILITATO_STORAGE_KEY }}
+          BILITATO_DB_CA_PEM: ${{ secrets.BILITATO_DB_CA_PEM }}
+        run: |
+          set -eu
+          for variable in BILITATO_ARCHIVE_DSN BILITATO_STORAGE_KEY BILITATO_DB_CA_PEM; do
+            if [[ -z "${!variable}" ]]; then
+              echo "::error::Missing dashboard-archive environment secret $variable"
+              exit 1
+            fi
+          done
+          umask 077
+          export BILITATO_DB_CA="$RUNNER_TEMP/bilitato-db-ca.pem"
+          printf '%s\n' "$BILITATO_DB_CA_PEM" > "$BILITATO_DB_CA"
+          unset BILITATO_DB_CA_PEM
+          trap 'rm -f "$BILITATO_DB_CA"' EXIT
+          python scripts/dashboard_archive/archive.py

@@ -50,6 +50,17 @@ def test_extra_backfill_selects_only_the_next_14_missing_recent_days():
     ]
 
 
+def test_configured_backfill_is_bounded_and_skips_verified_dates():
+    end = date(2026, 12, 13)
+    target = archive.backfill_dates("2026-10-23:2026-11-21", end)
+    assert len(target) == 30
+    first_batch = archive.extra_backfill_plan(end, {str(target[0]): {}}, target)
+    assert first_batch == target[1:15]
+    assert archive.extra_backfill_plan(end, {str(day): {} for day in target}, target) == []
+    with pytest.raises(ArchiveError, match="up to 30"):
+        archive.backfill_dates("2026-10-22:2026-11-21", end)
+
+
 def test_90_day_snapshot_requires_all_sources_and_unpruned_detail():
     end = date(2026, 12, 14)
     files = {source.table: {} for source in SOURCES}

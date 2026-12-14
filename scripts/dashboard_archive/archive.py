@@ -215,8 +215,22 @@ def older_snapshot_dates(end: date) -> list[date]:
     return dates(end - timedelta(days=HISTORY_DAYS - 1), end - timedelta(days=STANDARD_INPUT_DAYS))
 
 
-def extra_backfill_plan(end: date, archived: dict) -> list[date]:
-    """Select up to two weeks of gaps in the primary snapshot's input window."""
+def backfill_dates(value: str, end: date) -> list[date]:
+    if not value:
+        return []
+    try:
+        first, last = (date.fromisoformat(day) for day in value.split(":"))
+    except ValueError as exc:
+        raise ArchiveError("Backfill range must use YYYY-MM-DD:YYYY-MM-DD") from exc
+    if not (DETAIL_START <= first <= last <= end) or (last - first).days >= 30:
+        raise ArchiveError("Backfill range must contain up to 30 eligible historical dates")
+    return dates(first, last)
+
+
+def extra_backfill_plan(end: date, archived: dict, target: list[date] | None = None) -> list[date]:
+    """Select up to two weeks of gaps in the configured range or primary window."""
+    if target is not None:
+        return [day for day in target if str(day) not in archived][:MAX_DAYS]
     window = dates(end - timedelta(days=STANDARD_INPUT_DAYS - 1), end)
     return [day for day in reversed(window) if day >= DETAIL_START and str(day) not in archived][:MAX_DAYS]
 
@@ -341,6 +355,13 @@ def update_users(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path,
 def run() -> None:
     today = datetime.now(SHANGHAI).date()
     extra_backfill = os.environ.get("BILITATO_EXTRA_BACKFILL") == "true"
+    target = backfill_dates(os.environ.get("BILITATO_ARCHIVE_BACKFILL_RANGE", ""), today - timedelta(days=2))
+    pending = run_batch(today, extra_backfill=extra_backfill, target=target or None)
+    if pending and not extra_backfill:
+        run_batch(today, extra_backfill=True, target=target)
+
+
+def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None) -> bool:
     bytes_cap = EXTRA_BACKFILL_BYTES if extra_backfill else MAX_BYTES
     query_cap = EXTRA_BACKFILL_REQUESTS if extra_backfill else ARCHIVE_REQUESTS
     storage = Storage(os.environ["BILITATO_STORAGE_KEY"], Budget(bytes_cap, query_cap))
@@ -364,7 +385,7 @@ def run() -> None:
         work = Path(directory)
         end = today - timedelta(days=2)
         priority = set(priority_dates(today))
-        plan = (extra_backfill_plan(end, manifest["days"]) if extra_backfill
+        plan = (extra_backfill_plan(end, manifest["days"], target) if extra_backfill
                 else partition_plan(today, manifest["days"]))
         for day in plan:
             # Protect near-expiry exports, then reserve room for rolling snapshots.
@@ -387,6 +408,10 @@ def run() -> None:
         print(f"Charged {used:.2f} MiB and {query_cap - storage.budget.queries} database queries")
         if extra_backfill and any(str(day) not in manifest["days"] for day in plan):
             raise ArchiveError("Extra backfill reached its budget; verified dates were preserved")
+        pending = sum(str(day) not in manifest["days"] for day in target or [])
+        if target:
+            print(f"Configured backfill has {pending} of {len(target)} dates remaining")
+        return pending > 0
 
 
 def publish_snapshots(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str,

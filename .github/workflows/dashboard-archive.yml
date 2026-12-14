@@ -51,6 +51,7 @@ jobs:
       - name: Verify private archive and publish eligible snapshots
         env:
           BILITATO_EXTRA_BACKFILL: ${{ github.event_name == 'workflow_dispatch' && inputs.extra_backfill }}
+          BILITATO_ARCHIVE_BACKFILL_RANGE: ${{ github.event_name == 'schedule' && vars.BILITATO_ARCHIVE_BACKFILL_RANGE || '' }}
           BILITATO_ARCHIVE_DSN: ${{ secrets.BILITATO_ARCHIVE_DSN }}
           BILITATO_STORAGE_KEY: ${{ secrets.BILITATO_STORAGE_KEY }}
           BILITATO_DB_CA_PEM: ${{ secrets.BILITATO_DB_CA_PEM }}

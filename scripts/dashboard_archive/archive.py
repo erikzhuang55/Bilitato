@@ -27,7 +27,9 @@ MAX_OBJECT: Final = 5 * MIB
 ARCHIVE_LIMIT: Final = 192 * MIB
 ARCHIVE_REQUESTS: Final = 420
 MAX_DAYS: Final = 14
-WINDOW: Final = 31
+STANDARD_INPUT_DAYS: Final = 31
+HISTORY_DAYS: Final = 90
+STANDARD_RESERVE: Final = 16 * MIB
 
 
 class ArchiveError(RuntimeError):
@@ -195,10 +197,45 @@ def partition_plan(today: date, archived: dict) -> list[date]:
     last = today - timedelta(days=2)
     # Cron can delete yesterday's cutoff day at 02:30 Shanghai time. Include both sides
     # of the cutoff in case GitHub starts late or the previous run was missed.
-    days = [today - timedelta(days=n) for n in (8, 7, 91, 90, 2)]
-    days += dates(last - timedelta(days=WINDOW - 1), last)[::-1]
+    days = priority_dates(today)
+    days += dates(last - timedelta(days=STANDARD_INPUT_DAYS - 1), last)[::-1]
+    days += older_snapshot_dates(last)
     days += dates(MIN_DAY, last)
     return [day for day in dict.fromkeys(days) if day >= MIN_DAY and str(day) not in archived][:MAX_DAYS]
+
+
+def priority_dates(today: date) -> list[date]:
+    return [today - timedelta(days=n) for n in (8, 7, 91, 90, 2)]
+
+
+def older_snapshot_dates(end: date) -> list[date]:
+    """Additional partitions needed for the 90-day report."""
+    return dates(end - timedelta(days=HISTORY_DAYS - 1), end - timedelta(days=STANDARD_INPUT_DAYS))
+
+
+def snapshot_inputs(end: date, window_days: int, archived: dict) -> list[dict]:
+    """Return consecutive, verified source partitions, or an empty list while backfill is pending."""
+    start = end - timedelta(days=max(window_days, STANDARD_INPUT_DAYS) - 1)
+    expected = {source.table for source in SOURCES}
+    entries = []
+    for day in dates(start, end):
+        entry = archived.get(str(day))
+        if entry is None or not expected.issubset(entry["sources"]):
+            return []
+        if window_days == HISTORY_DAYS and entry["detail_may_be_pruned"]:
+            return []
+        entries.append(entry)
+    return entries
+
+
+def extra_history_download_budget(end: date, archived: dict) -> int:
+    """Estimate added Storage reads once the 90-day window has its older partitions."""
+    additional = [archived.get(str(day)) for day in older_snapshot_dates(end)]
+    if any(entry is None or entry["detail_may_be_pruned"] for entry in additional):
+        return 0
+    # Each GET reserves at least 4 KiB plus overhead until its response arrives.
+    return sum(max(item["bytes"], 4096) + 2048 for entry in additional
+               for item in entry["sources"].values()) + 2 * MIB
 
 
 def archive_day(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str, work: Path,
@@ -308,9 +345,16 @@ def run() -> None:
     config = {"threads": 1, "memory_limit": "512MB", "TimeZone": "UTC"}
     with TemporaryDirectory() as directory, duckdb.connect(config=config) as db:
         work = Path(directory)
+        end = today - timedelta(days=2)
+        priority = set(priority_dates(today))
         for day in partition_plan(today, manifest["days"]):
-            # Leave budget for the registry, rolling Parquet reads and publication.
-            if storage.budget.remaining < 16 * MIB or storage.budget.queries < 35:
+            # Protect near-expiry exports, then reserve room for rolling snapshots.
+            reserve = STANDARD_RESERVE
+            if day not in priority:
+                extra = extra_history_download_budget(end, manifest["days"])
+                if extra + reserve < MAX_BYTES:
+                    reserve += extra
+            if storage.budget.remaining < reserve or storage.budget.queries < 35:
                 break
             entry = archive_day(db, storage, dsn, work, day, ARCHIVE_LIMIT - manifest["stored_bytes"])
             manifest["days"][str(day)] = entry
@@ -318,50 +362,64 @@ def run() -> None:
             storage.publish(STATE, payload(manifest))
             print(f"Verified archive partition {day}")
         update_users(db, storage, work, manifest)
-        publish_snapshot(db, storage, dsn, work, manifest, today - timedelta(days=2))
+        publish_snapshots(db, storage, dsn, work, manifest, end)
         used = (MAX_BYTES - storage.budget.remaining) / MIB
         print(f"Charged {used:.2f} MiB and {ARCHIVE_REQUESTS - storage.budget.queries} database queries")
 
 
-def publish_snapshot(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str,
-                     work: Path, manifest: dict, end: date) -> None:
-    from snapshot import snapshot
-
-    window = dates(end - timedelta(days=WINDOW - 1), end)
-    if any(str(day) not in manifest["days"] for day in window) or manifest["users"] is None:
+def publish_snapshots(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str,
+                      work: Path, manifest: dict, end: date) -> None:
+    archived = manifest["days"]
+    standard = snapshot_inputs(end, 30, archived)
+    if not standard or manifest["users"] is None:
         print("Backfill in progress; shadow snapshot was preserved")
         return
-    for source in SOURCES:
-        consume(db, storage, work, [manifest["days"][str(day)]["sources"][source.table] for day in window], source)
     db.execute("CREATE TEMP TABLE users AS SELECT * FROM read_parquet(?)",
                [local_file(storage, work, manifest["users"])])
-    result = snapshot(db, end)
+    for source in SOURCES:
+        consume(db, storage, work, [entry["sources"][source.table] for entry in standard], source)
+    publish_window(db, storage, dsn, manifest, end, 30, standard, "v1/shadow/latest.json")
+    publish_window(db, storage, dsn, manifest, end, 7, standard, "v1/shadow/7d/latest.json")
+
+    history = snapshot_inputs(end, HISTORY_DAYS, archived)
+    if not history:
+        print("90-day shadow snapshot pending complete detail coverage")
+        return
+    if storage.budget.remaining < extra_history_download_budget(end, archived) or storage.budget.queries == 0:
+        print("90-day shadow snapshot deferred within the daily budget")
+        return
+    for source in SOURCES:
+        consume(db, storage, work, [entry["sources"][source.table] for entry in history], source)
+    publish_window(db, storage, dsn, manifest, end, HISTORY_DAYS, history, "v1/shadow/90d/latest.json")
+
+
+def publish_window(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str, manifest: dict,
+                   end: date, window_days: int, entries: list[dict], latest_key: str) -> None:
+    from snapshot import compare_legacy, snapshot
+
+    result = snapshot(db, end, window_days)
     result["coverage"] = {
         "archived_days": len(manifest["days"]),
         "missing_days_from_source_baseline": len(dates(MIN_DAY, end)) - len(manifest["days"]),
         "first_source_day": str(min(manifest["days"])),
-        "recent_source_days": [str(window[0]), str(end)],
-        "startup_exposure_prune_risk_days": sum(
-            manifest["days"][str(day)]["startup_and_exposure_may_be_pruned"] for day in window
-        ),
-        "detail_prune_risk_days": sum(manifest["days"][str(day)]["detail_may_be_pruned"] for day in window),
+        "recent_source_days": [str(end - timedelta(days=len(entries) - 1)), str(end)],
+        "startup_exposure_prune_risk_days": sum(day["startup_and_exposure_may_be_pruned"] for day in entries),
+        "detail_prune_risk_days": sum(day["detail_may_be_pruned"] for day in entries),
     }
-    from snapshot import compare_legacy
-
     storage.budget.query(PAGE_BYTES + 4096)
     with db_connect(dsn) as connection:
         report = compare_legacy(connection, result, storage.budget)
     result["legacy_comparison"] = report
     body = payload(result)
-    storage.immutable(f"v1/shadow/{end}/{digest(body)}.json", body)
-    if report["status"] != "pass":
-        raise ArchiveError("Legacy reconciliation failed; previous shadow pointer was preserved")
     if manifest["stored_bytes"] + len(body) > ARCHIVE_LIMIT:
         raise ArchiveError("Archive reached its configured storage ceiling")
+    storage.immutable(f"v1/shadow/{end}/{digest(body)}.json", body)
     manifest["stored_bytes"] += len(body)
     storage.publish(STATE, payload(manifest))
-    storage.publish("v1/shadow/latest.json", body)
-    print(f"Published reconciled private shadow snapshot for {end}")
+    if report["status"] != "pass":
+        raise ArchiveError(f"{window_days}-day legacy reconciliation failed; previous pointer preserved")
+    storage.publish(latest_key, body)
+    print(f"Published reconciled private {window_days}-day shadow snapshot for {end}")
 
 
 if __name__ == "__main__":

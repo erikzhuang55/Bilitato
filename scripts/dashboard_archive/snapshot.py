@@ -10,24 +10,28 @@ def records(db, sql: str) -> list[dict]:
     return [dict(zip(fields, row, strict=True)) for row in query.fetchall()]
 
 
-def snapshot(db, end: date) -> dict:
-    db.execute("CREATE TEMP TABLE period AS SELECT ?::date AS end_day, ?::date - 29 AS start_day", [end, end])
+def snapshot(db, end: date, window_days: int = 30) -> dict:
     db.execute("""
-      CREATE TEMP VIEW events AS SELECT *, timezone('Asia/Shanghai', created_at)::date AS day
+      CREATE OR REPLACE TEMP TABLE period AS
+      SELECT ?::date AS end_day, ?::date - ?::integer AS start_day
+    """, [end, end, window_days - 1])
+    db.execute("""
+      CREATE OR REPLACE TEMP VIEW events AS SELECT *, timezone('Asia/Shanghai', created_at)::date AS day
       FROM usage_events;
-      CREATE TEMP VIEW recent AS SELECT events.* FROM events, period WHERE day >= start_day;
-      CREATE TEMP VIEW legacy_days AS SELECT stat_date AS day, count(DISTINCT user_key) AS dau,
+      CREATE OR REPLACE TEMP VIEW recent AS
+        SELECT events.* FROM events, period WHERE day BETWEEN start_day AND end_day;
+      CREATE OR REPLACE TEMP VIEW legacy_days AS SELECT stat_date AS day, count(DISTINCT user_key) AS dau,
         sum(event_count) FILTER (WHERE event_name='task_started') AS task_volume,
         round(100.0 * coalesce(sum(event_count) FILTER (WHERE event_name='task_success'), 0) /
           nullif(sum(event_count) FILTER (WHERE event_name IN
             ('task_success','task_partial','task_failed','task_cancelled','task_blocked')),0),1)
           AS task_success_rate_percent
         FROM usage_activity_daily GROUP BY stat_date;
-      CREATE TEMP VIEW active_days AS
+      CREATE OR REPLACE TEMP VIEW active_days AS
         SELECT stat_date AS day, user_key FROM usage_activity_daily
         UNION SELECT day, user_key FROM events
         UNION SELECT stat_date, user_key FROM usage_daily_unique_users;
-      CREATE TEMP VIEW terminal AS SELECT *, CASE
+      CREATE OR REPLACE TEMP VIEW terminal AS SELECT *, CASE
            WHEN event_name = 'task_success' THEN 'success'
            WHEN event_name = 'task_partial' THEN 'partial_success'
            WHEN event_name = 'task_blocked' THEN 'blocked'
@@ -40,11 +44,11 @@ def snapshot(db, end: date) -> dict:
         QUALIFY row_number() OVER (PARTITION BY user_key, feature_name, task_id ORDER BY created_at DESC, id DESC)=1;
     """)
     return {
-        "schema_version": 1, "through_date": str(end), "timezone": "Asia/Shanghai",
+        "schema_version": 1, "window_days": window_days, "through_date": str(end), "timezone": "Asia/Shanghai",
         "overview": records(db, """
           SELECT count(DISTINCT user_key) FILTER (WHERE day=end_day) AS dau,
-            count(DISTINCT user_key) FILTER (WHERE day>=end_day-6) AS wau,
-            count(DISTINCT user_key) FILTER (WHERE day>=start_day) AS mau,
+            count(DISTINCT user_key) FILTER (WHERE day BETWEEN end_day-6 AND end_day) AS wau,
+            count(DISTINCT user_key) FILTER (WHERE day BETWEEN end_day-29 AND end_day) AS mau,
             (SELECT count(*) FROM users) AS observable_users,
             (SELECT count(DISTINCT user_key) FROM terminal, period
               WHERE outcome='success' AND day>=end_day-6)
@@ -54,10 +58,10 @@ def snapshot(db, end: date) -> dict:
         "growth_retention": records(db, """
           WITH cohorts AS (
             SELECT 'first_observed' AS basis, user_key, first_day AS cohort_day FROM users, period
-              WHERE first_day BETWEEN start_day-1 AND end_day
+              WHERE first_day BETWEEN least(start_day,end_day-30) AND end_day
             UNION ALL
             SELECT 'install_event', user_key, install_day FROM users, period
-              WHERE install_day BETWEEN start_day-1 AND end_day
+              WHERE install_day BETWEEN least(start_day,end_day-30) AND end_day
           )
           SELECT basis, cohort_day, count(DISTINCT c.user_key) AS users,
             CASE WHEN cohort_day+1 <= end_day THEN count(DISTINCT c.user_key) FILTER (WHERE a.day=cohort_day+1) END AS d1,
@@ -70,7 +74,8 @@ def snapshot(db, end: date) -> dict:
         "growth_daily": records(db, """
           SELECT day, count(*) AS active_users, count(*) FILTER (WHERE first_day=day) AS first_observed_users,
             count(*) FILTER (WHERE first_day<day) AS returning_users
-          FROM active_days JOIN users USING (user_key), period WHERE day>=start_day GROUP BY day ORDER BY day
+          FROM active_days JOIN users USING (user_key), period
+          WHERE day BETWEEN start_day AND end_day GROUP BY day ORDER BY day
         """),
         "features": records(db, """
           WITH grouped_events AS (
@@ -80,7 +85,7 @@ def snapshot(db, end: date) -> dict:
             SELECT coalesce(a.feature_name,e.feature_name) AS feature_name,
               coalesce(a.event_name,e.event_name) AS event_name,coalesce(a.user_key,e.user_key) AS user_key,
               coalesce(a.direct_event_count,0) + greatest(coalesce(a.raw_event_count,0),coalesce(e.raw_count,0)) AS n
-            FROM (SELECT * FROM usage_activity_daily, period WHERE stat_date>=start_day) a
+            FROM (SELECT * FROM usage_activity_daily, period WHERE stat_date BETWEEN start_day AND end_day) a
             FULL JOIN grouped_events e ON stat_date=day AND e.user_key=a.user_key
               AND e.extension_version=a.extension_version AND e.event_name=a.event_name
               AND e.feature_name=a.feature_name AND e.status=a.status
@@ -132,7 +137,7 @@ def snapshot(db, end: date) -> dict:
         "legacy_usage_rollup": records(db, """
           SELECT s.feature_name,s.status,sum(usage_count) AS events,sum(total_tokens) AS reported_tokens,
             sum(total_duration_ms) AS reported_duration_ms
-          FROM usage_stats_daily s, period WHERE stat_date>=start_day GROUP BY ALL ORDER BY ALL
+          FROM usage_stats_daily s, period WHERE stat_date BETWEEN start_day AND end_day GROUP BY ALL ORDER BY ALL
         """),
         "legacy_activity_trend": records(db, """
           SELECT calendar.day::date AS date,coalesce(dau,0) AS dau,coalesce(task_volume,0) AS task_volume,
@@ -169,4 +174,5 @@ def compare_legacy(connection, result: dict, budget) -> dict:
     if not item or item[1] is None:
         return {"status": "fail", "reason": "Legacy cache missing or outside its byte cap"}
     budget.remaining += 262144 - len(item[1].encode())
-    return {"cache_generated_at": str(item[0]), **reconcile(result["legacy_activity_trend"], json.loads(item[1]))}
+    return {"cache_key": "30|||", "scope": "overlapping_dates", "cache_generated_at": str(item[0]),
+            **reconcile(result["legacy_activity_trend"], json.loads(item[1]))}

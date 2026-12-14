@@ -354,6 +354,12 @@ def update_users(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path,
 
 def run() -> None:
     today = datetime.now(SHANGHAI).date()
+    if os.environ.get("BILITATO_FINISH_TODAY") == "true":
+        if today != date(2026, 12, 14):
+            raise ArchiveError("This one-time backfill is only valid on December 14 in Shanghai")
+        target = dates(date(2026, 11, 13), date(2026, 11, 21))
+        run_batch(today, extra_backfill=True, target=target, finish_today=True)
+        return
     extra_backfill = os.environ.get("BILITATO_EXTRA_BACKFILL") == "true"
     target = backfill_dates(os.environ.get("BILITATO_ARCHIVE_BACKFILL_RANGE", ""), today - timedelta(days=2))
     pending = run_batch(today, extra_backfill=extra_backfill, target=target or None)
@@ -361,9 +367,13 @@ def run() -> None:
         run_batch(today, extra_backfill=True, target=target)
 
 
-def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None) -> bool:
+def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None,
+              finish_today: bool = False) -> bool:
     bytes_cap = EXTRA_BACKFILL_BYTES if extra_backfill else MAX_BYTES
     query_cap = EXTRA_BACKFILL_REQUESTS if extra_backfill else ARCHIVE_REQUESTS
+    if finish_today:
+        # The two completed December 14 runs charged 62.90 MiB and 633 queries.
+        bytes_cap, query_cap = 40 * MIB, 350
     storage = Storage(os.environ["BILITATO_STORAGE_KEY"], Budget(bytes_cap, query_cap))
     dsn = os.environ["BILITATO_ARCHIVE_DSN"]
     storage.confirm_private()
@@ -373,6 +383,10 @@ def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None) -
         if storage.get(daily_claim, 4096, missing=True) is None:
             raise ArchiveError("The regular archive must run before the extra backfill")
         claim = f"v1/budget/extra-backfill/{today}.json"
+        if finish_today:
+            if storage.get(claim, 4096, missing=True) is None:
+                raise ArchiveError("The regular extra backfill must finish before this run")
+            claim = f"v1/budget/december-14-remainder/{today}.json"
     status = storage.put(claim, payload({"date": today}))
     if status not in (200, 201):
         raise ArchiveError(f"Daily claim unavailable (HTTP {status}); no source reads attempted")

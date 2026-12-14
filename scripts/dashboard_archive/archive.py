@@ -27,6 +27,8 @@ MAX_OBJECT: Final = 5 * MIB
 ARCHIVE_LIMIT: Final = 192 * MIB
 ARCHIVE_REQUESTS: Final = 420
 MAX_DAYS: Final = 14
+EXTRA_BACKFILL_BYTES: Final = 64 * MIB
+EXTRA_BACKFILL_REQUESTS: Final = 600
 STANDARD_INPUT_DAYS: Final = 31
 HISTORY_DAYS: Final = 90
 STANDARD_RESERVE: Final = 16 * MIB
@@ -213,6 +215,12 @@ def older_snapshot_dates(end: date) -> list[date]:
     return dates(end - timedelta(days=HISTORY_DAYS - 1), end - timedelta(days=STANDARD_INPUT_DAYS))
 
 
+def extra_backfill_plan(end: date, archived: dict) -> list[date]:
+    """Select up to two weeks of gaps in the primary snapshot's input window."""
+    window = dates(end - timedelta(days=STANDARD_INPUT_DAYS - 1), end)
+    return [day for day in reversed(window) if day >= DETAIL_START and str(day) not in archived][:MAX_DAYS]
+
+
 def snapshot_inputs(end: date, window_days: int, archived: dict) -> list[dict]:
     """Return consecutive, verified source partitions, or an empty list while backfill is pending."""
     start = end - timedelta(days=max(window_days, STANDARD_INPUT_DAYS) - 1)
@@ -332,10 +340,19 @@ def update_users(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path,
 
 def run() -> None:
     today = datetime.now(SHANGHAI).date()
-    storage = Storage(os.environ["BILITATO_STORAGE_KEY"], Budget())
+    extra_backfill = os.environ.get("BILITATO_EXTRA_BACKFILL") == "true"
+    bytes_cap = EXTRA_BACKFILL_BYTES if extra_backfill else MAX_BYTES
+    query_cap = EXTRA_BACKFILL_REQUESTS if extra_backfill else ARCHIVE_REQUESTS
+    storage = Storage(os.environ["BILITATO_STORAGE_KEY"], Budget(bytes_cap, query_cap))
     dsn = os.environ["BILITATO_ARCHIVE_DSN"]
     storage.confirm_private()
-    status = storage.put(f"v1/budget/{today}.json", payload({"date": today}))
+    daily_claim = f"v1/budget/{today}.json"
+    claim = daily_claim
+    if extra_backfill:
+        if storage.get(daily_claim, 4096, missing=True) is None:
+            raise ArchiveError("The regular archive must run before the extra backfill")
+        claim = f"v1/budget/extra-backfill/{today}.json"
+    status = storage.put(claim, payload({"date": today}))
     if status not in (200, 201):
         raise ArchiveError(f"Daily claim unavailable (HTTP {status}); no source reads attempted")
     state = storage.get(STATE, MIB, missing=True)
@@ -347,10 +364,12 @@ def run() -> None:
         work = Path(directory)
         end = today - timedelta(days=2)
         priority = set(priority_dates(today))
-        for day in partition_plan(today, manifest["days"]):
+        plan = (extra_backfill_plan(end, manifest["days"]) if extra_backfill
+                else partition_plan(today, manifest["days"]))
+        for day in plan:
             # Protect near-expiry exports, then reserve room for rolling snapshots.
-            reserve = STANDARD_RESERVE
-            if day not in priority:
+            reserve = MIB if extra_backfill else STANDARD_RESERVE
+            if not extra_backfill and day not in priority:
                 extra = extra_history_download_budget(end, manifest["days"])
                 if extra + reserve < MAX_BYTES:
                     reserve += extra
@@ -361,10 +380,13 @@ def run() -> None:
             manifest["stored_bytes"] += sum(item["bytes"] for item in entry["sources"].values())
             storage.publish(STATE, payload(manifest))
             print(f"Verified archive partition {day}")
-        update_users(db, storage, work, manifest)
-        publish_snapshots(db, storage, dsn, work, manifest, end)
-        used = (MAX_BYTES - storage.budget.remaining) / MIB
-        print(f"Charged {used:.2f} MiB and {ARCHIVE_REQUESTS - storage.budget.queries} database queries")
+        if not extra_backfill:
+            update_users(db, storage, work, manifest)
+            publish_snapshots(db, storage, dsn, work, manifest, end)
+        used = (bytes_cap - storage.budget.remaining) / MIB
+        print(f"Charged {used:.2f} MiB and {query_cap - storage.budget.queries} database queries")
+        if extra_backfill and any(str(day) not in manifest["days"] for day in plan):
+            raise ArchiveError("Extra backfill reached its budget; verified dates were preserved")
 
 
 def publish_snapshots(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str,

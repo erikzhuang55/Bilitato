@@ -41,6 +41,15 @@ def test_backfill_prefers_90_day_window_before_older_history():
     assert partition_plan(today, archived)[0] == end - timedelta(days=87)
 
 
+def test_extra_backfill_selects_only_the_next_14_missing_recent_days():
+    end = date(2026, 12, 12)
+    archived = {str(end - timedelta(days=offset)): {} for offset in range(7)}
+    archived.update({"2026-09-14": {}, "2026-09-15": {}})
+    assert archive.extra_backfill_plan(end, archived) == [
+        date(2026, 12, 5) - timedelta(days=offset) for offset in range(14)
+    ]
+
+
 def test_90_day_snapshot_requires_all_sources_and_unpruned_detail():
     end = date(2026, 12, 14)
     files = {source.table: {} for source in SOURCES}

@@ -1,0 +1,168 @@
+from datetime import date, timedelta
+from types import SimpleNamespace
+
+import duckdb
+import pytest
+
+import archive
+from archive import ArchiveError, Budget, parquet, partition_plan, snapshot_inputs, table_definition
+from snapshot import reconcile, snapshot
+from source import SOURCES
+
+
+def test_partition_roundtrip_preserves_duplicates_and_rejects_wrong_count(tmp_path):
+    source = next(source for source in SOURCES if source.table == "usage_stats_daily")
+    record = '{"stat_date":"2026-12-10","feature_name":"summary","usage_count":3}'
+    data = tmp_path / "input.jsonl"
+    data.write_text(f"{record}\n{record}\n", encoding="utf-8")
+    with duckdb.connect() as db:
+        assert parquet(db, source, data, tmp_path / "good.parquet", 2)[:4] == b"PAR1"
+        with pytest.raises(ArchiveError, match="did not match"):
+            parquet(db, source, data, tmp_path / "wrong.parquet", 1)
+
+
+def test_priority_and_budget_fail_closed():
+    plan = partition_plan(date(2026, 12, 13), {"2026-12-05": {}})
+    assert plan[:4] == [date(2026, 12, 6), date(2026, 9, 13), date(2026, 9, 14), date(2026, 12, 11)]
+    assert len(plan) == len(set(plan)) == 14
+    budget = Budget(10, 2)
+    budget.query(9)
+    with pytest.raises(ArchiveError, match="traffic budget"):
+        budget.query(2)
+    assert budget.remaining == 1
+
+
+def test_backfill_prefers_90_day_window_before_older_history():
+    today = date(2026, 12, 14)
+    end = today - timedelta(days=2)
+    archived = {str(end - timedelta(days=offset)): {} for offset in range(31)}
+    for offset in (90, 91):
+        archived[str(today - timedelta(days=offset))] = {}
+    assert partition_plan(today, archived)[0] == end - timedelta(days=87)
+
+
+def test_extra_backfill_selects_only_the_next_14_missing_recent_days():
+    end = date(2026, 12, 12)
+    archived = {str(end - timedelta(days=offset)): {} for offset in range(7)}
+    archived.update({"2026-09-14": {}, "2026-09-15": {}})
+    assert archive.extra_backfill_plan(end, archived) == [
+        date(2026, 12, 5) - timedelta(days=offset) for offset in range(14)
+    ]
+
+
+def test_configured_backfill_is_bounded_and_skips_verified_dates():
+    end = date(2026, 12, 13)
+    target = archive.backfill_dates("2026-10-23:2026-11-21", end)
+    assert len(target) == 30
+    first_batch = archive.extra_backfill_plan(end, {str(target[0]): {}}, target)
+    assert first_batch == target[1:15]
+    assert archive.extra_backfill_plan(end, {str(day): {} for day in target}, target) == []
+    with pytest.raises(ArchiveError, match="up to 30"):
+        archive.backfill_dates("2026-10-22:2026-11-21", end)
+
+
+def test_90_day_snapshot_requires_all_sources_and_unpruned_detail():
+    end = date(2026, 12, 14)
+    files = {source.table: {} for source in SOURCES}
+    archived = {
+        str(end - timedelta(days=offset)): {"sources": dict(files), "detail_may_be_pruned": False}
+        for offset in range(90)
+    }
+    assert len(snapshot_inputs(end, 7, archived)) == 31
+    assert len(snapshot_inputs(end, 90, archived)) == 90
+    oldest = archived[str(end - timedelta(days=89))]
+    oldest["detail_may_be_pruned"] = True
+    assert snapshot_inputs(end, 90, archived) == []
+    assert len(snapshot_inputs(end, 30, archived)) == 31
+    oldest["detail_may_be_pruned"] = False
+    del oldest["sources"]["usage_events"]
+    assert snapshot_inputs(end, 90, archived) == []
+
+
+def test_snapshot_ranges_keep_actual_mau_and_filter_older_tasks():
+    with duckdb.connect(config={"TimeZone": "UTC"}) as db:
+        for source in SOURCES:
+            db.execute(f"CREATE TABLE {source.table} ({table_definition(source)})")
+        db.execute("""
+          CREATE TABLE users (user_key VARCHAR, first_day DATE, install_day DATE);
+          INSERT INTO users VALUES ('old','2026-10-16',NULL), ('monthly','2026-12-01',NULL),
+            ('weekly','2026-12-10',NULL);
+          INSERT INTO usage_events (id,created_at,user_key,event_name,feature_name,task_id) VALUES
+            ('1','2026-10-16 12:00:00+00','old','task_success','summary','a'),
+            ('2','2026-12-01 12:00:00+00','monthly','task_success','summary','b'),
+            ('3','2026-12-10 12:00:00+00','weekly','task_success','summary','c'),
+            ('4','2026-12-12 16:00:00+00','weekly','task_success','summary','after-cutoff');
+        """)
+        results = [snapshot(db, date(2026, 12, 12), days) for days in (7, 30, 90)]
+    assert [len(result["legacy_activity_trend"]) for result in results] == [7, 30, 90]
+    assert [result["task_quality"][0]["successes"] for result in results] == [1, 2, 3]
+    assert [result["overview"]["mau"] for result in results] == [2, 2, 2]
+    assert [result["overview"]["dau"] for result in results] == [0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("archived_days", "budget_bytes", "expected"),
+    [(31, 48 * archive.MIB, [30, 7]), (90, 2 * archive.MIB, [30, 7]),
+     (90, 48 * archive.MIB, [30, 7, 90])],
+)
+def test_standard_snapshots_publish_independently_of_90_day_report(
+    tmp_path, monkeypatch, archived_days, budget_bytes, expected,
+):
+    end = date(2026, 12, 14)
+    files = {source.table: {"bytes": 1024} for source in SOURCES}
+    archived = {
+        str(end - timedelta(days=offset)): {"sources": dict(files), "detail_may_be_pruned": False}
+        for offset in range(archived_days)
+    }
+    registry = tmp_path / "users.parquet"
+    published = []
+
+    def record_window(_db, _storage, _dsn, _manifest, _end, days, _entries, key):
+        published.append((days, key))
+
+    monkeypatch.setattr(archive, "consume", lambda *_args: None)
+    monkeypatch.setattr(archive, "local_file", lambda *_args: str(registry))
+    monkeypatch.setattr(archive, "publish_window", record_window)
+    storage = SimpleNamespace(budget=Budget(remaining=budget_bytes))
+    with duckdb.connect() as db:
+        db.sql("SELECT 'fixture' AS user_key").write_parquet(str(registry))
+        archive.publish_snapshots(db, storage, "unused", tmp_path, {"days": archived, "users": {}}, end)
+    assert [days for days, _ in published] == expected
+    assert published[0] == (30, "v1/shadow/latest.json")
+
+
+def test_snapshot_uses_exact_cohorts_and_deduplicates_terminal_and_exposure():
+    with duckdb.connect(config={"TimeZone": "UTC"}) as db:
+        for source in SOURCES:
+            db.execute(f"CREATE TABLE {source.table} ({table_definition(source)})")
+        db.execute("""
+          CREATE TABLE users (user_key VARCHAR, first_day DATE, install_day DATE);
+          INSERT INTO users VALUES ('fixture-a','2026-11-11','2026-11-11'), ('fixture-b','2026-12-11',NULL);
+          INSERT INTO usage_activity_daily (
+             stat_date,user_key,extension_version,event_name,feature_name,status,event_count,
+             direct_event_count,raw_event_count
+          ) VALUES ('2026-12-11','fixture-a','1','feature_viewed','summary','',4,2,2);
+          INSERT INTO usage_events (
+             id,created_at,user_key,extension_version,event_name,feature_name,status,task_id,duration_ms,strategy
+          ) VALUES
+            ('1','2026-12-11 01:00:00+00','fixture-a','1','feature_viewed','summary','',NULL,NULL,NULL),
+            ('2','2026-12-11 02:00:00+00','fixture-a','1','task_started','summary','','t',NULL,NULL),
+            ('3','2026-12-11 03:00:00+00','fixture-a','1','task_failed','summary','failed','t',NULL,NULL),
+            ('4','2026-12-11 04:00:00+00','fixture-a','1','task_recovery_finished','summary','success','t',100,'fallback'),
+            ('5','2026-12-11 05:00:00+00','fixture-a','1','task_success','summary','success','t',250,NULL);
+        """)
+        result = snapshot(db, date(2026, 12, 11))
+    assert result["overview"]["observable_users"] == 2
+    assert result["overview"]["weekly_successful_task_users"] == 1
+    assert result["task_quality"][0]["observed_terminal_tasks"] == 1
+    assert result["task_quality"][0]["success_p95_ms"] == 250
+    assert result["task_lifecycle"][0]["succeeded"] == 1
+    assert result["retries"][0]["final_completed"] == 1
+    assert next(x for x in result["features"] if x["event_name"] == "feature_viewed")["events"] == 4
+    assert next(x for x in result["growth_retention"] if x["basis"] == "install_event")["d30"] == 1
+    assert next(x for x in result["growth_retention"] if str(x["cohort_day"]) == "2026-12-11")["d1"] is None
+    assert "fixture-a" not in str(result)
+    trend = result["legacy_activity_trend"]
+    assert reconcile(trend, trend)["status"] == "pass"
+    wrong = [{**row, "dau": row["dau"] + 1} for row in trend]
+    assert reconcile(trend, wrong)["status"] == "fail"

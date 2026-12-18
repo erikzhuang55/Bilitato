@@ -8,6 +8,8 @@ coverage/
 playwright-report/
 test-results/
 dist/
+__pycache__/
+.pytest_cache/
 
 # Logs
 *.log

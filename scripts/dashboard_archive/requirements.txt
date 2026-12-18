@@ -1,0 +1,3 @@
+duckdb==1.4.3
+psycopg[binary]==3.2.13
+tzdata==2025.2

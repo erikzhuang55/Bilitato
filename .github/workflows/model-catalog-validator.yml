@@ -56,23 +56,34 @@ jobs:
             const fs = require('fs');
             const report = JSON.parse(fs.readFileSync('model-catalog-report.json', 'utf8'));
             const title = 'ModelScope 模型异常汇总（自动更新）';
-            const encodedState = Buffer.from(JSON.stringify({ candidates: report.stateCandidates })).toString('base64');
+            const encodedState = Buffer.from(JSON.stringify({ catalog: report.catalog, candidates: report.stateCandidates })).toString('base64');
             const newModels = report.isInitialRun ? [] : report.added;
             const unavailable = report.unavailable.map(item =>
               `- \`${item.model}\`：${item.status}${item.errorCode ? `（${item.errorCode}）` : ''}`
             );
-            const hasActionableItems = unavailable.length > 0 || newModels.length > 0;
+            const blockerLabels = {
+              auth_error: '魔搭 Token 无效或无权限',
+              quota_exhausted: '魔搭账号额度不足',
+              provider_outage: '多个厂商的模型同时遇到超时、限流或服务故障',
+            };
+            const blocker = blockerLabels[report.runBlocker];
+            const ready = report.readyForReview;
+            const removals = report.suggestedRemovals;
+            const hasActionableItems = Boolean(blocker || unavailable.length || newModels.length || ready.length || removals.length);
             const body = [
               `最后检测：${report.generatedAt}`,
               '',
               `检测 ${report.counts.validated} 个文本模型，异常 ${report.counts.unavailable} 个。`,
               '',
+              ...(blocker ? ['本次跳过模型成功和失败天数累计。原因是' + blocker + '。', ''] : []),
               '## 当前不可用或不兼容',
               '',
               ...(unavailable.length ? unavailable : ['- 暂无']),
-              ...(newModels.length ? ['', '## 新模型 / 新版本', '', ...newModels.map(model => `- \`${model}\``)] : []),
+              ...(newModels.length ? ['', '## 目录新增（待筛选）', '', ...newModels.map(model => `- \`${model}\``)] : []),
+              ...(ready.length ? ['', '## 连续通过，待核对免费条件和入库价值', '', ...ready.map(model => '- ' + model)] : []),
+              ...(removals.length ? ['', '## 连续失败，建议移出预设', '', ...removals.map(model => '- ' + model)] : []),
               '',
-              '检测器只监控和提醒，不会修改扩展远程配置或自动发布版本。',
+              '模型入库和预设移除由维护者确认。',
               '',
               `运行记录：${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               '',

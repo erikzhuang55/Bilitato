@@ -125,6 +125,33 @@ def test_snapshot_ranges_keep_actual_mau_and_filter_older_tasks():
     assert [result["overview"]["dau"] for result in results] == [0, 0, 0]
 
 
+def test_site_views_use_exact_version_scopes_and_model_quantiles():
+    with duckdb.connect(config={"TimeZone": "UTC"}) as db:
+        for source in SOURCES:
+            db.execute(f"CREATE TABLE {source.table} ({table_definition(source)})")
+        db.execute("""
+          CREATE TABLE users (user_key VARCHAR, first_day DATE, install_day DATE);
+          INSERT INTO users VALUES ('same','2026-12-11',NULL), ('other','2026-12-11',NULL);
+          INSERT INTO usage_activity_daily (stat_date,user_key,extension_version,event_name,feature_name,status,event_count,first_seen_at)
+            VALUES ('2026-12-11','same','1','panel_opened','summary','',1,'2026-12-11 01:00:00+00'),
+              ('2026-12-11','same','2','panel_opened','summary','',2,'2026-12-11 01:00:00+00'),
+              ('2026-12-11','other','2','panel_opened','summary','',1,'2026-12-11 01:00:00+00');
+          INSERT INTO usage_events (id,created_at,user_key,extension_version,event_name,feature_name,provider,model,task_id,duration_ms)
+            VALUES ('1','2026-12-11 01:00:00+00','same','1','task_success','summary','p','m','a',100),
+                   ('2','2026-12-11 01:00:00+00','same','2','task_success','summary','p','m','b',200),
+                   ('3','2026-12-11 01:00:00+00','other','2','task_success','summary','p','m','c',1000);
+        """)
+        website = snapshot(db, date(2026, 12, 11))["website"]
+    views = {row["version"]: row for row in website["views"]}
+    assert [views[version]["overview"]["dau"] for version in ("", "1", "2")] == [2, 1, 2]
+    assert [views[version]["adoption"][0]["users"] for version in ("", "1", "2")] == [2, 1, 2]
+    models = {row["version"]: row for row in website["model_performance"]}
+    assert [models[version]["terminal_tasks"] for version in ("", "1", "2")] == [3, 1, 2]
+    assert [models[version]["p50_duration_ms"] for version in ("", "1", "2")] == [200, 100, 600]
+    assert website["filter_options"]["models"] == [{"provider": "p", "model": "m"}]
+    assert "same" not in str(website) and "other" not in str(website)
+
+
 @pytest.mark.parametrize(
     ("archived_days", "budget_bytes", "expected"),
     [(31, 48 * archive.MIB, [30, 7]), (90, 2 * archive.MIB, [30, 7]),

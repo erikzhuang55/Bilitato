@@ -1,9 +1,10 @@
 """Aggregate-only dashboard contract and read-only reconciliation against the legacy cache."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 
 from source import SHANGHAI
+from website import website_views
 
 
 def records(db, sql: str) -> list[dict]:
@@ -47,6 +48,7 @@ def snapshot(db, end: date, window_days: int = 30) -> dict:
     """)
     return {
         "schema_version": 1, "window_days": window_days, "through_date": str(end), "timezone": "Asia/Shanghai",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "overview": records(db, """
           SELECT count(DISTINCT user_key) FILTER (WHERE day=end_day) AS dau,
             count(DISTINCT user_key) FILTER (WHERE day BETWEEN end_day-6 AND end_day) AS wau,
@@ -147,6 +149,7 @@ def snapshot(db, end: date, window_days: int = 30) -> dict:
             LATERAL generate_series(start_day,end_day,INTERVAL 1 DAY) calendar(day)
             LEFT JOIN legacy_days ON calendar.day=legacy_days.day ORDER BY date
         """),
+        "website": website_views(db, records),
     }
 
 

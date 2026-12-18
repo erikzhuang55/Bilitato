@@ -14,10 +14,6 @@ on:
         description: 'Use the unused daily extra batch to complete the 90-day archive and rebuild snapshots'
         type: boolean
         default: false
-      publish_site_snapshots:
-        description: 'December 19 only: rebuild site snapshots from verified archive within unused traffic budget'
-        type: boolean
-        default: false
   push:
     paths:
       - '.github/workflows/dashboard-archive.yml'
@@ -60,7 +56,6 @@ jobs:
         env:
           BILITATO_EXTRA_BACKFILL: ${{ github.event_name == 'workflow_dispatch' && inputs.extra_backfill }}
           BILITATO_RECOVER_SNAPSHOTS: ${{ github.event_name == 'workflow_dispatch' && inputs.recover_snapshots }}
-          BILITATO_PUBLISH_SITE_SNAPSHOTS: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_site_snapshots }}
           BILITATO_ARCHIVE_BACKFILL_RANGE: ${{ github.event_name == 'schedule' && vars.BILITATO_ARCHIVE_BACKFILL_RANGE || '' }}
           BILITATO_ARCHIVE_DSN: ${{ secrets.BILITATO_ARCHIVE_DSN }}
           BILITATO_STORAGE_KEY: ${{ secrets.BILITATO_STORAGE_KEY }}

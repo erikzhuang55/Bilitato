@@ -354,9 +354,6 @@ def update_users(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path,
 
 def run() -> None:
     today = datetime.now(SHANGHAI).date()
-    if os.environ.get("BILITATO_PUBLISH_SITE_SNAPSHOTS") == "true":
-        publish_site_snapshots(today)
-        return
     if os.environ.get("BILITATO_RECOVER_SNAPSHOTS") == "true":
         end = today - timedelta(days=2)
         run_batch(today, extra_backfill=True, target=dates(end - timedelta(days=HISTORY_DAYS - 1), end),
@@ -367,30 +364,6 @@ def run() -> None:
     pending = run_batch(today, extra_backfill=extra_backfill, target=target or None)
     if pending and not extra_backfill:
         run_batch(today, extra_backfill=True, target=target)
-
-
-def publish_site_snapshots(today: date) -> None:
-    """Recompute verified archives using the unspent portion of the two existing budgets."""
-    if today != date(2026, 12, 19):
-        raise ArchiveError("The one-time site snapshot rebuild is only valid on December 19 in Shanghai")
-    # Regular failed batch capped at 48 MiB/420 queries; verified recovery charged 27.25 MiB/145 queries.
-    bytes_cap, query_cap = 34 * MIB, 200
-    storage = Storage(os.environ["BILITATO_STORAGE_KEY"], Budget(bytes_cap, query_cap))
-    storage.confirm_private()
-    for claim in (f"v1/budget/{today}.json", f"v1/budget/extra-backfill/{today}.json"):
-        if storage.get(claim, 4096, missing=True) is None:
-            raise ArchiveError("Both prior archive batches must already be registered")
-    status = storage.put(f"v1/budget/site-cutover/{today}.json", payload({"date": today}))
-    if status not in (200, 201):
-        raise ArchiveError(f"Site rebuild claim unavailable (HTTP {status})")
-    manifest = json.loads(storage.get(STATE, MIB))
-    end = today - timedelta(days=2)
-    if not snapshot_inputs(end, HISTORY_DAYS, manifest["days"]) or manifest["users"] is None:
-        raise ArchiveError("Verified 90-day sources and user registry are required")
-    config = {"threads": 1, "memory_limit": "512MB", "TimeZone": "UTC"}
-    with TemporaryDirectory() as directory, duckdb.connect(config=config) as db:
-        publish_snapshots(db, storage, os.environ["BILITATO_ARCHIVE_DSN"], Path(directory), manifest, end)
-    print(f"Charged {(bytes_cap-storage.budget.remaining)/MIB:.2f} MiB and {query_cap-storage.budget.queries} database queries")
 
 
 def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None,

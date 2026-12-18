@@ -1,7 +1,9 @@
 """Aggregate-only dashboard contract and read-only reconciliation against the legacy cache."""
 
-from datetime import date
+from datetime import date, timedelta
 import json
+
+from source import SHANGHAI
 
 
 def records(db, sql: str) -> list[dict]:
@@ -174,5 +176,34 @@ def compare_legacy(connection, result: dict, budget) -> dict:
     if not item or item[1] is None:
         return {"status": "fail", "reason": "Legacy cache missing or outside its byte cap"}
     budget.remaining += 262144 - len(item[1].encode())
-    return {"cache_key": "30|||", "scope": "overlapping_dates", "cache_generated_at": str(item[0]),
-            **reconcile(result["legacy_activity_trend"], json.loads(item[1]))}
+    complete_through = item[0].astimezone(SHANGHAI).date() - timedelta(days=1)
+    trend = result["legacy_activity_trend"]
+    archived_days = {str(row["date"]) for row in trend}
+    cached = [row for row in json.loads(item[1])
+              if str(row["date"]) in archived_days and str(row["date"]) <= str(complete_through)]
+    recent = set(sorted(archived_days)[-7:])
+    missing = sorted(recent - {str(row["date"]) for row in cached})
+    live = []
+    if missing:
+        # Recompute only the recent complete dates that the old cache cannot attest to.
+        # This is the old unfiltered daily trend formula, without its expensive other reports.
+        budget.query(16 * 1024)
+        rows = connection.execute("""
+          WITH calendar AS (SELECT unnest(%s::date[]) AS day)
+          SELECT c.day, count(DISTINCT a.user_hash),
+            coalesce(sum(a.event_count) FILTER (WHERE a.event_name='task_started'), 0),
+            round(100.0 * coalesce(sum(a.event_count) FILTER (WHERE a.event_name='task_success'),0) /
+              nullif(sum(a.event_count) FILTER (WHERE a.event_name IN
+                ('task_success','task_partial','task_failed','task_cancelled','task_blocked')),0),1)::double precision
+          FROM calendar c LEFT JOIN public.usage_activity_daily a ON a.stat_date=c.day
+          GROUP BY c.day ORDER BY c.day
+        """, [[date.fromisoformat(day) for day in missing]]).fetchall()
+        live = [dict(zip(("date", "dau", "task_volume", "task_success_rate_percent"), row, strict=True))
+                for row in rows]
+    comparison = reconcile(trend, cached + live)
+    if not recent.issubset({str(row["date"]) for row in cached + live}):
+        comparison["status"] = "fail"
+        comparison["reason"] = "Latest complete dates were not all compared"
+    return {"cache_key": "30|||", "scope": "complete_dates_with_live_recent_gaps",
+            "cache_generated_at": str(item[0]), "cache_complete_through": str(complete_through),
+            "cached_days_compared": len(cached), "live_days_compared": len(live), **comparison}

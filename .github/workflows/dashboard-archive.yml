@@ -10,6 +10,10 @@ on:
         description: 'Run one extra verified backfill of up to 14 recent dates'
         type: boolean
         default: false
+      recover_snapshots:
+        description: 'Use the unused daily extra batch to complete the 90-day archive and rebuild snapshots'
+        type: boolean
+        default: false
   push:
     paths:
       - '.github/workflows/dashboard-archive.yml'
@@ -51,6 +55,7 @@ jobs:
       - name: Verify private archive and publish eligible snapshots
         env:
           BILITATO_EXTRA_BACKFILL: ${{ github.event_name == 'workflow_dispatch' && inputs.extra_backfill }}
+          BILITATO_RECOVER_SNAPSHOTS: ${{ github.event_name == 'workflow_dispatch' && inputs.recover_snapshots }}
           BILITATO_ARCHIVE_BACKFILL_RANGE: ${{ github.event_name == 'schedule' && vars.BILITATO_ARCHIVE_BACKFILL_RANGE || '' }}
           BILITATO_ARCHIVE_DSN: ${{ secrets.BILITATO_ARCHIVE_DSN }}
           BILITATO_STORAGE_KEY: ${{ secrets.BILITATO_STORAGE_KEY }}

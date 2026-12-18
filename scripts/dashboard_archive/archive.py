@@ -354,6 +354,11 @@ def update_users(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path,
 
 def run() -> None:
     today = datetime.now(SHANGHAI).date()
+    if os.environ.get("BILITATO_RECOVER_SNAPSHOTS") == "true":
+        end = today - timedelta(days=2)
+        run_batch(today, extra_backfill=True, target=dates(end - timedelta(days=HISTORY_DAYS - 1), end),
+                  recover_snapshots=True)
+        return
     extra_backfill = os.environ.get("BILITATO_EXTRA_BACKFILL") == "true"
     target = backfill_dates(os.environ.get("BILITATO_ARCHIVE_BACKFILL_RANGE", ""), today - timedelta(days=2))
     pending = run_batch(today, extra_backfill=extra_backfill, target=target or None)
@@ -361,7 +366,8 @@ def run() -> None:
         run_batch(today, extra_backfill=True, target=target)
 
 
-def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None) -> bool:
+def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None,
+              recover_snapshots: bool = False) -> bool:
     bytes_cap = EXTRA_BACKFILL_BYTES if extra_backfill else MAX_BYTES
     query_cap = EXTRA_BACKFILL_REQUESTS if extra_backfill else ARCHIVE_REQUESTS
     storage = Storage(os.environ["BILITATO_STORAGE_KEY"], Budget(bytes_cap, query_cap))
@@ -389,7 +395,7 @@ def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None) -
                 else partition_plan(today, manifest["days"]))
         for day in plan:
             # Protect near-expiry exports, then reserve room for rolling snapshots.
-            reserve = MIB if extra_backfill else STANDARD_RESERVE
+            reserve = MIB if extra_backfill and not recover_snapshots else STANDARD_RESERVE
             if not extra_backfill and day not in priority:
                 extra = extra_history_download_budget(end, manifest["days"])
                 if extra + reserve < MAX_BYTES:
@@ -401,7 +407,7 @@ def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None) -
             manifest["stored_bytes"] += sum(item["bytes"] for item in entry["sources"].values())
             storage.publish(STATE, payload(manifest))
             print(f"Verified archive partition {day}")
-        if not extra_backfill:
+        if not extra_backfill or recover_snapshots:
             update_users(db, storage, work, manifest)
             publish_snapshots(db, storage, dsn, work, manifest, end)
         used = (bytes_cap - storage.budget.remaining) / MIB

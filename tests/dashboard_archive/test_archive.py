@@ -1,4 +1,5 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+import json
 from types import SimpleNamespace
 
 import duckdb
@@ -6,7 +7,7 @@ import pytest
 
 import archive
 from archive import ArchiveError, Budget, parquet, partition_plan, snapshot_inputs, table_definition
-from snapshot import reconcile, snapshot
+from snapshot import compare_legacy, reconcile, snapshot
 from source import SOURCES
 
 
@@ -59,6 +60,30 @@ def test_configured_backfill_is_bounded_and_skips_verified_dates():
     assert archive.extra_backfill_plan(end, {str(day): {} for day in target}, target) == []
     with pytest.raises(ArchiveError, match="up to 30"):
         archive.backfill_dates("2026-10-22:2026-11-21", end)
+
+
+@pytest.mark.parametrize(("live_dau", "expected"), [(973, "pass"), (974, "fail")])
+def test_reconciliation_excludes_partial_cache_day_and_checks_missing_complete_days(live_dau, expected):
+    days = [date(2026, 12, 11) + timedelta(days=offset) for offset in range(7)]
+    trend = [{"date": str(day), "dau": 973, "task_volume": 388,
+              "task_success_rate_percent": 53.0} for day in days]
+    cache = trend[:5] + [{**trend[5], "dau": 401, "task_volume": 13,
+                          "task_success_rate_percent": 61.5}]
+
+    class LegacyConnection:
+        def execute(self, sql, parameters=None):
+            if "private.usage_dashboard_cache" in sql:
+                return SimpleNamespace(fetchone=lambda: (datetime(2026, 12, 16, 4, tzinfo=timezone.utc),
+                                                            json.dumps(cache)))
+            return SimpleNamespace(fetchall=lambda: [(day, live_dau, 388, 53.0) for day in parameters[0]])
+
+    report = compare_legacy(LegacyConnection(), {"legacy_activity_trend": trend}, Budget())
+    assert report["status"] == expected
+    assert report["cache_complete_through"] == "2026-12-15"
+    assert report["cached_days_compared"] == 5
+    assert report["live_days_compared"] == 2
+    assert report["days_compared"] == 7
+    assert len(report["differences"]) == (0 if expected == "pass" else 2)
 
 
 def test_90_day_snapshot_requires_all_sources_and_unpruned_detail():

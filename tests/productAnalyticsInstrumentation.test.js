@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
+import { isDeepSeekV4Model } from "../utils/providerAdapter.js";
 
 const background = readFileSync(new URL("../background.js", import.meta.url), "utf8");
 const content = readFileSync(new URL("../content.js", import.meta.url), "utf8");
@@ -89,8 +90,10 @@ describe("product analytics instrumentation", () => {
 
   it("turns off DeepSeek V4 thinking only for a length-truncated reasoning retry", () => {
     expect(background).toContain("function shouldDisableDeepSeekV4ThinkingForRetry");
-    expect(background).toContain('return /(?:^|\\/)deepseek-v4(?:[.-]|$)/i.test(String(model || "").trim())');
-    expect(background).toContain("if (!isDeepSeekV4ModelName(settings?.model)) return false");
+    expect(isDeepSeekV4Model("deepseek-flash")).toBe(true);
+    expect(isDeepSeekV4Model("deepseek-ai/DeepSeek-V4.1-Flash-1017")).toBe(true);
+    expect(isDeepSeekV4Model("deepseek-chat")).toBe(false);
+    expect(background).toContain("if (!isDeepSeekV4Model(settings?.model)) return false");
     expect(background).toContain("if (!isOutputLengthFinishReason({ finishReason: diagnostics.finishReason })) return false");
     expect(background).toContain("if (!(diagnostics.reasoningChars > 0)) return false");
     expect(background).toContain("return { ...settings, deepSeekV4ThinkingDisabled: true }");

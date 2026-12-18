@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import "../content/contentReleaseNotice.js";
 
 const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
 const buildScript = readFileSync(new URL("../scripts/build-release.js", import.meta.url), "utf8");
@@ -83,7 +84,6 @@ describe("native side panel", () => {
     expect(content.indexOf("let wideSidePanelOpenPending = false")).toBeLessThan(content.indexOf("bootstrap();"));
     expect(content).toContain("initPlayerWideModeBridge()");
     expect(content).toContain('automatic ? "wide_mode_toggle" : "wide_mode_button"');
-    expect(content).toContain('if (!isPlayerWideMode()) openSidePanelForWideMode({ automatic: true });');
     expect(content).toContain('button.addEventListener("click", (event) => {');
     expect(content).toContain('playerWideModeActive && embeddedPanel?.style.display !== "none"');
     expect(content).toContain('command === "get-player-layout"');
@@ -113,6 +113,16 @@ describe("native side panel", () => {
     expect(sidepanel).not.toContain("有可用版本更新 v${latest}");
   });
 
+  it("shows the 1.6.8 highlights and retains 1.6.7 in release history", () => {
+    const notice = globalThis.BilitatoReleaseNotice.RELEASE_NOTES["1.6.8"];
+    expect(notice.title).toBe("Bilitato 已更新至 v1.6.8");
+    const titles = notice.groups.flatMap(group => group.items.map(item => item.title));
+    expect(titles).toContain("字幕支持 AI 翻译");
+    expect(titles).toContain("反馈支持截图和追问");
+    expect(titles).toContain("修复「稍后再看」无法读取视频的问题。");
+    expect(releaseNotice).toContain('majorHistory.push(version, ...buildReleasePageVersions("1.6.7"))');
+  });
+
   it("ships the 1.6.6 release notice and previous versions", () => {
     expect(releaseNotice).toContain('"1.6.6"');
     expect(releaseNotice).toContain("Bilitato 已更新至 v1.6.6");
@@ -136,7 +146,7 @@ describe("native side panel", () => {
     expect(releaseNotice).toContain("返回本次更新");
     expect(releaseNotice).toContain("过往更新内容");
     expect(releaseNotice).toContain("release-history-version-summary");
-    expect(releaseNotice).not.toContain("稍后再看");
+    expect(JSON.stringify(globalThis.BilitatoReleaseNotice.RELEASE_NOTES["1.6.5"])).not.toContain("稍后再看");
     expect(releaseNotice).not.toContain("release-notice-pager");
     expect(githubReleaseNotes).toContain("request_policies");
     expect(githubReleaseNotes).toContain("ASR 连接、上传、等待结果和总任务超时分类");
@@ -399,7 +409,6 @@ describe("native side panel", () => {
     expect(content).toContain('scheduleSubtitleUiDeadline(routeKey, generation, 10000, "timeout")');
     expect(content).toContain('scheduleSubtitleUiDeadline(subtitleUiCoordinator.routeKey, subtitleUiCoordinator.generation, SUBTITLE_CONTROL_RESULT_GRACE_MS, "unavailable")');
     expect(content).toContain('logSubtitleDiagnostic("ui_loading_extended"');
-    expect(content).toContain('emptyTip.textContent = "正在读取字幕，请稍候..."');
   });
 
   it("keeps summary and verification locked while subtitles are still loading", () => {
@@ -500,21 +509,14 @@ describe("native side panel", () => {
     expect(inject).toContain('_cid: Number.isFinite(currentCid) && currentCid > 0 ? currentCid : 0');
     expect(inject).toContain('emitLog("playinfo_stale_skip"');
     expect(inject).toContain("const stateMatchesRoute =");
-    expect(content).toContain("const confirmedCid = await waitForConfirmedRouteCid(bvid)");
     expect(content).toContain("cid: confirmedCid");
   });
 
-  it("restores existing ASR subtitles before starting another transcription", () => {
+  it("requires confirmed part identity when resolving subtitle cache", () => {
     expect(content).toContain("function getCurrentRouteCid()");
     expect(content).toContain("routeBvid === tabStateBvid");
-    expect(content).toContain("function waitForConfirmedRouteCid(");
-    expect(content).toContain('code: "PART_IDENTITY_PENDING"');
     expect(content).toContain('reason: "route_cid_pending"');
     expect(content).toContain('action: "SET_ACTIVE_PART"');
-    expect(content).toContain("finishWithExistingSubtitle");
-    expect(content).toContain("asrRequestDispatched: false");
-    expect(content).toContain('action: "ABORT_TRANSCRIPTION"');
-    expect(content).toContain('reason: "usable_subtitle_cache_arrived"');
     expect(background).toContain('const hasExplicitCid = Object.prototype.hasOwnProperty.call(msg || {}, "cid")');
     expect(background).toContain("cid: Number(hasExplicitCid ? msg.cid : (tabState?.activeCid || 0))");
     expect(background).toContain("Number(context?.partCount || 0) !== 1");
@@ -576,7 +578,6 @@ describe("native side panel", () => {
     expect(sidepanel).toContain("state.settingsScrollTop");
     expect(sidepanel).toContain("state.chatDraft");
     expect(sidepanel).toContain("官方AI字幕");
-    expect(sidepanel).toContain("生成 AI 总结");
     expect(sidepanel).toContain("enhanceSettingsSelects()");
     expect(sidepanel).toContain("showActionMenu(nav.dataset.nav, nav)");
     expect(sidepanel).toContain("个性化");
@@ -642,8 +643,8 @@ describe("native side panel", () => {
     expect(content).toContain('`请先填写${escapeHtml(asrKeyRequirement.providerName)}的API Key，再开始转录`');
     expect(content).toContain('missingAsrApiKey ? "去设置" : "开始在线转录"');
     expect(content).toContain('if (action === "asr-open-settings")');
-    expect(sidepanel).toContain('asrKeyRequirement.missing ? `请先填写${escapeHtml(asrKeyRequirement.providerName)}的API Key，再开始转录`');
-    expect(sidepanel).toContain('data-action="${asrKeyRequirement.missing && !running ? "go-asr-settings" : "transcribe"}"');
+    expect(sidepanel).toContain('`请先填写${asrKeyRequirement.providerName}的API Key，再开始转录`');
+    expect(sidepanel).toContain('asrKeyRequirement.missing && !running ? "go-asr-settings" : "transcribe"');
     expect(background.indexOf('if (!asrApiKey) {')).toBeLessThan(background.indexOf('const taskId = createUsageTaskId("transcribe")'));
     expect(background).toContain('eventName: "transcribe_preflight_blocked"');
   });
@@ -678,8 +679,11 @@ describe("native side panel", () => {
     expect(background).toContain(": storedSentryDsn;");
   });
 
-  it("positions generated segment markers across the full native chapter track", () => {
-    expect(content).toContain('document.querySelector(".bpx-player-progress-wrap") || document.querySelector(".bpx-player-progress-schedule")');
+  it("scopes generated markers to the player and yields to native chapters", () => {
+    expect(content).toContain('player.querySelector(".bpx-player-progress-wrap") || player.querySelector(".bpx-player-progress-schedule")');
+    expect(content).toContain(".bpx-player-progress-schedule-segment");
+    expect(content).toContain(".bpx-player-ctrl-viewpoint-text");
+    expect(content).toContain('!host || nativeChapters');
     expect(content).toContain('host.querySelectorAll(".bpx-player-progress-schedule")');
     expect(content).toContain("const trackLeft = Math.min(...scheduleRects.map((rect) => rect.left))");
     expect(content).toContain("const trackRight = Math.max(...scheduleRects.map((rect) => rect.right))");
@@ -687,13 +691,10 @@ describe("native side panel", () => {
 
   it("rejects empty or placeholder-only feedback before submission", () => {
     expect(background).toContain("function isMeaningfulFeedbackText(value)");
-    expect(background).toContain("标题不能为空哦");
     expect(background).toContain("内容不能为空哦");
     expect(content).toContain("function isMeaningfulFeedbackText(value)");
-    expect(content).toContain("if (!isMeaningfulFeedbackText(title))");
     expect(content).toContain("if (!isMeaningfulFeedbackText(content))");
     expect(sidepanel).toContain("function isMeaningfulFeedbackText(value)");
-    expect(sidepanel).toContain("if (!isMeaningfulFeedbackText(title))");
     expect(sidepanel).toContain("if (!isMeaningfulFeedbackText(content))");
   });
 

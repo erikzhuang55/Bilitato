@@ -24,6 +24,10 @@ const state = {
     providers: {},
     settingsUiOptions: { providerModels: {}, freeQuotaProviders: [] },
     subtitleOptions: [],
+    translationKey: "",
+    translationStatus: "",
+    failedLanguage: "",
+    translatedRows: null,
     activeSubtitleId: "",
     feedback: null,
     streams: null,
@@ -43,7 +47,7 @@ const state = {
     chatPort: null,
     chatGuideHidden: false,
     settingsSaveTimer: null,
-    feedbackDraft: { type: "bug", title: "", content: "", includeLogs: true },
+    feedbackDraft: { type: "bug", content: "", includeLogs: true },
     cloudCachePrefs: { all: false, current: false },
     releaseChecked: false,
     versionState: null,
@@ -63,6 +67,7 @@ const state = {
 };
 
 const app = document.getElementById("app");
+const feedbackThreadUi = globalThis.BilitatoFeedbackThread.connect(app, runtimeMessage);
 let stateRefreshId = 0;
 
 function escapeHtml(value) {
@@ -85,6 +90,7 @@ function formatTime(value) {
 }
 
 function getRows() {
+    if (state.translatedRows?.length) return state.translatedRows;
     const raw = Array.isArray(state.cache?.rawSubtitle) ? state.cache.rawSubtitle : [];
     return raw.length ? raw : (Array.isArray(state.cache?.processedSubtitle) ? state.cache.processedSubtitle : []);
 }
@@ -377,6 +383,10 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
             state.chatDraft = "";
             state.chatGuideHidden = false;
             state.subtitleOptions = [];
+            state.translationKey = "";
+            state.translatedRows = null;
+            state.translationStatus = "";
+            state.failedLanguage = "";
             state.activeSubtitleId = "";
             state.summaryStreamDraft = null;
         }
@@ -401,10 +411,21 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
         state.providers = result.providers || {};
         const settingsUiOptions = await contentAction("get-settings-ui-options").catch(() => state.settingsUiOptions);
         if (refreshId !== stateRefreshId) return;
-        const subtitleOptionState = await contentAction("get-subtitle-options").catch(() => null);
+        const subtitleOptionState = await contentAction("get-subtitle-options", { translationKey: state.translationKey }).catch(() => null);
         if (refreshId !== stateRefreshId) return;
         state.settingsUiOptions = settingsUiOptions;
         state.subtitleOptions = Array.isArray(subtitleOptionState?.options) ? subtitleOptionState.options : [];
+        const translationKey = subtitleOptionState?.translationKey || "";
+        if (translationKey !== state.translationKey) {
+            state.translatedRows = subtitleOptionState?.translatedRows || null;
+            state.translationKey = translationKey;
+        }
+        state.translationStatus = subtitleOptionState?.translationStatus || "";
+        state.failedLanguage = subtitleOptionState?.failedLanguage || "";
+        state.asrIdentityChecking = subtitleOptionState?.asrIdentityChecking === true;
+        state.subtitleRetryAvailable = subtitleOptionState?.subtitleRetryAvailable === true;
+        state.readingSubtitleAfterSwitch = subtitleOptionState?.readingSubtitleAfterSwitch === true;
+        state.asrIdentityError = subtitleOptionState?.asrIdentityError || null;
         state.activeSubtitleId = String(subtitleOptionState?.activeId || state.cache?.subtitleLanguage || "");
         state.feedback = result.feedback || null;
         state.error = "";
@@ -417,6 +438,13 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
             cloudCachePrefs: state.cloudCachePrefs,
             settingsUiOptions: state.settingsUiOptions,
             subtitleOptions: state.subtitleOptions,
+            translationKey: state.translationKey,
+            translationStatus: state.translationStatus,
+            failedLanguage: state.failedLanguage,
+            asrIdentityChecking: state.asrIdentityChecking,
+            subtitleRetryAvailable: state.subtitleRetryAvailable,
+            readingSubtitleAfterSwitch: state.readingSubtitleAfterSwitch,
+            asrIdentityError: state.asrIdentityError,
             activeSubtitleId: state.activeSubtitleId,
             feedback: state.feedback,
             error: state.error
@@ -665,15 +693,14 @@ function showSubtitleLanguageMenu(anchor) {
         const id = String(item?.id || item?.lan || item?.label || "").trim();
         const label = String(item?.label || item?.lanDoc || item?.lan || id || "字幕").trim();
         const active = id && id === String(state.activeSubtitleId || "");
-        return `<button class="copy-option-btn subtitle-language-option ${active ? "active" : ""}" data-action="switch-subtitle-language" data-language-id="${escapeHtml(id)}">${escapeHtml(label)}${active ? " · 当前" : ""}</button>`;
+        return `<button class="copy-option-btn subtitle-language-option ${active ? "active" : ""}" data-action="switch-subtitle-language" data-language-id="${escapeHtml(id)}">${escapeHtml(label)}${active ? " · 当前" : ""}${item.ai ? '<span class="subtitle-ai-tag" title="使用主模型翻译，会消耗模型额度">AI</span>' : ""}</button>`;
     }).join("");
     overlay.appendChild(menu);
     document.body.appendChild(overlay);
     const menuRect = menu.getBoundingClientRect();
     const viewportPadding = 8;
     if (menuRect.bottom > window.innerHeight - viewportPadding) {
-        menu.style.top = "auto";
-        menu.style.bottom = `${Math.max(viewportPadding, window.innerHeight - rect.top + 5)}px`;
+        menu.style.top = `${Math.max(viewportPadding, window.innerHeight - menu.offsetHeight - viewportPadding)}px`;
     }
     if (menuRect.right > window.innerWidth - viewportPadding) {
         menu.style.left = `${Math.max(52, window.innerWidth - menuRect.width - viewportPadding)}px`;
@@ -683,20 +710,29 @@ function showSubtitleLanguageMenu(anchor) {
         const action = event.target.closest("[data-action='switch-subtitle-language']");
         if (!action) return;
         closeActionMenu();
+        await switchSubtitleLanguage(action.dataset.languageId);
+    });
+    state.actionMenu = "subtitle-language";
+}
+
+async function switchSubtitleLanguage(languageId) {
+    const translating = languageId.startsWith("translate:");
+    if (!translating) {
         state.busy = "切换字幕";
         render();
-        try {
-            await contentAction("switch-subtitle-language", { languageId: action.dataset.languageId });
-            await refreshState({ hydrate: true });
-            showToast("已切换字幕语言");
-        } catch (error) {
-            showToast(error?.message || "切换字幕失败");
-        } finally {
+    }
+    try {
+        const result = await contentAction("switch-subtitle-language", { languageId });
+        await refreshState({ hydrate: true });
+        if (result.switched !== false) showToast("已切换字幕语言");
+    } catch (error) {
+        showToast(error?.message || "切换字幕失败");
+    } finally {
+        if (!translating) {
             state.busy = "";
             render();
         }
-    });
-    state.actionMenu = "subtitle-language";
+    }
 }
 
 function showActionMenu(kind, anchor) {
@@ -881,10 +917,26 @@ function renderCC() {
     const source = String(state.cache?.subtitleSource || state.tabState?.subtitleSource || "");
     const subtitleCacheSource = String(state.cache?.subtitleCacheSource || "").toLowerCase();
     const isAsrSubtitle = ["groq", "whisper", "siliconflow", "funasr", "mimo", "custom_asr"].includes(source.toLowerCase());
-    const sourceText = subtitleCacheSource === "cloud" ? "云端缓存" : (isAsrSubtitle ? "ASR转录生成" : "官方AI字幕");
-    const running = Number(state.tabState?.transcriptionProgress || 0) > 0;
+    const checking = state.asrIdentityChecking;
+    const sourceText = checking ? "正在重新识别当前视频…" : state.readingSubtitleAfterSwitch ? "已切换视频，正在读取当前字幕…"
+        : (state.translationStatus || (subtitleCacheSource === "cloud" ? "云端缓存" : (isAsrSubtitle ? "ASR转录生成" : "官方AI字幕")));
+    const progress = Number(state.tabState?.transcriptionProgress || 0);
+    const running = checking || (progress > 0 && progress < 100);
+    const identityNotice = !running && state.asrIdentityError
+        ? globalThis.BilitatoContentErrorMessages?.renderErrorPanel(state.asrIdentityError, "transcribe") || ""
+        : "";
     const asrKeyRequirement = getAsrApiKeyRequirement(state.settings || {});
+    const retrySubtitle = !running && state.subtitleRetryAvailable;
+    const action = retrySubtitle ? "retry-subtitle-load" : asrKeyRequirement.missing && !running ? "go-asr-settings" : "transcribe";
+    const statusText = checking || state.readingSubtitleAfterSwitch ? sourceText : running ? "正在转录音轨..."
+        : retrySubtitle ? "字幕加载失败，可以重新读取。" : asrKeyRequirement.missing
+            ? `请先填写${asrKeyRequirement.providerName}的API Key，再开始转录` : "未检测到字幕，可开启在线转录";
+    const actionText = checking ? "正在重新识别当前视频…" : running ? `转录中 ${progress}%`
+        : retrySubtitle ? "重新读取字幕" : asrKeyRequirement.missing ? "去设置" : "开始在线转录";
     const canSwitchOfficialSubtitle = rows.length > 0 && !isAsrSubtitle && !running;
+    const retryTranslation = canSwitchOfficialSubtitle && state.failedLanguage
+        ? `<button class="panel-icon-btn" data-action="retry-translation" data-tooltip="重试翻译" data-tooltip-placement="bottom" aria-label="重试翻译"><img src="assets/ui/default/refresh.png" alt=""></button>`
+        : "";
     const languageButton = canSwitchOfficialSubtitle
         ? `<button class="panel-icon-btn cc-language-btn" data-action="subtitle-language-menu" data-tooltip="切换字幕语言" data-tooltip-placement="bottom" aria-label="切换字幕语言"><img class="icon-default" src="assets/ui/default/language.png" alt=""><img class="icon-active" src="assets/ui/active/language.png" alt=""></button>`
         : "";
@@ -909,13 +961,14 @@ function renderCC() {
                     </div>
                     <div class="cc-header-right">
                         <div class="cc-transcribe-status">${escapeHtml(sourceText)}</div>
-                        <div class="cc-transcribe-actions">${languageButton}</div>
+                        <div class="cc-transcribe-actions">${retryTranslation}${languageButton}</div>
                     </div>
                 </div>
             </div>
+            ${identityNotice}
             ${rows.length
                 ? `<div class="cc-viewport"><div class="cc-list">${list || `<div class="empty">没有匹配结果</div>`}</div><button class="follow-fab direction-down" data-action="follow-now" aria-label="回到当前" style="display:none;"><img class="follow-fab-icon" src="assets/ui/default/up.png" alt=""></button></div>`
-                : `<div class="subtitle-empty-container"><div class="action-container"><p class="action-tip">${running ? "正在转录音轨..." : (asrKeyRequirement.missing ? `请先填写${escapeHtml(asrKeyRequirement.providerName)}的API Key，再开始转录` : "未检测到字幕，可开启在线转录")}</p><button class="action-btn" data-action="${asrKeyRequirement.missing && !running ? "go-asr-settings" : "transcribe"}" ${running ? "disabled" : ""}>${running ? `转录中 ${Number(state.tabState?.transcriptionProgress || 0)}%` : (asrKeyRequirement.missing ? "去设置" : "开始在线转录")}</button></div></div>`}
+                : identityNotice ? "" : `<div class="subtitle-empty-container"><div class="action-container"><p class="action-tip">${escapeHtml(statusText)}</p><button class="action-btn" data-action="${action}" ${running || state.readingSubtitleAfterSwitch ? "disabled" : ""}>${actionText}</button></div></div>`}
         </section>
     </section>`;
 }
@@ -964,8 +1017,9 @@ function renderSummary() {
     const summaryHtml = globalThis.MarkdownRenderer?.render(summary) || escapeHtml(summary);
     const loading = taskStatus("summary") === "processing" || taskStatus("segments") === "processing";
     const hasContent = !!summary || segments.length > 0;
-    const errorHtml = taskErrorHtml("summary", "run-summary") || taskErrorHtml("segments", "run-summary");
-    const modeNotice = !state.settings?.summaryModeNoticeSeen ? `<div class="summary-mode-notice"><div class="summary-mode-notice-text"><strong>当前为「${state.settings?.prefMode === "efficiency" ? "省流模式" : "高速模式"}」</strong><span>${state.settings?.prefMode === "efficiency" ? "本次会消耗 1 次模型调用，同时生成总结和分段。" : "会同时生成总结和分段，速度更快，但每次会消耗 2 次模型调用次数。"}</span></div><button class="summary-mode-notice-btn" data-action="dismiss-summary-mode">知道了</button></div>` : "";
+    const errorHtml = taskErrorHtml("summary", "run-summary") || taskErrorHtml("segments", "run-segments");
+    const renderGeneration = globalThis.BilitatoContentSettings.renderSummaryGenerationControl;
+    const modeNotice = !state.settings?.summaryModeNoticeSeen && state.summaryGenerationMode !== "summary" ? `<div class="summary-mode-notice"><div class="summary-mode-notice-text"><strong>当前为「${state.settings?.prefMode === "efficiency" ? "省流模式" : "高速模式"}」</strong><span>${state.settings?.prefMode === "efficiency" ? "本次会消耗 1 次模型调用，同时生成总结和分段。" : "会同时生成总结和分段，速度更快，但每次会消耗 2 次模型调用次数。"}</span></div><button class="summary-mode-notice-btn" data-action="dismiss-summary-mode">知道了</button></div>` : "";
     if (!String(state.settings?.apiKey || "").trim() && !summary && !segments.length) {
         return `<section class="page summary-page">${noApiKeyHtml()}</section>`;
     }
@@ -974,7 +1028,7 @@ function renderSummary() {
             <h2>总结 ${cacheTagHtml(["summary", "segments"])}</h2>
             <div class="summary-header-actions">
                 ${summary ? `<button class="panel-icon-btn" data-action="copy-summary" data-tooltip="复制" data-tooltip-placement="bottom" aria-label="复制"><img src="assets/ui/default/copy2.png" alt=""></button>` : ""}
-                ${hasContent ? `<button class="panel-icon-btn ${loading ? "is-loading" : ""}" data-action="run-summary" data-tooltip="${loading ? "正在生成" : "重新生成"}" data-tooltip-placement="bottom" aria-label="重新生成" ${loading || state.busy ? "disabled" : ""}><img src="assets/ui/default/refresh.png" alt=""></button>` : ""}
+                ${hasContent ? `<button type="button" class="panel-icon-btn" data-action="run-summary" data-tooltip="${loading || state.busy ? "生成中…" : "重新生成"}" data-tooltip-placement="bottom" aria-label="重新生成" ${loading || state.busy ? "disabled" : ""}><img src="assets/ui/default/refresh.png" alt=""></button>` : ""}
             </div>
         </div>
         ${modeNotice}
@@ -991,7 +1045,7 @@ function renderSummary() {
                     <div class="segments-body"><div class="segment-list">${segmentHtml || (taskStatus("segments") === "processing" ? skeletonHtml(5) : `<div class="empty-text">尚未生成分段</div>`)}</div></div>
                 </div>
             </div>
-        ` : (errorHtml ? "" : `<div class="page-body subtitle-empty-container"><div class="action-container"><p class="action-tip">去除噪音，抓住重点。</p><button class="action-btn" data-action="run-summary">生成 AI 总结</button></div></div>`)}
+        ` : (errorHtml ? "" : `<div class="page-body subtitle-empty-container"><div class="action-container"><p class="action-tip">去除噪音，抓住重点。</p>${renderGeneration(state.summaryGenerationMode, { disabled: !!state.busy })}</div></div>`)}
         ${metricsHtml()}
     </section>`;
 }
@@ -1033,12 +1087,14 @@ function renderChat() {
             ${guide}
             <div class="chat-display-area">${rows}</div>
             <div class="chat-footer">
-                <label class="chat-reasoning-control">推理
-                    <select id="chat-reasoning-effort" aria-label="聊天推理强度">${chatReasoningOptionsHtml(state.settings?.chatReasoningEffort)}</select>
-                </label>
                 <div class="chat-input-wrap">
                     <textarea id="chat-input" placeholder="有咩想问的？">${escapeHtml(state.chatDraft)}</textarea>
-                    <button class="chat-send-btn ${state.chatStreaming ? "stopping" : ""}" data-action="${state.chatStreaming ? "stop-chat" : "send-chat"}" aria-label="${state.chatStreaming ? "停止" : "发送"}">${state.chatStreaming ? "■" : "↑"}</button>
+                    <div class="chat-input-actions">
+                        <label class="chat-reasoning-control">推理
+                            <select id="chat-reasoning-effort" aria-label="聊天推理强度">${chatReasoningOptionsHtml(state.settings?.chatReasoningEffort)}</select>
+                        </label>
+                        <button class="chat-send-btn ${state.chatStreaming ? "stopping" : ""}" data-action="${state.chatStreaming ? "stop-chat" : "send-chat"}" aria-label="${state.chatStreaming ? "停止" : "发送"}">${state.chatStreaming ? "■" : "↑"}</button>
+                    </div>
                 </div>
             </div>
         </section>
@@ -1120,7 +1176,7 @@ function renderReal() {
 function renderSettings() {
     const settings = state.settings || {};
     const promptSettings = settings.promptSettings || {};
-    const customPrompts = promptSettings.custom || {};
+    const customPrompts = { ...promptSettings.custom, ...state.promptDraft };
     const providerOptions = Object.entries(state.providers || {}).map(([key, item]) =>
         `<option value="${escapeHtml(key)}" ${settings.provider === key ? "selected" : ""}>${escapeHtml(item?.name || key)}</option>`
     ).join("");
@@ -1135,6 +1191,7 @@ function renderSettings() {
             <div class="feedback-item-meta">${feedbackTypeLabel(row?.type)}</div>
             <div class="feedback-item-content">${escapeHtml(row?.content || "")}</div>
             ${row?.reply ? `<div class="feedback-reply">${escapeHtml(row.reply)}</div>` : ""}
+            <button type="button" class="feedback-thread-link" data-feedback-thread="${escapeHtml(row.id)}">查看对话</button>
         </div>`).join("");
     const provider = state.providers?.[settings.provider] || {};
     const rawProviderModels = state.settingsUiOptions.providerModels?.[settings.provider] || [];
@@ -1189,8 +1246,9 @@ function renderSettings() {
     return `<section class="page settings-page-shell">
         <div class="page-header"><h2>设置（自动保存）</h2><span id="settings-save-status" class="settings-save-status"></span></div>
         ${statusHtml()}
+        ${globalThis.BilitatoContentSettings.renderSettingsNavigation()}
         <div class="settings-scroll-body"><div class="settings-grid">
-            <div class="settings-group">
+            <div class="settings-group" data-settings-section="model" tabindex="-1">
                 <div class="settings-group-title-row"><div class="settings-group-title">主模型配置</div><div class="settings-title-actions"><button type="button" class="panel-btn ghost settings-guide-btn" data-action="open-setup-guide">查看引导</button><button type="button" class="panel-btn ghost settings-guide-btn${state.announcementsUnread ? " has-unread-announcement" : ""}" data-action="open-announcements">查看公告${renderAnnouncementUnreadDot()}</button></div></div>
                 <div class="field"><label>Provider ${providerNote ? `<span id="setting-provider-tag" class="provider-tag">${escapeHtml(providerNote)}</span>` : `<span id="setting-provider-tag" class="provider-tag settings-hidden"></span>`}</label><div class="settings-provider-row settings-main-provider-row"><select id="setting-provider">${providerOptions}</select><button id="setting-provider-register" type="button" class="panel-btn ghost" data-action="open-register" data-url="${escapeHtml(provider?.regUrl || "")}" ${provider?.regUrl ? "" : "disabled"}>注册</button><button id="setting-modelscope-quota" type="button" class="panel-btn ghost ${settings.provider === "modelscope" ? "" : "settings-hidden"}" data-action="open-external-url" data-url="https://modelscope.cn/my/settings/account" data-tooltip="目前 ModelScope 每日 200 次免费调用额度需要每日登录官网刷新，点击后将跳转官网刷新调用额度。">刷新额度</button></div></div>
                 <div class="field"><label>API Key</label>${secretField("setting-api-key", settings.apiKey, settings.provider === "mimo" ? "示例：sk-xxxxx / tp-xxxxx" : "示例：sk-xxxxx")}</div>
@@ -1203,7 +1261,7 @@ function renderSettings() {
                 <span data-mimo-region-slot="main" hidden></span>
             </div>
             <div class="settings-group">
-                <div class="settings-group-title" id="setting-asr-section">ASR 音频识别</div>
+                <div class="settings-group-title" id="setting-asr-section" data-settings-section="asr" tabindex="-1">ASR 音频识别</div>
                 <div class="field"><label>Provider</label><div class="settings-provider-row"><select id="setting-asr-provider"><option value="groq" ${asrProvider === "groq" ? "selected" : ""}>Groq</option><option value="siliconflow" ${asrProvider === "siliconflow" ? "selected" : ""}>硅基流动</option><option value="mimo" ${asrProvider === "mimo" ? "selected" : ""}>小米 MiMo</option></select><button id="setting-asr-register" type="button" class="panel-btn ghost" data-action="open-register" data-url="${asrRegisterUrl}" ${asrRegisterUrl ? "" : "disabled"}>注册</button></div></div>
                 <div id="setting-asr-groq-fields" class="${asrProvider === "groq" ? "" : "settings-hidden"}">
                     <div class="field"><label>Base URL</label><div class="settings-asr-base-url-row"><input id="setting-groq-base-url" data-manual-save="true" value="${escapeHtml(settings.groqBaseUrl || DEFAULT_GROQ_ASR_BASE_URL)}" readonly><button type="button" class="panel-btn ghost" data-action="edit-groq-base-url">修改</button><button type="button" class="panel-btn ghost" data-action="reset-groq-base-url">重置</button></div></div>
@@ -1224,21 +1282,28 @@ function renderSettings() {
                 </div>
             </div>
             <div class="settings-group">
-                <div class="settings-group-title">调用与显示</div>
+                <div class="settings-group-title" data-settings-section="display" tabindex="-1">调用与显示</div>
                 <div class="field"><label class="settings-feature-label">插件显示${settings.pluginDisplayFeatureSeen === false ? '<span class="settings-feature-dot plugin-display-feature-dot" aria-label="新增功能"></span>' : ""}</label><select id="setting-plugin-display-mode"><option value="expanded" ${settings.pluginDisplayMode !== "collapsed" ? "selected" : ""}>默认展开</option><option value="collapsed" ${settings.pluginDisplayMode === "collapsed" ? "selected" : ""}>默认缩起</option></select></div>
+                <div class="field">
+                    <label for="setting-auto-open-wide-side-panel">宽屏时自动打开侧边栏</label>
+                    <select id="setting-auto-open-wide-side-panel">
+                        <option value="true" ${settings.autoOpenSidePanelInWideMode !== false ? "selected" : ""}>面板展开时自动打开</option>
+                        <option value="false" ${settings.autoOpenSidePanelInWideMode === false ? "selected" : ""}>关闭自动打开</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <div class="settings-label-with-info">
+                        <label for="setting-segment-title-mode">分段标题显示方式</label>
+                        <span class="settings-info-icon" tabindex="0" role="img" aria-label="有 B 站原生章节时，AI 分段仅在总结面板显示。" data-tooltip="有 B 站原生章节时，AI 分段仅在总结面板显示。">i</span>
+                    </div>
+                    <select id="setting-segment-title-mode">${globalThis.BilitatoContentSettings.renderSegmentTitleOptions(settings.segmentTitleMode)}</select>
+                </div>
                 <div class="field"><label>深/浅模式</label><select id="setting-theme-mode"><option value="system" ${settings.themeMode !== "light" && settings.themeMode !== "dark" ? "selected" : ""}>跟随系统</option><option value="light" ${settings.themeMode === "light" ? "selected" : ""}>浅色模式</option><option value="dark" ${settings.themeMode === "dark" ? "selected" : ""}>深色模式</option></select></div>
                 <div class="field"><label>默认页面</label><select id="setting-default-page">${["CC", "summary", "chat", "real"].map((key) => `<option value="${key}" ${settings.defaultOpenPage === key ? "selected" : ""}>${{CC:"字幕",summary:"总结",chat:"聊天",real:"验真"}[key]}</option>`).join("")}</select></div>
                 <div class="field"><label>调用模式</label><select id="setting-pref-mode"><option value="quality" ${settings.prefMode !== "efficiency" ? "selected" : ""}>高速模式</option><option value="efficiency" ${settings.prefMode === "efficiency" ? "selected" : ""}>省流模式</option></select></div>
-                <div class="field"><label>异常上报</label><select id="setting-sentry"><option value="true" ${settings.sentryEnabled ? "selected" : ""}>开启</option><option value="false" ${!settings.sentryEnabled ? "selected" : ""}>关闭</option></select></div>
-                <div class="settings-group-title">缓存管理</div>
-                <div class="settings-action-row"><button class="btn secondary" data-action="delete-current-cache">删除当前视频 AI 结果缓存</button><button class="btn secondary" data-action="delete-all-cache">删除所有视频 AI 结果缓存</button></div>
-                <div class="settings-check-grid">
-                    <label class="settings-check-row"><input id="setting-disable-cloud-current" type="checkbox" ${currentCloudDisabled} ${currentCloudDisabledAttr}><span>${escapeHtml(currentCloudLabel)}</span></label>
-                    <label class="settings-check-row"><input id="setting-disable-cloud-all" type="checkbox" ${allCloudDisabled}><span>所有视频不拉取云端缓存</span></label>
-                </div>
             </div>
             <div class="settings-group">
-                <div class="settings-group-title">个性化</div>
+                <div class="settings-group-title" data-settings-section="personal" tabindex="-1">个性化</div>
                 <div class="field"><label>模式</label><select id="setting-prompt-mode"><option value="guided" ${promptSettings.mode !== "custom" ? "selected" : ""}>简单模式</option><option value="custom" ${promptSettings.mode === "custom" ? "selected" : ""}>专业模式</option></select></div>
                 <div id="setting-prompt-guided-fields" class="${guidedVisible}">
                     <div class="field slider-group"><label>语言风格</label><div class="slider-labels"><span>轻松</span><span>平衡</span><span>专业</span></div><input id="setting-prompt-tone" type="range" min="0" max="2" step="1" value="${promptSettings.guided?.tone === "casual" ? 0 : promptSettings.guided?.tone === "professional" ? 2 : 1}"></div>
@@ -1252,6 +1317,14 @@ function renderSettings() {
                 <button type="button" class="panel-btn ghost settings-reset-btn" data-action="reset-prompts">恢复默认</button>
             </div>
             <div class="settings-group">
+                <div class="settings-group-title" data-settings-section="more" tabindex="-1">异常诊断</div>
+                <div class="field"><label>异常上报</label><select id="setting-sentry"><option value="true" ${settings.sentryEnabled ? "selected" : ""}>开启</option><option value="false" ${!settings.sentryEnabled ? "selected" : ""}>关闭</option></select></div>
+                <div class="settings-group-title">缓存管理</div>
+                <div class="settings-action-row"><button class="btn secondary" data-action="delete-current-cache">删除当前视频 AI 结果缓存</button><button class="btn secondary" data-action="delete-all-cache">删除所有视频 AI 结果缓存</button></div>
+                <div class="settings-check-grid">
+                    <label class="settings-check-row"><input id="setting-disable-cloud-current" type="checkbox" ${currentCloudDisabled} ${currentCloudDisabledAttr}><span>${escapeHtml(currentCloudLabel)}</span></label>
+                    <label class="settings-check-row"><input id="setting-disable-cloud-all" type="checkbox" ${allCloudDisabled}><span>所有视频不拉取云端缓存</span></label>
+                </div>
                 <div class="settings-group-title">帮助与反馈</div>
                 <div class="settings-action-row"><button class="btn secondary" data-action="open-help">帮助文档</button><button class="btn secondary" data-action="open-review">去好评</button></div>
                 <div class="feedback-card">
@@ -1262,8 +1335,10 @@ function renderSettings() {
                         <option value="suggestion" ${feedbackDraft.type === "suggestion" ? "selected" : ""}>功能建议</option>
                         <option value="question" ${feedbackDraft.type === "question" ? "selected" : ""}>使用咨询</option>
                     </select>
-                    <input id="feedback-title" type="text" maxlength="120" value="${escapeHtml(feedbackDraft.title)}" placeholder="一句话说说遇到了什么问题～">
-                    <textarea id="feedback-content" maxlength="3000" placeholder="告诉我你具体遇到了什么问题">${escapeHtml(feedbackDraft.content)}</textarea>
+                    <label class="feedback-description-label" for="feedback-content">问题描述</label>
+                    <textarea id="feedback-content" maxlength="3000" placeholder="你遇到了什么问题？可以贴一张截图。">${escapeHtml(feedbackDraft.content)}</textarea>
+                    <div data-feedback-new-picker>${feedbackThreadUi.markup()}</div>
+                    <div class="feedback-thread-status" data-feedback-image-status role="status"></div>
                     <label class="feedback-check"><input id="feedback-include-logs" type="checkbox" ${feedbackDraft.includeLogs ? "checked" : ""}><span>默认附带异常日志，便于定位问题</span></label>
                     <button class="feedback-submit-btn" data-action="submit-feedback">提交反馈</button>
                     <div class="feedback-list">${feedbackHtml || `<div class="feedback-empty">暂无反馈记录。</div>`}</div>
@@ -1319,6 +1394,10 @@ function renderExport() {
 }
 
 function render() {
+    if (state.tabId && state.activePage === "settings" && document.activeElement?.matches('textarea[id^="setting-prompt-"]')) {
+        state.renderSignature = "";
+        return;
+    }
     const settingsScrollTop = document.querySelector(".settings-scroll-body")?.scrollTop ?? state.settingsScrollTop;
     const chatListBefore = document.querySelector(".chat-display-area");
     const chatScrollTop = chatListBefore?.scrollTop || 0;
@@ -1348,7 +1427,10 @@ function render() {
         bindSubtitleFollow();
         bindSummaryResize();
         const scrollBody = document.querySelector(".settings-scroll-body");
-        if (scrollBody) scrollBody.scrollTop = settingsScrollTop;
+        if (scrollBody) {
+            globalThis.BilitatoContentSettings.bindSettingsNavigation(scrollBody);
+            scrollBody.scrollTop = settingsScrollTop;
+        }
         const chatList = document.querySelector(".chat-display-area");
         if (chatList) chatList.scrollTop = chatWasAtBottom ? chatList.scrollHeight : chatScrollTop;
         const summaryResult = document.querySelector(".summary-result-text");
@@ -1626,6 +1708,9 @@ function startChatStream(text) {
 }
 
 async function saveSettings({ silent = false, requestGroqPermission = false } = {}) {
+    const submittedPromptDraft = state.promptDraft;
+    const saveRevision = (state.settingsSaveRevision || 0) + 1;
+    state.settingsSaveRevision = saveRevision;
     const current = state.settings || {};
     const provider = document.getElementById("setting-provider")?.value || current.provider || "modelscope";
     const apiKey = document.getElementById("setting-api-key")?.value.trim() || "";
@@ -1676,6 +1761,8 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
         prefMode: document.getElementById("setting-pref-mode")?.value || "quality",
         defaultOpenPage: document.getElementById("setting-default-page")?.value || "CC",
         pluginDisplayMode: document.getElementById("setting-plugin-display-mode")?.value === "collapsed" ? "collapsed" : "expanded",
+        autoOpenSidePanelInWideMode: document.getElementById("setting-auto-open-wide-side-panel")?.value !== "false",
+        segmentTitleMode: document.getElementById("setting-segment-title-mode")?.value || "controls",
         sentryEnabled: document.getElementById("setting-sentry")?.value === "true",
         disableCloudCacheRead: document.getElementById("setting-disable-cloud-all")?.checked === true,
         promptSettings: {
@@ -1702,8 +1789,13 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
         });
         if (!permission?.granted) throw new Error("请点击 Base URL 旁的保存按钮并授权域名");
     }
-    const result = await runtimeMessage({ action: "SAVE_SETTINGS", settings: payload });
+    const result = await globalThis.BilitatoContentSettings.queueSettingsSave(() => {
+        if (state.settingsSaveRevision !== saveRevision) return null;
+        return runtimeMessage({ action: "SAVE_SETTINGS", settings: payload });
+    });
+    if (state.settingsSaveRevision !== saveRevision) return;
     state.settings = result.settings || payload;
+    if (state.promptDraft === submittedPromptDraft) state.promptDraft = null;
     state.renderSignature = "";
     applyThemeMode();
     if (state.activePage !== "settings") render();
@@ -1780,6 +1872,8 @@ async function handleAction(actionNode) {
         return;
     }
     if (action === "transcribe") return contentAction("transcribe");
+    if (action === "retry-subtitle-load") return contentAction("retry-subtitle-load");
+    if (action === "refresh-page" && state.tabId) return chrome.tabs.reload(state.tabId);
     if (action === "go-asr-settings") {
         state.activePage = "settings";
         render();
@@ -1790,7 +1884,16 @@ async function handleAction(actionNode) {
     }
     if (action === "retranscribe") return contentAction("retranscribe");
     if (action === "subtitle-language-menu") return showSubtitleLanguageMenu(actionNode);
-    if (action === "run-summary") return runTask(["summary", "segments"], "生成总结");
+    if (action === "retry-translation" && state.failedLanguage) return switchSubtitleLanguage("translate:" + state.failedLanguage);
+    if (action === "run-summary") {
+        const mode = actionNode.dataset.summaryMode || state.summaryGenerationMode;
+        if (actionNode.dataset.summaryMode && mode !== state.summaryGenerationMode) {
+            state.summaryGenerationMode = mode;
+            chrome.storage.local.set({ summaryGenerationMode: mode });
+        }
+        return runTask(mode === "summary" ? ["summary"] : ["summary", "segments"], "生成总结");
+    }
+    if (action === "run-segments") return runTask(["segments"], "生成分段");
     if (action === "go-summary") {
         state.activePage = "summary";
         runtimeMessage({ action: "CLEAR_TASK_ERRORS", tasks: ["summary", "segments"] }).catch(() => {});
@@ -1882,6 +1985,7 @@ async function handleAction(actionNode) {
             const input = document.getElementById(`setting-prompt-${key}`);
             if (input) input.value = defaults[key] || "";
         });
+        state.promptDraft = { ...defaults };
         scheduleSettingsSave();
         return;
     }
@@ -1982,26 +2086,35 @@ async function handleAction(actionNode) {
         return chrome.tabs.create({ url });
     }
     if (action === "submit-feedback") {
-        const title = document.getElementById("feedback-title")?.value.trim() || "";
+        if (feedbackThreadUi.busy() || state.feedbackSubmitting) return;
         const content = document.getElementById("feedback-content")?.value.trim() || "";
         const type = document.getElementById("feedback-type")?.value || "bug";
         const includeLogs = document.getElementById("feedback-include-logs")?.checked !== false;
-        if (!isMeaningfulFeedbackText(title)) throw new Error("标题不能为空哦");
         if (!isMeaningfulFeedbackText(content)) throw new Error("内容不能为空哦");
-        const logs = includeLogs ? (await runtimeMessage({ action: "GET_LOGS" })).logs || [] : [];
-        const result = await runtimeMessage({
-            action: "SUBMIT_FEEDBACK",
-            type,
-            title,
-            content,
-            bvid: getBvid(),
-            includeLogs,
-            logs
-        });
-        state.feedback = result.feedback || state.feedback;
-        state.feedbackDraft = { type: "bug", title: "", content: "", includeLogs: true };
-        render();
-        showToast("反馈提交成功");
+        const images = feedbackThreadUi.read();
+        state.feedbackSubmitting = true;
+        actionNode.disabled = true;
+        try {
+            const logs = includeLogs ? (await runtimeMessage({ action: "GET_LOGS" })).logs || [] : [];
+            const result = await runtimeMessage({
+                action: "SUBMIT_FEEDBACK",
+                type,
+                content,
+                bvid: getBvid(),
+                includeLogs,
+                logs,
+                images
+            });
+            state.feedback = result.feedback || state.feedback;
+            state.feedbackDraft = { type: "bug", content: "", includeLogs: true };
+            feedbackThreadUi.clear();
+            render();
+            if (result.feedback?.statusText) showToast(result.feedback.statusText);
+            else showToast("反馈提交成功");
+        } finally {
+            state.feedbackSubmitting = false;
+            actionNode.disabled = false;
+        }
     }
 }
 
@@ -2046,6 +2159,10 @@ async function updateCloudCacheReadPref(scope, disabled, options = {}) {
 
 app.addEventListener("click", async (event) => {
     hideUiTooltip();
+    if (!event.target.closest(".summary-generation-options")) {
+        const options = app.querySelector(".summary-generation-options[open]");
+        if (options) options.open = false;
+    }
     const nav = event.target.closest("[data-nav]");
     if (nav) {
         if (state.activePage === "settings" && nav.dataset.nav !== "settings" && state.settingsSaveTimer) {
@@ -2138,13 +2255,29 @@ app.addEventListener("input", (event) => {
         if (event.target.tagName === "TEXTAREA") {
             const count = event.target.parentElement?.querySelector(".prompt-char-count");
             if (count) count.textContent = `${event.target.value.length}/1000`;
+            const promptKey = event.target.id.slice("setting-prompt-".length);
+            state.promptDraft = { ...state.promptDraft, [promptKey]: event.target.value };
+            if (event.isComposing) return;
         }
         scheduleSettingsSave();
         return;
     }
-    if (event.target.id === "feedback-title" || event.target.id === "feedback-content") {
-        state.feedbackDraft[event.target.id === "feedback-title" ? "title" : "content"] = event.target.value;
+    if (event.target.id === "feedback-content") {
+        state.feedbackDraft.content = event.target.value;
     }
+});
+
+app.addEventListener("compositionstart", (event) => {
+    if (!event.target.matches('textarea[id^="setting-prompt-"]')) return;
+    clearTimeout(state.settingsSaveTimer);
+    state.settingsSaveTimer = null;
+});
+
+app.addEventListener("compositionend", (event) => {
+    if (!event.target.matches('textarea[id^="setting-prompt-"]')) return;
+    const promptKey = event.target.id.slice("setting-prompt-".length);
+    state.promptDraft = { ...state.promptDraft, [promptKey]: event.target.value };
+    scheduleSettingsSave();
 });
 
 function updateMimoRegionPlacement() {
@@ -2249,6 +2382,12 @@ app.addEventListener("scroll", (event) => {
 }, true);
 
 app.addEventListener("keydown", (event) => {
+    const options = event.target.closest(".summary-generation-options[open]");
+    if (event.key === "Escape" && options) {
+        options.open = false;
+        options.querySelector("summary").focus();
+        return;
+    }
     if (event.target.id !== "chat-input" || event.key !== "Enter" || event.isComposing || event.ctrlKey) return;
     event.preventDefault();
     const text = String(event.target.value || "").trim();
@@ -2256,6 +2395,10 @@ app.addEventListener("keydown", (event) => {
 });
 
 chrome.storage.onChanged.addListener((changes) => {
+    if (changes.summaryGenerationMode) {
+        state.summaryGenerationMode = changes.summaryGenerationMode.newValue || "combined";
+        if (state.activePage === "summary") render();
+    }
     const summaryDraftKeys = Object.keys(changes || {}).filter((key) => key.startsWith(SUMMARY_DRAFT_STORAGE_PREFIX));
     summaryDraftKeys.forEach((key) => {
         const draft = changes[key]?.newValue;
@@ -2311,7 +2454,10 @@ window.addEventListener("beforeunload", () => {
     restoreHiddenEmbedded();
 });
 
-refreshState({ hydrate: true, refreshFeedback: true });
+chrome.storage.local.get("summaryGenerationMode").then(({ summaryGenerationMode }) => {
+    state.summaryGenerationMode ??= summaryGenerationMode || "combined";
+    return refreshState({ hydrate: true, refreshFeedback: true });
+});
 setInterval(() => {
     const activeElement = document.activeElement;
     const isEditingSettings = state.activePage === "settings"

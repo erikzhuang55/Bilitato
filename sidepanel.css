@@ -1264,7 +1264,6 @@ button {
     align-items: center;
     justify-content: flex-end;
     gap: 5px;
-    margin: 0 2px 6px;
     color: #7d8694;
     font-size: 11px;
 }
@@ -1287,30 +1286,40 @@ button {
 }
 
 .chat-input-wrap {
-    position: relative;
+    border: 1px solid #e3e8ec;
+    border-radius: 8px;
+}
+
+.chat-input-wrap:focus-within {
+    outline: 1px solid #fb7299;
+    outline-offset: -1px;
+}
+
+.chat-input-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px 8px;
 }
 
 .chat-footer textarea {
+    display: block;
+    box-sizing: border-box;
     width: 100%;
-    min-height: 112px;
-    padding: 9px 46px 9px 10px;
-    border: 1px solid #e3e8ec;
-    border-radius: 8px;
+    min-height: 74px;
+    padding: 9px 10px 6px;
+    border: 0;
+    border-radius: 8px 8px 0 0;
+    background: transparent;
     font: inherit;
     font-size: 13px;
     resize: none;
     outline: none;
 }
 
-.chat-footer textarea:focus {
-    border-color: #fb7299;
-}
-
 .chat-send-btn {
-    position: absolute;
-    right: 8px;
-    top: auto;
-    bottom: 12px;
+    flex-shrink: 0;
     width: 30px;
     height: 30px;
     padding: 0;
@@ -1319,7 +1328,6 @@ button {
     background: #ff6699;
     color: #fff;
     font-size: 14px;
-    transform: none;
 }
 
 .cc-copy-btn.is-success,
@@ -1401,6 +1409,61 @@ button {
     color: #9499a0;
     font-size: 11px;
     text-align: right;
+}
+
+
+.settings-navigation {
+    display: flex;
+    flex: none;
+    gap: 4px;
+    overflow-x: auto;
+    padding: 4px 2px 8px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid #edf1f5;
+    scrollbar-width: thin;
+}
+
+.settings-navigation button {
+    flex: 1 0 auto;
+    padding: 6px 9px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: #616872;
+    font-size: 13px;
+    white-space: nowrap;
+}
+
+.settings-navigation button:hover {
+    background: #f5f6f7;
+}
+
+.settings-navigation button[aria-current] {
+    background: #fff0f5;
+    color: #c72963;
+    font-weight: 600;
+}
+
+.settings-navigation button:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
+}
+
+.ai-summary-plugin-box[data-theme="dark"] .settings-navigation {
+    border-color: #343941;
+}
+
+.ai-summary-plugin-box[data-theme="dark"] .settings-navigation button {
+    color: #c1c7d0;
+}
+
+.ai-summary-plugin-box[data-theme="dark"] .settings-navigation button:hover {
+    background: #30343d;
+}
+
+.ai-summary-plugin-box[data-theme="dark"] .settings-navigation button[aria-current] {
+    background: #432836;
+    color: #ffa5c3;
 }
 
 .settings-scroll-body {

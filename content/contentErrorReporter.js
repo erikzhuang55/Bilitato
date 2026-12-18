@@ -1,4 +1,8 @@
 (function () {
+    const GLOBAL_ERROR_SAMPLE_INTERVAL_MS = 60_000;
+    let lastUnattributedScriptErrorAt = null;
+    let lastPageColsLogAt = null;
+
     const IGNORED_ERROR_PATTERNS = [
         /api\s*key/i,
         /请先配置/i,
@@ -85,7 +89,11 @@
     function isKnownPageRuntimeNoise(error, context = {}) {
         const source = String(context?.source || "");
         if (!["content_window_error", "content_unhandled_rejection"].includes(source)) return false;
-        if (!/crossStroage\s+is\s+null|crossStroage.*getItem/i.test(String(error?.message || ""))) return false;
+        const message = String(error?.message || "");
+        if (message.trim() === "COLS: response timeout") {
+            return getRejectionStackOrigin(error?.stack) === "web_page";
+        }
+        if (!/crossStroage\s+is\s+null|crossStroage.*getItem/i.test(message)) return false;
         return !hasBilitatoFunctionalStack(error?.stack);
     }
 
@@ -209,22 +217,60 @@
         }
     }
 
+    function getScriptLocation(event) {
+        let scriptSource = "";
+        if (event.filename) {
+            try {
+                const url = new URL(event.filename);
+                if (["https:", "http:", "moz-extension:", "chrome-extension:"].includes(url.protocol)) {
+                    scriptSource = (url.protocol + "//" + url.host + url.pathname).slice(0, 300);
+                }
+            } catch (_) {
+                // Some browsers have no URL for global script errors.
+            }
+        }
+        return {
+            script_source: scriptSource || undefined,
+            script_line: Number(event.lineno || 0) || undefined,
+            script_column: Number(event.colno || 0) || undefined
+        };
+    }
+
     if (globalThis.window?.addEventListener) {
         window.addEventListener("error", (event) => {
-            reportContentError(event.error || event.message, {
+            const error = normalizeError(event.error || event.message);
+            const location = getScriptLocation(event);
+            if (error.message.trim() === "Script error." && !error.stack
+                && !(location.script_source && location.script_line)) {
+                const now = Date.now();
+                if (lastUnattributedScriptErrorAt !== null
+                    && now - lastUnattributedScriptErrorAt < GLOBAL_ERROR_SAMPLE_INTERVAL_MS) return;
+                lastUnattributedScriptErrorAt = now;
+            }
+            reportContentError(error, {
                 task: "global_error",
-                source: "content_window_error"
+                source: "content_window_error",
+                ...location
             });
         });
 
         window.addEventListener("unhandledrejection", (event) => {
             const reason = event.reason;
             const stack = String(reason?.stack || "");
+            const origin = getRejectionStackOrigin(stack);
+            if (origin === "web_page" && normalizeError(reason).message.trim() === "COLS: response timeout") {
+                const now = Date.now();
+                if (lastPageColsLogAt === null || now - lastPageColsLogAt >= GLOBAL_ERROR_SAMPLE_INTERVAL_MS) {
+                    lastPageColsLogAt = now;
+                    globalThis.console?.debug("[BiliTato] 页面脚本超时", "COLS: response timeout");
+                }
+                return;
+            }
             reportContentError(reason || "Unhandled rejection", {
                 task: "global_rejection",
                 source: "content_unhandled_rejection",
                 rejection_reason_type: reason == null ? "missing" : typeof reason,
-                rejection_stack_origin: getRejectionStackOrigin(stack)
+                rejection_stack_origin: origin
             });
         });
     }

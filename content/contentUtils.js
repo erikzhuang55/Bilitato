@@ -44,8 +44,12 @@
     }
 
     function getBvidFromUrl(url) {
-        const match = String(url).match(/\/video\/(BV[0-9A-Za-z]+)/i);
-        return match ? match[1] : "";
+        const raw = String(url || "");
+        const video = raw.match(/\/video\/(BV[0-9A-Za-z]+)/i);
+        if (video) return video[1];
+        const listQuery = raw.match(/^(?:https?:\/\/[^/?#]+)?\/list\/[^?#]*\?([^#]*)/i)?.[1];
+        const bvid = new URLSearchParams(listQuery).get("bvid") || "";
+        return /^BV[0-9A-Za-z]+$/i.test(bvid) ? bvid : "";
     }
 
     function normalizeBvidCase(value) {

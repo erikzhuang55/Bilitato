@@ -115,10 +115,129 @@
         return cues;
     }
 
+    function createPlaybackSubtitleOverlay(video, track, player) {
+        if (!player?.contains(video)) {
+            track.mode = "showing";
+            return null;
+        }
+        const document = player.ownerDocument;
+        const view = document.defaultView;
+        const controls = player.querySelector(".bpx-player-control-bottom, .bilibili-player-video-control, .bui-control-wrap");
+        const originalPosition = player.style.position;
+        const needsPosition = view.getComputedStyle(player).position === "static";
+        if (needsPosition) player.style.position = "relative";
+        const caption = document.createElement("div");
+        caption.dataset.bilitatoPlaybackSubtitle = "";
+        Object.assign(caption.style, {
+            position: "absolute",
+            zIndex: "15",
+            maxWidth: "90%",
+            boxSizing: "border-box",
+            padding: "0.12em 0.4em",
+            background: "rgba(0, 0, 0, 0.78)",
+            color: "#fff",
+            font: "600 clamp(14px, 2.6vw, 32px)/1.35 sans-serif",
+            textAlign: "center",
+            overflowWrap: "anywhere",
+            whiteSpace: "pre-line",
+            cursor: "grab",
+            touchAction: "none",
+            userSelect: "none"
+        });
+        caption.hidden = true;
+        player.append(caption);
+
+        const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+        let horizontal = 0.5;
+        let vertical = 1;
+        let drag = null;
+        function getBounds() {
+            const rect = player.getBoundingClientRect();
+            const scaleX = rect.width / player.offsetWidth || 1;
+            const scaleY = rect.height / player.offsetHeight || 1;
+            const controlsRect = controls?.getBoundingClientRect();
+            const controlsTop = controlsRect?.height > 0 && controlsRect.top > rect.top
+                ? (controlsRect.top - rect.top) / scaleY
+                : player.clientHeight - 56;
+            const maxX = Math.max(0, player.clientWidth - caption.offsetWidth);
+            const safeBottom = Math.min(player.clientHeight - 8, controlsTop - 8);
+            const maxY = Math.max(0, safeBottom - caption.offsetHeight);
+            return { rect, scaleX, scaleY, maxX, maxY, safeBottom };
+        }
+
+        function position() {
+            if (caption.hidden) return;
+            const { maxX, maxY, safeBottom } = getBounds();
+            caption.style.visibility = caption.offsetHeight > safeBottom ? "hidden" : "";
+            caption.style.left = horizontal * maxX + "px";
+            caption.style.top = vertical * maxY + "px";
+        }
+
+        function sync() {
+            const fullscreen = document.fullscreenElement;
+            const nativePlayback = document.pictureInPictureElement === video
+                || video.webkitDisplayingFullscreen === true
+                || (fullscreen && fullscreen !== player && !fullscreen.contains(player));
+            const mode = nativePlayback ? "showing" : "hidden";
+            if (track.mode !== mode) track.mode = mode;
+            const text = Array.from(track.activeCues || [], cue => cue.text).filter(Boolean).join("\n");
+            caption.hidden = nativePlayback || !text;
+            if (caption.textContent !== text) caption.textContent = text;
+            position();
+        }
+
+        caption.addEventListener("pointerdown", (event) => {
+            if (event.button !== 0 || drag) return;
+            const box = caption.getBoundingClientRect();
+            drag = { id: event.pointerId, x: event.clientX - box.left, y: event.clientY - box.top };
+            caption.setPointerCapture(event.pointerId);
+            caption.style.cursor = "grabbing";
+            event.preventDefault();
+            event.stopPropagation();
+        });
+        caption.addEventListener("pointermove", (event) => {
+            if (drag?.id !== event.pointerId) return;
+            const { rect, scaleX, scaleY, maxX, maxY } = getBounds();
+            if (maxX > 0) horizontal = clamp((event.clientX - drag.x - rect.left) / scaleX / maxX, 0, 1);
+            if (maxY > 0) vertical = clamp((event.clientY - drag.y - rect.top) / scaleY / maxY, 0, 1);
+            position();
+            event.stopPropagation();
+        });
+        caption.addEventListener("lostpointercapture", () => {
+            drag = null;
+            caption.style.cursor = "grab";
+        });
+        caption.addEventListener("click", (event) => event.stopPropagation());
+
+        const observer = new view.ResizeObserver(position);
+        observer.observe(player);
+        if (controls) observer.observe(controls);
+        track.addEventListener("cuechange", sync);
+        document.addEventListener("fullscreenchange", sync);
+        for (const name of ["enterpictureinpicture", "leavepictureinpicture", "webkitbeginfullscreen", "webkitendfullscreen"]) {
+            video.addEventListener(name, sync);
+        }
+        sync();
+        return {
+            sync,
+            dispose() {
+                observer.disconnect();
+                track.removeEventListener("cuechange", sync);
+                document.removeEventListener("fullscreenchange", sync);
+                for (const name of ["enterpictureinpicture", "leavepictureinpicture", "webkitbeginfullscreen", "webkitendfullscreen"]) {
+                    video.removeEventListener(name, sync);
+                }
+                caption.remove();
+                if (needsPosition && player.style.position === "relative") player.style.position = originalPosition;
+            }
+        };
+    }
+
     globalThis.BilitatoContentSubtitle = {
         buildPlaybackSubtitleCues,
         buildSrtContent,
         buildTimestampedSubtitleText,
+        createPlaybackSubtitleOverlay,
         getActiveSubtitleIndex,
         getRawSubtitlePlainText,
         getRawSubtitleRows,

@@ -54,7 +54,7 @@
             const routeKey = getRouteVideoKey().toLowerCase();
             if (event.data.routeKey === routeKey && event.data.captureId
                 && pendingSubtitleDelivery === event.data.captureId) {
-                isSubtitleCaptured = true;
+                isSubtitleCaptured = event.data.stored !== false;
                 pendingSubtitleDelivery = "";
             }
             return;
@@ -761,7 +761,7 @@
         const videoData = state.videoData || {};
         const pages = Array.isArray(videoData.pages) ? videoData.pages : [];
         const url = new URL(location.href);
-        const routeBvid = location.pathname.match(/\/video\/(BV[a-zA-Z0-9]+)/)?.[1] || "";
+        const routeBvid = getBvidFromUrl(location.href);
         const stateBvid = String(videoData.bvid || state.bvid || "").trim();
         const stateMatchesRoute = !routeBvid || !stateBvid || routeBvid.toLowerCase() === stateBvid.toLowerCase();
         const bvid = routeBvid || stateBvid;
@@ -803,8 +803,11 @@
     }
 
     function getBvidFromUrl(url) {
-        const match = String(url || "").match(/\/video\/(BV[0-9A-Za-z]+)/i);
-        return match ? match[1] : "";
+        const parsed = new URL(url, location.href);
+        const video = parsed.pathname.match(/\/video\/(BV[0-9A-Za-z]+)/i);
+        if (video) return video[1];
+        const bvid = parsed.pathname.startsWith("/list/") ? parsed.searchParams.get("bvid") || "" : "";
+        return /^BV[0-9A-Za-z]+$/i.test(bvid) ? bvid : "";
     }
 
     function getRouteTid() {

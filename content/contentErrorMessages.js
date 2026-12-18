@@ -211,11 +211,36 @@
             action: "retry",
             presentation: "panel"
         },
-        ASR_AUDIO_SOURCE_BVID_MISMATCH: {
-            title: "检测到视频已切换",
-            message: "当前页面视频和本次转录目标不一致。已停止继续转录，避免把字幕写到上一个视频上。",
-            actionText: "重试",
+        PART_IDENTITY_MISMATCH: {
+            title: "播放器信息还没同步",
+            message: "请等当前分 P 加载完成后重试。",
+            actionText: "重试转录",
             action: "retry",
+            presentation: "panel"
+        },
+        ASR_AUDIO_SOURCE_BVID_MISMATCH: {
+            title: "播放器信息还没同步",
+            message: "请等当前视频加载完成后重试。",
+            actionText: "重试转录",
+            action: "retry",
+            presentation: "panel"
+        },
+        ASR_VIDEO_STATE_CHANGED: {
+            title: "已切换视频",
+            message: "上一个视频的转录已停止，正在读取当前字幕…",
+            actionText: "转录当前视频",
+            action: "retry",
+            presentation: "panel"
+        },
+        VIDEO_IDENTITY_RECOVERY_FAILED: {
+            title: "暂时无法识别当前视频",
+            message: "已尝试重新识别，请刷新页面后再试。",
+            actionText: "刷新页面",
+            action: "refresh-page",
+            secondaryActionText: "重新识别",
+            secondaryAction: "retry",
+            secondaryActionDisabled: true,
+            backAction: false,
             presentation: "panel"
         },
         NETWORK_ERROR: {
@@ -258,6 +283,15 @@
         RUMORS_JSON_PARSE_FAILED: {
             title: "验真结果解析失败",
             message: "模型返回了验真内容，但格式不符合预期。请重试，或切换到更稳定的模型。",
+            actionText: "重试验真",
+            action: "retry",
+            secondaryActionText: "切换模型",
+            secondaryAction: "goto-setup-guide",
+            presentation: "panel"
+        },
+        RUMORS_OUTPUT_TRUNCATED: {
+            title: "验真输出达到上限",
+            message: "模型重试后仍未返回完整的验真结果。可以重试验真或切换模型。",
             actionText: "重试验真",
             action: "retry",
             secondaryActionText: "切换模型",
@@ -531,7 +565,7 @@
             view.secondaryActionText = "重试";
             view.secondaryAction = "retry";
         }
-        if (view.presentation !== "toast" && !view.backActionText) {
+        if (view.presentation !== "toast" && view.backAction !== false && !view.backActionText) {
             view.backActionText = "返回";
             view.backAction = "go-summary";
         }
@@ -547,7 +581,7 @@
             : "";
         const secondaryAction = view.secondaryAction === "retry" ? resolvedRetryAction : view.secondaryAction;
         const secondaryButton = secondaryAction && view.secondaryActionText
-            ? `<button class="action-btn ghost" data-action="${safe(secondaryAction)}">${safe(view.secondaryActionText)}</button>`
+            ? `<button class="action-btn ghost" data-action="${safe(secondaryAction)}" ${view.secondaryActionDisabled ? "disabled" : ""}>${safe(view.secondaryActionText)}</button>`
             : "";
         const backButton = view.backAction && view.backActionText
             ? `<button class="action-btn ghost" data-action="${safe(view.backAction)}">${safe(view.backActionText)}</button>`
@@ -581,10 +615,23 @@
         `;
     }
 
+    function renderAsrRecoveryPreview(scenario = "checking") {
+        if (scenario === "checking") {
+            return '<div class="subtitle-empty-container"><div class="action-container"><p class="action-tip" role="status">正在重新识别当前视频…</p><button type="button" class="action-btn" disabled>正在重新识别当前视频…</button></div></div>';
+        }
+        const code = scenario === "switched"
+            ? "ASR_VIDEO_STATE_CHANGED"
+            : (scenario === "repeated" ? "VIDEO_IDENTITY_RECOVERY_FAILED" : "ASR_AUDIO_SOURCE_BVID_MISMATCH");
+        const view = mapErrorToView({ code });
+        if (scenario === "repeated") view.action = "debug-asr-preview-retry";
+        return renderErrorPanel(view, "debug-asr-preview-retry");
+    }
+
     globalThis.BilitatoContentErrorMessages = {
         ERROR_VIEW_MAP,
         inferErrorCode,
         mapErrorToView,
-        renderErrorPanel
+        renderErrorPanel,
+        renderAsrRecoveryPreview
     };
 })();

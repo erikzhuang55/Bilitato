@@ -1,0 +1,5 @@
+project_id = "bilitato"
+
+[functions.feedback-thread]
+verify_jwt = false
+entrypoint = "./functions/feedback-thread/index.js"

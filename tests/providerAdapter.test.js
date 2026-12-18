@@ -178,6 +178,30 @@ describe("providerAdapter", () => {
     expect(init.headers.Authorization).toBe("Bearer remote-key");
   });
 
+  it.each([
+    ["chat", {}, 4096],
+    ["summary", {}, 8192],
+    ["segments", {}, 8192],
+    ["segments", { maxOutputTokens: 16384 }, 16384],
+    ["rumors", {}, 8192],
+    ["summary_segments_merged", {}, 16384],
+    ["translation", { wholeSubtitle: true }, 65536],
+    ["translation", { wholeSubtitle: true, model: "deepseek-ai/DeepSeek-V4.1-Flash-1017" }, 65536],
+    ["translation", { wholeSubtitle: true, largeSubtitle: true, model: "Qwen/Qwen3.5-27B" }, 16384],
+    ["translation", { wholeSubtitle: true, model: "Qwen/Qwen3.5-27B" }, 4096],
+    ["translation", { wholeSubtitle: false }, 4096]
+  ])("sets the output limit for %s with %j", async (requestTask, overrides, expected) => {
+    const fetchMock = vi.fn(async () => mockJsonResponse({
+      choices: [{ message: { content: "完成" }, finish_reason: "stop" }]
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    await callAI("modelscope", {
+      provider: "modelscope", model: "Qwen/Qwen3.8-Flash-Next", apiKey: "test",
+      requestTask, ...overrides
+    }, [{ role: "user", content: "test" }]);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).max_tokens).toBe(expected);
+  });
+
   it("allows a one-off higher output token limit", async () => {
     const fetchMock = vi.fn(async () => mockJsonResponse({
       choices: [{ message: { content: "完整分段" }, finish_reason: "stop" }]
@@ -966,6 +990,7 @@ describe("providerAdapter", () => {
     expect(onDelta).toHaveBeenCalledTimes(1);
     expect(onDelta).toHaveBeenCalledWith("正式总结");
     expect(result.responseMeta.reasoningChars).toBe(6);
+    expect(result.responseMeta.streamDoneReceived).toBe(true);
     expect(result.responseMeta.rawResponse).toContain("让我分析一下");
     expect(result.responseMeta.contentState).toBe("text");
   });

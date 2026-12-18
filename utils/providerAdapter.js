@@ -133,7 +133,7 @@ function resolveReasoningEffort(config, capability) {
 }
 
 function usesReducedTaskReasoning(config = {}) {
-    return ["summary", "segments", "summary_segments_merged"].includes(String(config?.requestTask || "").trim());
+    return ["summary", "segments", "summary_segments_merged", "translation"].includes(String(config?.requestTask || "").trim());
 }
 
 function getRemoteRequestPolicy(config, providerKey, model) {
@@ -255,9 +255,17 @@ export function resolveProviderScopedModel(providerKey, settings = {}, providerC
 const DEFAULT_PROVIDER_RETRY_DELAYS_MS = [700, 1600];
 const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
 
-function resolveMaxOutputTokens(config = {}) {
+export function resolveMaxOutputTokens(config = {}, task = config.requestTask) {
     const value = Math.floor(Number(config?.maxOutputTokens || 0));
-    return Number.isFinite(value) && value > 0 ? value : DEFAULT_MAX_OUTPUT_TOKENS;
+    if (Number.isFinite(value) && value > 0) return value;
+    if (task === "summary_segments_merged") return 16384;
+    if (["summary", "segments", "rumors"].includes(task)) return 8192;
+    if (task === "translation" && config.wholeSubtitle) {
+        if (config.provider === "modelscope"
+            && ["Qwen/Qwen3.8-Flash-Next", "deepseek-ai/DeepSeek-V4.1-Flash-1017"].includes(config.model)) return 65536;
+        if (config.largeSubtitle) return 16384;
+    }
+    return DEFAULT_MAX_OUTPUT_TOKENS;
 }
 
 function isDebugEnabled() {
@@ -329,7 +337,7 @@ function isQwenModel(model) {
     return /qwen/i.test(String(model || ""));
 }
 
-function isDeepSeekV4Model(model) {
+export function isDeepSeekV4Model(model) {
     return /(?:^|\/)(?:deepseek-v4(?:[.-]|$)|deepseek-flash$)/i.test(String(model || "").trim());
 }
 
@@ -713,7 +721,7 @@ function resolveProviderRequest(providerKey, config, messages, streaming) {
             delete body.reasoning_effort;
         }
         const normalizedRequestTask = String(config?.requestTask || config?.task || "").trim().toLowerCase();
-        const isStructuredTask = normalizedRequestTask === "summary" || normalizedRequestTask === "segments";
+        const isStructuredTask = ["summary", "segments", "translation"].includes(normalizedRequestTask);
         const normalizedProviderKey = String(providerKey || config?.provider || "").trim().toLowerCase();
         if (requestPolicy.source !== "remote" && isMiMoModel(model) && isStructuredTask) {
             body.thinking = { type: "disabled" };
@@ -1000,7 +1008,8 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
         const rawResponse = typeof res.text === "function" ? await res.text().catch(() => "") : "";
         throw createInvalidProviderResponseError(req, res, rawResponse, true);
     }
-    const reader = res.body?.getReader?.();
+    const jsonTranslation = config.requestTask === "translation" && getResponseContentType(res).includes("application/json");
+    const reader = jsonTranslation ? null : res.body?.getReader?.();
     if (!reader) {
         const data = await parseProviderJsonResponse(res, req, true);
         let text = extractOpenAIMessageText(data);
@@ -1022,6 +1031,7 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
     let choiceCount = 0;
     let reasoningChars = 0;
     let firstStreamEventReceived = false;
+    let streamDoneReceived = false;
     const notifyFirstStreamEvent = () => {
         if (firstStreamEventReceived) return;
         firstStreamEventReceived = true;
@@ -1040,7 +1050,11 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
     };
     const consumeOpenAISsePart = (part) => {
         for (const dataPart of getSseDataPayloads(part)) {
-            if (!dataPart || dataPart === "[DONE]") continue;
+            if (dataPart === "[DONE]") {
+                streamDoneReceived = true;
+                continue;
+            }
+            if (!dataPart) continue;
             notifyFirstStreamEvent();
             let parsed;
             try {
@@ -1165,7 +1179,8 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
             contentState: fullText.trim() ? "text" : (rawResponse ? "empty" : "missing"),
             finishReason,
             choiceCount,
-            reasoningChars
+            reasoningChars,
+            streamDoneReceived: req.provider.type === "google" || isClaudeRequest(req) ? undefined : streamDoneReceived
         }
     };
 }

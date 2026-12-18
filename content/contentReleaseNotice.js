@@ -4,6 +4,63 @@
   const STORAGE_KEY = "bilitato_last_seen_version";
 
   const RELEASE_NOTES = {
+    "1.6.8": {
+      title: "Bilitato 已更新至 v1.6.8",
+      displayVersion: "v1.6.8",
+      subtitle: "新增 AI 字幕翻译、可拖动字幕和独立总结模式，让看视频更方便。",
+      groups: [
+        {
+          tag: "新增",
+          items: [
+            {
+              title: "字幕支持 AI 翻译",
+              desc: "点击字幕栏的语言图标，即可切换 11 种常用语言。优先使用官方字幕，没有对应字幕时可使用 AI 翻译。",
+              highlight: true,
+            },
+            {
+              title: "视频内字幕可以拖动了",
+              desc: "自由调整字幕显示位置，默认避开播放器进度条。",
+            },
+            {
+              title: "只想看总结？",
+              desc: "点击总结按钮旁的下拉菜单，选择「仅生成总结」，下次会自动记住你的选择。",
+            },
+            {
+              title: "反馈支持截图和追问",
+              desc: "直接粘贴截图，也可以在之前的反馈中继续沟通。",
+            },
+          ],
+        },
+        {
+          tag: "优化",
+          items: [
+            {
+              title: "当前分段一目了然",
+              desc: "进度条上方显示当前分段标题，并自动避让 B 站原生章节。",
+            },
+            {
+              title: "设置更好找了",
+              desc: "新增设置快捷导航，可以自行控制宽屏时是否自动打开侧边栏。",
+            },
+            {
+              title: "AI 使用体验优化",
+              desc: "聊天框内即可调整推理强度，翻译过程中也可以继续聊天和总结。",
+            },
+          ],
+        },
+        {
+          tag: "修复",
+          items: [
+            { title: "修复「稍后再看」无法读取视频的问题。", desc: "" },
+            { title: "修复部分视频转录成功后无法总结或导出字幕的问题。", desc: "" },
+            { title: "改善视频识别失败后的自动恢复流程。", desc: "" },
+            { title: "修复编辑提示词时光标丢失的问题。", desc: "" },
+            { title: "改善长视频分段不完整及验真失败的问题。", desc: "" },
+          ],
+        },
+      ],
+      privacy: "感谢大家的反馈和支持！",
+    },
     "1.6.7": {
       title: "Bilitato 已更新至 v1.6.7",
       displayVersion: "v1.6.7",
@@ -1436,7 +1493,9 @@
 
   function buildReleasePageVersions(version) {
     const majorHistory = [];
-    if (version === "1.6.7") {
+    if (version === "1.6.8") {
+      majorHistory.push(version, ...buildReleasePageVersions("1.6.7"));
+    } else if (version === "1.6.7") {
       majorHistory.push(version, ...buildReleasePageVersions("1.6.6"));
     } else if (version === "1.6.6") {
       majorHistory.push("1.6.6", "1.6.5", "1.6.4", "1.6.3", "1.6.2", "1.6.1", "1.6.0", "1.5.x", "1.4.x", "1.3.x", "1.2.x");

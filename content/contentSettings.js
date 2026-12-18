@@ -105,10 +105,100 @@
         field.classList.toggle("settings-hidden", provider !== "mimo" && asrProvider !== "mimo");
     }
 
+    function renderSummaryGenerationControl(preference, { disabled = false } = {}) {
+        const summaryOnly = preference === "summary";
+        const currentLabel = summaryOnly ? "仅生成总结" : "生成总结和分段";
+        const otherLabel = summaryOnly ? "生成总结和分段" : "仅生成总结";
+        const arrow = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>';
+        return `<div class="summary-generation">
+            <button type="button" class="action-btn summary-generation-primary" data-action="run-summary" data-summary-mode="${summaryOnly ? "summary" : "combined"}" ${disabled ? "disabled" : ""}>${disabled ? "生成中…" : currentLabel}</button>
+            ${disabled ? `<div class="summary-generation-options">
+                <button class="action-btn summary-generation-trigger" type="button" aria-label="选择生成内容" disabled>${arrow}</button>
+            </div>` : `<details class="summary-generation-options">
+                <summary class="action-btn summary-generation-trigger" role="button" aria-label="选择生成内容" title="选择生成内容">${arrow}</summary>
+                <div class="copy-option-menu summary-generation-dropdown"><button type="button" class="copy-option-btn" data-action="run-summary" data-summary-mode="${summaryOnly ? "combined" : "summary"}">${otherLabel}</button></div>
+            </details>`}
+        </div>`;
+    }
+
+    function renderSegmentTitleOptions(mode) {
+        return `<option value="controls">跟随控制栏</option>
+            <option value="hover" ${mode === "hover" ? "selected" : ""}>仅悬停显示</option>
+            <option value="off" ${mode === "off" ? "selected" : ""}>关闭</option>`;
+    }
+
+    function renderSettingsNavigation() {
+        return `<nav class="settings-navigation" aria-label="设置分组">
+            <button type="button" data-settings-jump="model" aria-current="location">模型</button>
+            <button type="button" data-settings-jump="asr">转录</button>
+            <button type="button" data-settings-jump="display">显示</button>
+            <button type="button" data-settings-jump="personal">个性化</button>
+            <button type="button" data-settings-jump="more">更多</button>
+        </nav>`;
+    }
+
+    function bindSettingsNavigation(scrollBody) {
+        const nav = scrollBody.previousElementSibling;
+        if (nav.onclick) return;
+        const grid = scrollBody.querySelector(".settings-grid");
+        const buttons = Array.from(nav.querySelectorAll("[data-settings-jump]"));
+        const sections = Array.from(scrollBody.querySelectorAll("[data-settings-section]"));
+        const setCurrent = (section) => {
+            const button = buttons.find(item => item.dataset.settingsJump === section.dataset.settingsSection);
+            const previous = nav.querySelector("[aria-current]");
+            if (button === previous) return;
+            previous?.removeAttribute("aria-current");
+            button.setAttribute("aria-current", "location");
+            const bounds = nav.getBoundingClientRect();
+            const item = button.getBoundingClientRect();
+            if (item.left < bounds.left) nav.scrollLeft += item.left - bounds.left - 4;
+            if (item.right > bounds.right) nav.scrollLeft += item.right - bounds.right + 4;
+        };
+        const updateCurrent = () => {
+            if (!scrollBody.clientHeight) return;
+            const top = scrollBody.getBoundingClientRect().top;
+            setCurrent(sections.findLast(section =>
+                section.getBoundingClientRect().top <= top + 2
+            ) || sections[0]);
+        };
+        nav.onclick = (event) => {
+            const button = event.target.closest("[data-settings-jump]");
+            if (!button) return;
+            const section = sections.find(item => item.dataset.settingsSection === button.dataset.settingsJump);
+            scrollBody.scrollTop += section.getBoundingClientRect().top - scrollBody.getBoundingClientRect().top;
+            section.focus({ preventScroll: true });
+            updateCurrent();
+        };
+        scrollBody.onscroll = updateCurrent;
+        // Leave enough scroll range for the final heading even in a tall side panel.
+        const spacer = document.createElement("div");
+        scrollBody.append(spacer);
+        const fitLastSection = () => {
+            const lastHeight = grid.getBoundingClientRect().bottom - sections.at(-1).getBoundingClientRect().top;
+            spacer.style.height = `${Math.max(0, Math.ceil(scrollBody.clientHeight - lastHeight))}px`;
+            updateCurrent();
+        };
+        const observer = new ResizeObserver(fitLastSection);
+        observer.observe(grid);
+        observer.observe(scrollBody);
+        fitLastSection();
+    }
+
+    let settingsWrite = Promise.resolve();
+    function queueSettingsSave(write) {
+        settingsWrite = settingsWrite.then(write, write);
+        return settingsWrite;
+    }
+
     globalThis.BilitatoContentSettings = {
         DEFAULT_PROMPT_SETTINGS,
         TASK_PROMPTS_DEFAULT,
         normalizePromptSettingsState,
-        placeMimoRegionField
+        placeMimoRegionField,
+        renderSummaryGenerationControl,
+        renderSettingsNavigation,
+        renderSegmentTitleOptions,
+        bindSettingsNavigation,
+        queueSettingsSave
     };
 })();

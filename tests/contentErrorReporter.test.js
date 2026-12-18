@@ -239,6 +239,65 @@ describe("contentErrorReporter", () => {
     delete globalThis.window;
   });
 
+  it("keeps plugin COLS errors and throttles page-only COLS errors locally", async () => {
+    const handlers = {};
+    vi.stubGlobal("window", { addEventListener: (name, handler) => { handlers[name] = handler; } });
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("chrome", { runtime: { getURL: () => "chrome-extension://bilitato-id/", sendMessage } });
+    const localLog = vi.spyOn(console, "debug").mockImplementation(() => {});
+    try {
+      vi.resetModules();
+      await import("../content/contentErrorReporter.js");
+      const pageError = new Error("COLS: response timeout");
+      pageError.stack = "at player (https://s1.hdslb.com/player.js:10:2)";
+      handlers.unhandledrejection({ reason: pageError });
+      handlers.unhandledrejection({ reason: pageError });
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(localLog).toHaveBeenCalledTimes(1);
+
+      const pluginError = new Error("COLS: response timeout");
+      pluginError.stack = "at plugin (chrome-extension://bilitato-id/content.js:10:2)";
+      handlers.unhandledrejection({ reason: pluginError });
+      expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        context: expect.objectContaining({ rejection_stack_origin: "bilitato" })
+      }));
+    } finally {
+      localLog.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("samples repeated opaque script errors but keeps attributable script locations", async () => {
+    const handlers = {};
+    vi.stubGlobal("window", { addEventListener: (name, handler) => { handlers[name] = handler; } });
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("chrome", { runtime: { getURL: () => "moz-extension://bilitato-id/", sendMessage } });
+    try {
+      vi.resetModules();
+      await import("../content/contentErrorReporter.js");
+      handlers.error({ message: "Script error." });
+      handlers.error({ message: "Script error." });
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+
+      handlers.error({
+        message: "Script error.",
+        filename: "moz-extension://bilitato-id/content.js?session=private",
+        lineno: 42,
+        colno: 5
+      });
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      expect(sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+        context: expect.objectContaining({
+          script_source: "moz-extension://bilitato-id/content.js",
+          script_line: 42,
+          script_column: 5
+        })
+      }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("ignores unattributed Firefox Text-node append errors but keeps extension-owned ones", () => {
     globalThis.chrome = {
       runtime: { getURL: () => "moz-extension://bilitato-id/" }

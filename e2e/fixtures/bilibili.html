@@ -3,7 +3,8 @@
 <meta charset="utf-8">
 <title>Bilitato E2E 视频</title>
 <script>
-  const bvid = location.pathname.split("/").at(-1);
+  const videoUrl = new URL(location.href);
+  const bvid = videoUrl.searchParams.get("bvid") || videoUrl.pathname.split("/").at(-1);
   window.__INITIAL_STATE__ = {
     videoData: { bvid, aid: 120001, pages: [
       { page: 1, cid: 120011, part: "第一集", duration: 30 },

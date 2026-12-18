@@ -227,8 +227,8 @@ describe("captured subtitle delivery", () => {
       appState,
       getSubtitleNavigationId: () => "nav-2",
       normalizeBvidCase: (value) => value.toLowerCase(),
-      resolveCurrentBvid: () => "bv1video",
-      waitForConfirmedRouteCid: async () => 42,
+      isTranscriptionRunning: () => false,
+      confirmVideoForSubtitleAction: async () => ({ bvid: "bv1video", cid: 42, playInfo: { audio: [{ url: "test" }] } }),
       patchTranscriptionState: ({ phase }) => statuses.push(phase),
       resetTranscriptionState: () => statuses.push("idle"),
       renderContent: noop,
@@ -236,8 +236,6 @@ describe("captured subtitle delivery", () => {
       cleanBilibiliTitle: (title) => title,
       document: { title: "测试" },
       location: { href: "" },
-      ensureAsrPlayInfoForBvid: async () => ({ audio: [{ url: "test" }] }),
-      hasUsablePlayInfoForBvid: () => true,
       getBvidFromUrl: () => "bv1video",
       summarizeMediaLocator: () => ({}),
       logContent: { info: noop },
@@ -247,6 +245,7 @@ describe("captured subtitle delivery", () => {
       } } },
       updateProgress: noop,
       setPanelError: noop,
+      isAsrIdentityError: readFunctionWithContext(contentSource, "isAsrIdentityError", {}),
       notifyMappedError: noop
     });
     await regenerate();
@@ -362,6 +361,8 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
       setLocalPendingTasks: (_, pending) => { localPending = pending; },
       resolveCurrentBvid: () => bvid,
       getSubtitleNavigationId: () => routeKey,
+      getCurrentRouteCid: () => cid,
+      reportAsrSummaryPageStage: noop,
       getCurrentSubtitleRouteKey: () => routeKey,
       getCurrentRouteVideoKey: () => routeKey,
       sleep: () => new Promise((resolve) => setTimeout(resolve, 1)),

@@ -20,6 +20,25 @@ describe("structured task reasoning disable policy", () => {
         vi.unstubAllGlobals();
     });
 
+    it.each([
+        ["Qwen/Qwen3.8-Flash-Next", { enable_thinking: false }],
+        ["deepseek-ai/DeepSeek-V4.1-Flash-1017", { thinking: { type: "disabled" } }],
+        ["ZhipuAI/GLM-5.2", { chat_template_kwargs: { enable_thinking: false } }]
+    ])("disables thinking for ModelScope translations on %s without changing chat", async (model, expected) => {
+        const body = stubCompletion();
+        const config = {
+            provider: "modelscope", apiKey: "test-key", model,
+            providerModels: { modelscope: model },
+            providerCatalog: { modelscope: { ...PROVIDERS.modelscope, model, models: [model] } }
+        };
+        const messages = [{ role: "user", content: "只输出 JSON 字符串数组" }];
+        await callAI("modelscope", { ...config, requestTask: "translation" }, messages);
+        expect(body()).toMatchObject({ model, ...expected });
+        expect(body()).not.toHaveProperty("reasoning_effort");
+        await callAI("modelscope", { ...config, requestTask: "chat" }, messages);
+        expect(body()).not.toHaveProperty(Object.keys(expected)[0]);
+    });
+
     it("disables reasoning for versioned OpenAI models that support none", async () => {
         const getRequestBody = stubCompletion();
         const providerCatalog = {

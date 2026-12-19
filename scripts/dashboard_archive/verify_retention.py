@@ -1,6 +1,6 @@
 """Read-only archive checks for the first 60-day retention cutover."""
 
-from datetime import date, datetime, timezone
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -16,8 +16,6 @@ from source import SOURCES
 def field(value):
     if value is None:
         return "-"
-    if isinstance(value, datetime):
-        value = value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
     return str(value).encode().hex()
 
 
@@ -44,7 +42,10 @@ def verify():
                 if item["key"] != f"v1/parquet/{source.table}/{day}/{item['sha256']}.parquet":
                     raise ValueError("Unexpected partition")
                 path = local_file(storage, Path(root), item)
-                columns = ", ".join(name for name, _, _ in source.columns)
+                columns = ", ".join(
+                    f"strftime({name}, '%Y-%m-%dT%H:%M:%S.%f')" if kind == "TIMESTAMPTZ" else name
+                    for name, kind, _ in source.columns
+                )
                 rows = db.execute(f"SELECT {columns} FROM read_parquet(?)", [path]).fetchall()
                 if len(rows) != item["rows"] or not 0 < len(rows) <= 20000:
                     raise ValueError("Unexpected row count")

@@ -10,7 +10,7 @@ jobs:
     if: github.repository == 'erikzhuang55/Bilitato' && vars.BILITATO_DASHBOARD_ARCHIVE_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: dashboard-archive
-    timeout-minutes: 6
+    timeout-minutes: 5
     concurrency:
       group: bilitato-dashboard-archive-production
       cancel-in-progress: false

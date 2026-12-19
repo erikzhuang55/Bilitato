@@ -16,7 +16,7 @@ import duckdb
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
-from source import DAY_ROWS, DETAIL_START, MIN_DAY, PAGE_BYTES, PAGE_ROWS, SHANGHAI, SOURCES, Source, bounds, page_sql
+from source import DAY_ROWS, DETAIL_START, MIN_DAY, PAGE_BYTES, PAGE_ROWS, SHANGHAI, SOURCES, Source, bounds, extended, page_sql
 
 PROJECT: Final = "qdksdauixnbgrgkilgac"
 BUCKET: Final = "bilitato-dashboard-archive"
@@ -265,7 +265,7 @@ def archive_day(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str, work:
     local = []
     now = datetime.now(timezone.utc)
     with db_connect(dsn) as connection:
-        for source in SOURCES:
+        for source in map(extended, SOURCES):
             if day < source.starts:
                 continue
             ndjson = work / f"{source.table}.jsonl"
@@ -287,7 +287,7 @@ def archive_day(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str, work:
     local_now = now.astimezone(SHANGHAI)
     prune_date = local_now.date() - timedelta(days=(local_now.hour, local_now.minute) < (2, 30))
     age = (prune_date - day).days
-    return {"captured_at": now.isoformat(), "startup_and_exposure_may_be_pruned": age > 7,
+    return {"captured_at": now.isoformat(), "detail_version": 2, "startup_and_exposure_may_be_pruned": age > 7,
             "detail_may_be_pruned": age > 90, "sources": entries}
 
 
@@ -306,7 +306,8 @@ def consume(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path, entries
     files = [local_file(storage, work, entry) for entry in entries]
     db.execute(f"CREATE OR REPLACE TEMP TABLE {source.table} ({table_definition(source)})")
     if files:
-        db.execute(f"INSERT INTO {source.table} SELECT * FROM read_parquet(?)", [files])
+        fields = ", ".join(name for name, _, _ in source.columns)
+        db.execute(f"INSERT INTO {source.table} SELECT {fields} FROM read_parquet(?, union_by_name=true)", [files])
 
 
 def update_users(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path,

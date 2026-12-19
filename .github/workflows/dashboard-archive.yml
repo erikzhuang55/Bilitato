@@ -6,6 +6,10 @@ on:
     - cron: '13 16 * * *'
   workflow_dispatch:
     inputs:
+      details:
+        description: 'Verify and supplement archived video and task fields'
+        type: boolean
+        default: false
       extra_backfill:
         description: 'Run one extra verified backfill of up to 14 recent dates'
         type: boolean
@@ -73,4 +77,11 @@ jobs:
           printf '%s\n' "$BILITATO_DB_CA_PEM" > "$BILITATO_DB_CA"
           unset BILITATO_DB_CA_PEM
           trap 'rm -f "$BILITATO_DB_CA"' EXIT
-          python scripts/dashboard_archive/archive.py
+          if [[ "${{ github.event_name == 'workflow_dispatch' && inputs.details }}" == true ]]; then
+            python scripts/dashboard_archive/details.py
+          else
+            python scripts/dashboard_archive/archive.py
+            if [[ "${{ github.event_name }}" == schedule ]]; then
+              python scripts/dashboard_archive/details.py
+            fi
+          fi

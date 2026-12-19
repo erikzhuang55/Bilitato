@@ -56,6 +56,26 @@ SOURCES: Final = (
 )
 
 
+DETAIL_KEYS = (
+    "recovery_attempts recovery_strategies recovered model_fallback_used model_fallback_models "
+    "attempt_no summary_ok segments_ok trigger_error_code fallback_attempts from_model to_model "
+    "fallback_models_tried event_schema_version active_page pref_mode component asr_provider "
+    "prompt_mode stream install_source"
+).split()
+
+
+def extended(source: Source, *, supplement: bool = False) -> Source:
+    if source.table == "usage_activity_daily":
+        return source
+    fields = source.columns + columns("bvid")
+    if source.table == "usage_events":
+        if supplement:
+            fields = columns("id bvid")
+        for key in DETAIL_KEYS:
+            fields += ((key, "VARCHAR", f"(metadata->'{key}')::text"),)
+    return Source(source.table, source.key, fields, source.starts)
+
+
 def bounds(source: Source, day: date) -> tuple[date | datetime, date | datetime]:
     following = day + timedelta(days=1)
     if source.key[0] == "created_at":
@@ -76,7 +96,7 @@ def page_sql(source: Source, after: bool) -> str:
           WHERE {clock} >= %s AND {clock} < %s {anchor}
           ORDER BY {keys} LIMIT {PAGE_ROWS}
         ), encoded AS (
-          SELECT coalesce(jsonb_agg(to_jsonb(page) - 'page_order' ORDER BY page_order)::text, '[]') AS body FROM page
+          SELECT coalesce(jsonb_agg(jsonb_strip_nulls(to_jsonb(page) - 'page_order') ORDER BY page_order)::text, '[]') AS body FROM page
         )
         SELECT CASE WHEN octet_length(body) <= {PAGE_BYTES} THEN body END FROM encoded
     """

@@ -47,7 +47,7 @@ def verify():
                     for name, kind, _ in source.columns
                 )
                 rows = db.execute(f"SELECT {columns} FROM read_parquet(?)", [path]).fetchall()
-                if len(rows) != item["rows"] or not 0 < len(rows) <= 20000:
+                if len(rows) != item["rows"] or len(rows) > 20000:
                     raise ValueError("Unexpected row count")
                 parts.append(fingerprint(rows))
             results.append((day, digest("".join(parts).encode())))

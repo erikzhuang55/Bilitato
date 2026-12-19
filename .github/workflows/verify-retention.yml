@@ -1,0 +1,24 @@
+name: Verify archived September and October partitions
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-retention.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'erikzhuang55/Bilitato' && vars.BILITATO_DASHBOARD_ARCHIVE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: dashboard-archive
+    timeout-minutes: 6
+    concurrency:
+      group: bilitato-dashboard-archive-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install -r scripts/dashboard_archive/requirements.txt
+      - run: python scripts/dashboard_archive/verify_retention.py
+        env:
+          BILITATO_STORAGE_KEY: ${{ secrets.BILITATO_STORAGE_KEY }}

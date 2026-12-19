@@ -24,7 +24,7 @@ def test_partition_roundtrip_preserves_duplicates_and_rejects_wrong_count(tmp_pa
 
 def test_priority_and_budget_fail_closed():
     plan = partition_plan(date(2026, 12, 13), {"2026-12-05": {}})
-    assert plan[:4] == [date(2026, 12, 6), date(2026, 9, 13), date(2026, 9, 14), date(2026, 12, 11)]
+    assert plan[:4] == [date(2026, 12, 6), date(2026, 11, 12), date(2026, 11, 13), date(2026, 12, 11)]
     assert len(plan) == len(set(plan)) == 14
     budget = Budget(10, 2)
     budget.query(9)

@@ -207,7 +207,7 @@ def partition_plan(today: date, archived: dict) -> list[date]:
 
 
 def priority_dates(today: date) -> list[date]:
-    return [today - timedelta(days=n) for n in (8, 7, 91, 90, 2)]
+    return [today - timedelta(days=n) for n in (8, 7, 31, 30, 2)]
 
 
 def older_snapshot_dates(end: date) -> list[date]:
@@ -288,7 +288,7 @@ def archive_day(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str, work:
     prune_date = local_now.date() - timedelta(days=(local_now.hour, local_now.minute) < (2, 30))
     age = (prune_date - day).days
     return {"captured_at": now.isoformat(), "detail_version": 2, "startup_and_exposure_may_be_pruned": age > 7,
-            "detail_may_be_pruned": age > 90, "sources": entries}
+            "detail_may_be_pruned": age > 30, "sources": entries}
 
 
 def local_file(storage: Storage, work: Path, entry: dict) -> str:
@@ -410,6 +410,8 @@ def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None,
             print(f"Verified archive partition {day}")
         if not extra_backfill or recover_snapshots:
             update_users(db, storage, work, manifest)
+            from retention import certify_days
+            certify_days(db, storage, work, manifest, today)
             publish_snapshots(db, storage, dsn, work, manifest, end)
         used = (bytes_cap - storage.budget.remaining) / MIB
         print(f"Charged {used:.2f} MiB and {query_cap - storage.budget.queries} database queries")

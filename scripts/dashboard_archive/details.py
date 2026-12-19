@@ -11,6 +11,7 @@ from archive import (ARCHIVE_LIMIT, EXTRA_BACKFILL_BYTES, EXTRA_BACKFILL_REQUEST
                      MIB, STATE, ArchiveError, Budget, Storage, db_connect, digest, extract,
                      local_file, parquet, payload)
 from source import SHANGHAI, SOURCES, extended
+from retention import certify
 
 
 def pending(days, today):
@@ -26,7 +27,7 @@ def pending(days, today):
             if name == "usage_events":
                 if when < today - timedelta(days=90):
                     continue
-                expiry = when + timedelta(days=7 if when >= today - timedelta(days=7) else 90)
+                expiry = when + timedelta(days=7 if when >= today - timedelta(days=7) else 30)
             else:
                 expiry = date.max
             jobs.append((expiry, when, source))
@@ -92,6 +93,8 @@ def run():
             }
             manifest["stored_bytes"] += len(data)
             storage.publish(STATE, payload(manifest))
+            if name == "usage_events" and str(day) in manifest["indexed_days"] and budget.remaining >= 2 * MIB:
+                certify(db, storage, work, day, entry)
             done.add(day)
             print(f"Verified {day} {name} rows={rows} missing={missing} additional={added}")
     print(f"Charged {cap - budget.remaining} bytes, {queries - budget.queries} queries")

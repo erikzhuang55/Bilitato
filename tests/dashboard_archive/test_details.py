@@ -39,10 +39,10 @@ def test_detail_allowlist_and_mixed_snapshot(tmp_path):
 
 def test_prioritize_both_prune_windows_and_skip_completed_dates():
     days = {f"2026-{day}": {"sources": {s.table: {} for s in SOURCES}}
-            for day in ["09-14", "09-20", "09-21", "12-12", "12-13", "12-14"]}
+            for day in ["09-14", "11-19", "11-20", "12-12", "12-13", "12-14"]}
     days["2026-12-14"]["detail_version"] = 2
     days["2026-12-13"]["details"] = {"usage_events": {}}
     jobs = pending(days, date(2026, 12, 19))
     assert [str(day) for _, day, s in jobs if s.table == "usage_events"] == [
-        "2026-09-20", "2026-12-12", "2026-09-21"]
+        "2026-11-19", "2026-12-12", "2026-11-20"]
     assert sum(s.table == "usage_stats_daily" for _, _, s in jobs) == 5

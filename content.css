@@ -1257,6 +1257,13 @@ body::-webkit-scrollbar {
 
 .segments-float-window:popover-open {
     display: flex !important;
+}
+
+.segments-float-window.is-fallback-open {
+    display: flex !important;
+}
+
+.segments-float-window {
     margin: 0;
     bottom: auto;
     left: auto;
@@ -3965,6 +3972,48 @@ input[type="range"]:active::-webkit-slider-thumb {
     display: grid;
     grid-template-columns: 1fr;
     gap: 6px;
+}
+
+.custom-provider-advanced {
+    min-width: 0;
+    margin-top: 6px;
+}
+.custom-provider-advanced > summary {
+    cursor: pointer;
+    font-size: 12px;
+    padding: 6px 0;
+}
+.custom-provider-advanced-fields,
+.custom-headers-editor,
+.custom-headers-editor [data-custom-header-rows] {
+    display: grid;
+    min-width: 0;
+    gap: 6px;
+}
+.custom-headers-editor {
+    padding-top: 6px;
+}
+.custom-headers-hint {
+    font-size: 12px;
+    opacity: 0.85;
+}
+.custom-header-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    gap: 4px;
+    align-items: center;
+}
+.custom-header-row input {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+}
+.custom-headers-editor [data-custom-header-status] {
+    color: #c45e79;
+    font-size: 12px;
+}
+.custom-headers-editor [data-custom-header-status]:empty {
+    display: none;
 }
 
 .settings-hidden {

@@ -10,6 +10,12 @@ export function createAsrSummaryDiagnostics(storage) {
     const current = new Map();
     const pending = new Map();
     const storageKey = tabId => `asrSummaryDiagnostic_${tabId}`;
+    const recoveryKey = tabId => `videoIdentityRecovery_${tabId}`;
+    async function recentRecovery(tabId) {
+        const key = recoveryKey(tabId);
+        const stored = await storage.get(key);
+        return (stored[key] || []).filter(event => Date.now() - event.at < MAX_AGE_MS);
+    }
 
     function queue(tabId, operation) {
         if (!tabId) return Promise.resolve(null);
@@ -47,6 +53,16 @@ export function createAsrSummaryDiagnostics(storage) {
     }
 
     return {
+        recordRecovery(tabId, detail) {
+            return queue(tabId, async () => {
+                const events = await recentRecovery(tabId);
+                events.push({ ...detail, at: Date.now() });
+                await storage.set({ [recoveryKey(tabId)]: events.slice(-8) });
+            });
+        },
+        readRecovery(tabId, bvid) {
+            return queue(tabId, async () => (await recentRecovery(tabId)).filter(event => event.bvid === bvid));
+        },
         start(tabId, { bvid, cid, navigationId }, provider, model) {
             if (!bvid || !Number.isSafeInteger(cid) || cid <= 0) return Promise.resolve(null);
             return queue(tabId, () => {
@@ -85,6 +101,7 @@ export function createAsrSummaryDiagnostics(storage) {
             return queue(tabId, async () => {
                 current.delete(tabId);
                 await storage?.remove(storageKey(tabId));
+                await storage?.remove(recoveryKey(tabId));
             });
         }
     };

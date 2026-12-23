@@ -300,12 +300,39 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
         const tab = await getActiveTab();
         if (refreshId !== stateRefreshId) return;
         if (!tab?.id) {
+            if (!state.tabId && state.settings && state.renderSignature === "non-video") return;
             await restoreHiddenEmbedded();
+            if (refreshId !== stateRefreshId) return;
             state.tabId = 0;
             state.tabState = null;
             state.cache = null;
-            state.error = "请先打开一个 B 站视频页面";
+            state.openedDuringWideMode = false;
+            state.error = "";
+            state.errorCode = "";
+            state.cloudCachePrefs = { all: false, current: false };
+            const result = await runtimeMessage({ action: "GET_SETTINGS" });
+            if (refreshId !== stateRefreshId) return;
+            state.settings = result.settings;
+            state.providers = result.providers || {};
+            const presets = globalThis.BilitatoContentSettings.providerModelPresets;
+            state.settingsUiOptions = {
+                providerModels: Object.fromEntries(Object.entries(state.providers).map(([key, provider]) =>
+                    [key, provider.models?.length ? provider.models : presets[key] || []])),
+                freeQuotaProviders: ["gemini", "modelscope", "openrouter"]
+            };
+            if (!state.initialized) {
+                state.activePage = "settings";
+                state.initialized = true;
+            }
+            state.renderSignature = "non-video";
             render();
+            if (!state.feedback) {
+                const response = await runtimeMessage({ action: "GET_FEEDBACK" }).catch(() => null);
+                if (!state.tabId && response?.feedback) {
+                    state.feedback = response.feedback;
+                    if (state.activePage === "settings" && !app.contains(document.activeElement)) render();
+                }
+            }
             return;
         }
         state.tabId = tab.id;
@@ -423,13 +450,16 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
         state.translationStatus = subtitleOptionState?.translationStatus || "";
         state.failedLanguage = subtitleOptionState?.failedLanguage || "";
         state.asrIdentityChecking = subtitleOptionState?.asrIdentityChecking === true;
+        state.identityTask = subtitleOptionState?.identityTask;
         state.subtitleRetryAvailable = subtitleOptionState?.subtitleRetryAvailable === true;
         state.readingSubtitleAfterSwitch = subtitleOptionState?.readingSubtitleAfterSwitch === true;
         state.asrIdentityError = subtitleOptionState?.asrIdentityError || null;
         state.activeSubtitleId = String(subtitleOptionState?.activeId || state.cache?.subtitleLanguage || "");
         state.feedback = result.feedback || null;
-        state.error = "";
-        state.errorCode = "";
+        if (state.errorCode !== "VIDEO_IDENTITY_RECOVERY_FAILED" || state.errorNavigationId !== state.tabState?.subtitleNavigationId) {
+            state.error = "";
+            state.errorCode = "";
+        }
         const nextSignature = JSON.stringify({
             tabId: state.tabId,
             tabState: state.tabState,
@@ -808,7 +838,7 @@ function renderShell(content) {
                             <img src="assets/ui/default/usage.png" alt="">
                         </button>
                     </div>
-                    <button class="header-icon-btn side-mode-btn" data-action="switch-to-embedded" data-tooltip="切换回内嵌插件" data-tooltip-placement="bottom" aria-label="切换回内嵌插件">
+                    <button class="header-icon-btn side-mode-btn" ${state.tabId ? "" : "hidden"} data-action="switch-to-embedded" data-tooltip="切换回内嵌插件" data-tooltip-placement="bottom" aria-label="切换回内嵌插件">
                         <img src="assets/ui/active/sidebar.png" alt="">
                     </button>
                 </div>
@@ -852,7 +882,7 @@ window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change"
 
 function statusHtml() {
     if (state.error) {
-        const action = state.errorCode === "CONTENT_SCRIPT_UNAVAILABLE"
+        const action = ["CONTENT_SCRIPT_UNAVAILABLE", "VIDEO_IDENTITY_RECOVERY_FAILED"].includes(state.errorCode)
             ? '<button class="btn secondary" data-action="refresh-page">刷新页面</button>'
             : "";
         return `<div class="status error"><span>${escapeHtml(state.error)}</span>${action}</div>`;
@@ -974,6 +1004,9 @@ function renderCC() {
 }
 
 function renderSummary() {
+    if (state.asrIdentityChecking && ["summary", "segments"].includes(state.identityTask)) {
+        return '<section class="page summary-page"><div class="page-header"><h2>总结</h2></div><div class="empty" role="status">正在重新识别当前视频…</div></section>';
+    }
     const streamDraft = state.summaryStreamDraft;
     const streamDraftIsFresh = taskStatus("summary") === "processing"
         && streamDraft && typeof streamDraft === "object"
@@ -1226,6 +1259,7 @@ function renderSettings() {
         : `<span id="setting-model-info" class="settings-info-icon settings-hidden" data-tooltip="${escapeHtml(modelScopeModelInfo)}">i</span>`;
     const providerNote = String(provider?.note || "").trim();
     const customProviderVisible = settings.provider === "custom" ? "" : "settings-hidden";
+    const customDraft = globalThis.BilitatoContentSettings.getCustomProviderDraft(settings);
     const requestedAsrProvider = String(settings.asrProvider || "groq").toLowerCase();
     const asrProvider = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
     const mimoTokenPlanRegion = normalizeMimoTokenPlanRegionInput(settings.mimoTokenPlanRegion);
@@ -1255,8 +1289,14 @@ function renderSettings() {
                 <div class="field"><label class="settings-label-with-info">Model${modelLabelInfo}</label>${providerModels.length ? `<select id="setting-model-select">${modelOptions}<option value="custom" ${modelIsPreset ? "" : "selected"}>自定义</option></select>` : ""}<input id="setting-model" class="${providerModels.length && modelIsPreset ? "settings-hidden" : ""}" value="${escapeHtml(currentModel)}" placeholder="请输入模型名"></div>
                 <div id="setting-custom-provider-fields" class="${customProviderVisible}">
                     <div class="field"><label>自定义地址协议</label><select id="setting-custom-protocol"><option value="openai" ${settings.customProtocol !== "claude" ? "selected" : ""}>OpenAI 协议</option><option value="claude" ${settings.customProtocol === "claude" ? "selected" : ""}>Claude 协议</option></select></div>
-                    <div class="field"><label>Base URL</label><input id="setting-base-url" value="${escapeHtml(settings.customBaseUrl || "")}" placeholder="示例：https://api.example.com/v1"></div>
-                    <button type="button" class="panel-btn ghost" data-action="authorize-custom-origin">授权当前域名</button>
+                    <details id="setting-custom-advanced" class="custom-provider-advanced" ${customDraft.open ? "open" : ""}>
+                        <summary>高级设置（Base URL、请求头）</summary>
+                        <div class="custom-provider-advanced-fields">
+                            <div class="field"><label for="setting-base-url">Base URL</label><input id="setting-base-url" value="${escapeHtml(customDraft.baseUrl)}" placeholder="示例：https://api.example.com/v1"></div>
+                            <button type="button" class="panel-btn ghost" data-action="authorize-custom-origin">授权当前域名</button>
+                            ${globalThis.BilitatoContentSettings.renderCustomHeadersEditor()}
+                        </div>
+                    </details>
                 </div>
                 <span data-mimo-region-slot="main" hidden></span>
             </div>
@@ -1394,7 +1434,7 @@ function renderExport() {
 }
 
 function render() {
-    if (state.tabId && state.activePage === "settings" && document.activeElement?.matches('textarea[id^="setting-prompt-"]')) {
+    if (state.activePage === "settings" && document.activeElement?.matches('textarea[id^="setting-prompt-"], #setting-base-url, [data-custom-header-name], [data-custom-header-value]')) {
         state.renderSignature = "";
         return;
     }
@@ -1411,8 +1451,11 @@ function render() {
     const selectionStart = document.activeElement?.selectionStart;
     const selectionEnd = document.activeElement?.selectionEnd;
     let content;
-    if (!state.tabId) {
-        content = `<section class="page"><div class="empty">${escapeHtml(state.error || "请打开 B 站视频")}</div></section>`;
+    if (!state.tabId && state.activePage !== "settings") {
+        content = `<section class="page"><div class="empty">
+            <span>请打开B站页面试试哦</span>
+            <button type="button" class="panel-btn" data-action="open-external-url" data-url="https://www.bilibili.com/">打开B站</button>
+        </div></section>`;
     } else if (state.activePage === "summary") content = renderSummary();
     else if (state.activePage === "chat") content = renderChat();
     else if (state.activePage === "real") content = renderReal();
@@ -1421,7 +1464,14 @@ function render() {
     else if (state.activePage === "export") content = renderExport();
     else content = renderCC();
     renderShell(content);
-    if (state.activePage === "settings") updateMimoRegionPlacement();
+    if (state.activePage === "settings") {
+        updateMimoRegionPlacement();
+        globalThis.BilitatoContentSettings.bindCustomProviderEditor(
+            document.getElementById("setting-custom-advanced"), document.getElementById("setting-base-url"),
+            globalThis.BilitatoContentSettings.getCustomProviderDraft(state.settings || {}),
+            normalizeCustomBaseUrlInput, scheduleSettingsSave
+        );
+    }
     requestAnimationFrame(() => {
         enhanceSettingsSelects();
         bindSubtitleFollow();
@@ -1567,27 +1617,24 @@ function showCopyFeedback(actionNode, defaultText = "") {
 }
 
 async function runTask(tasks, label) {
+    const tabId = state.tabId;
+    const expected = {
+        bvid: getBvid(), cid: getActiveCid(), tid: state.tabState?.activeTid,
+        navigationId: state.tabState?.subtitleNavigationId
+    };
     state.busy = label;
     state.error = "";
+    state.errorCode = "";
     render();
     try {
-        logPartScopeDiagnostic("task_request_identity", {
-            feature: tasks.join(","),
-            requestedBvid: getBvid().toLowerCase(),
-            requestedCid: getActiveCid(),
-            requestedTid: String(state.tabState?.activeTid || state.cache?.tid || "")
-        });
-        await runtimeMessage({
-            action: "RUN_TASKS",
-            tasks,
-            force: true,
-            bvid: getBvid(),
-            taskContext: {
-                cid: getActiveCid(),
-                tid: String(state.tabState?.activeTid || state.cache?.tid || ""),
-                partCount: Number(state.tabState?.activePartCount || 0)
-            }
-        });
+        const result = await contentAction("run-subtitle-tasks", { tasks, expected });
+        if (state.tabId !== tabId) return;
+        if (result.identityError) {
+            state.errorNavigationId = state.tabState?.subtitleNavigationId;
+            state.errorCode = "VIDEO_IDENTITY_RECOVERY_FAILED";
+            state.error = "暂时无法确认当前分 P，请刷新页面后再试。";
+            return;
+        }
         await refreshState({ quiet: true });
     } finally {
         state.busy = "";
@@ -1707,6 +1754,11 @@ function startChatStream(text) {
     });
 }
 
+function requestPanelOrigin(baseUrl) {
+    // Keep the permission request in the original button click, before any await.
+    return chrome.permissions.request({ origins: [`${new URL(baseUrl).origin}/*`] });
+}
+
 async function saveSettings({ silent = false, requestGroqPermission = false } = {}) {
     const submittedPromptDraft = state.promptDraft;
     const saveRevision = (state.settingsSaveRevision || 0) + 1;
@@ -1732,6 +1784,9 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
     const customBaseUrl = provider === "custom"
         ? normalizeCustomBaseUrlInput(customBaseUrlInput?.value)
         : ensureCustomBaseUrlPrefixInput(current.customBaseUrl);
+    const customHeaderSettings = provider === "custom"
+        ? globalThis.BilitatoContentSettings.readCustomHeaderSettings(customBaseUrl, normalizeCustomBaseUrlInput)
+        : { customHeaders: current.customHeaders || [], customHeadersOrigin: current.customHeadersOrigin || "" };
     if (provider === "custom" && customBaseUrlInput && customBaseUrl) customBaseUrlInput.value = customBaseUrl;
     const requestedAsrProvider = String(document.getElementById("setting-asr-provider")?.value || "groq").toLowerCase();
     const asrProvider = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
@@ -1744,6 +1799,7 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
         providerApiKeys: { ...(current.providerApiKeys || {}), [provider]: apiKey },
         providerModels: { ...(current.providerModels || {}), [provider]: model },
         customBaseUrl,
+        ...customHeaderSettings,
         customProtocol: document.getElementById("setting-custom-protocol")?.value || "openai",
         asrProvider,
         groqApiKey: document.getElementById("setting-groq-key")?.value.trim() || "",
@@ -1782,12 +1838,10 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
         }
     };
     if (groqBaseUrl !== DEFAULT_GROQ_ASR_BASE_URL) {
-        const permission = await runtimeMessage({
-            action: "ENSURE_OPTIONAL_ORIGIN_PERMISSION",
-            baseUrl: groqBaseUrl,
-            request: requestGroqPermission
-        });
-        if (!permission?.granted) throw new Error("请点击 Base URL 旁的保存按钮并授权域名");
+        const granted = requestGroqPermission
+            ? await requestPanelOrigin(groqBaseUrl)
+            : await chrome.permissions.contains({ origins: [`${new URL(groqBaseUrl).origin}/*`] });
+        if (!granted) throw new Error("请点击 Base URL 旁的保存按钮并授权域名");
     }
     const result = await globalThis.BilitatoContentSettings.queueSettingsSave(() => {
         if (state.settingsSaveRevision !== saveRevision) return null;
@@ -1795,6 +1849,7 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
     });
     if (state.settingsSaveRevision !== saveRevision) return;
     state.settings = result.settings || payload;
+    globalThis.BilitatoContentSettings.customProviderSettingsSaved(payload, normalizeCustomBaseUrlInput);
     if (state.promptDraft === submittedPromptDraft) state.promptDraft = null;
     state.renderSignature = "";
     applyThemeMode();
@@ -2039,13 +2094,8 @@ async function handleAction(actionNode) {
         const baseUrl = normalizeCustomBaseUrlInput(input?.value);
         if (!baseUrl) throw new Error("请先填写 Base URL");
         if (input) input.value = baseUrl;
-        const permission = await runtimeMessage({
-            action: "ENSURE_OPTIONAL_ORIGIN_PERMISSION",
-            baseUrl,
-            request: true
-        });
-        if (!permission?.granted) throw new Error("本次未完成授权，可以重新点击“授权当前域名”");
-        showToast("域名授权成功");
+        const granted = await requestPanelOrigin(baseUrl);
+        showToast(granted ? "域名授权成功" : "本次未完成授权，可以重新点击“授权当前域名”");
         return;
     }
     if (action === "edit-groq-base-url") {
@@ -2175,8 +2225,8 @@ app.addEventListener("click", async (event) => {
                 return;
             }
         }
-        if (nav.dataset.nav === "CC") await refreshAsrSettingsFromBackground();
-        if (nav.dataset.nav === "copy" || nav.dataset.nav === "export") {
+        if (state.tabId && nav.dataset.nav === "CC") await refreshAsrSettingsFromBackground();
+        if (state.tabId && (nav.dataset.nav === "copy" || nav.dataset.nav === "export")) {
             showActionMenu(nav.dataset.nav, nav);
             return;
         }
@@ -2461,7 +2511,7 @@ chrome.storage.local.get("summaryGenerationMode").then(({ summaryGenerationMode 
 setInterval(() => {
     const activeElement = document.activeElement;
     const isEditingSettings = state.activePage === "settings"
-        && activeElement?.id?.startsWith("setting-")
+        && (activeElement?.id?.startsWith("setting-") || activeElement?.matches("[data-custom-header-name], [data-custom-header-value]"))
         && ["INPUT", "TEXTAREA"].includes(activeElement.tagName);
     if (isEditingSettings) return;
     refreshState({ quiet: true });

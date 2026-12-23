@@ -432,6 +432,195 @@ async function openSidePanel(browserContext, page) {
   return sidepanel;
 }
 
+test("sidepanel prepares a summary from verified page subtitles when activeCid is zero", async ({ browserContext }) => {
+  const { page, panel, prompts } = await openVideo(browserContext);
+  await readSubtitle(panel, 1);
+  const side = await openSidePanel(browserContext, page);
+  await side.evaluate(() => {
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = async (...args) => {
+      const result = await send(...args);
+      if (args[0].action === "GET_BOOTSTRAP" && result.tabState) result.tabState.activeCid = 0;
+      return result;
+    };
+    return refreshState();
+  });
+  await expect.poll(() => side.evaluate(() => getActiveCid())).toBe(0);
+  await requestSummary(side);
+  await expect.poll(() => prompts.length).toBe(1);
+  expect(prompts[0]).toContain(subtitles[1].normalize("NFKC"));
+  await expect.poll(() => side.evaluate(() => state.busy)).toBe("");
+});
+
+test("does not summarize during the gap between a new playurl and the URL change", async ({ browserContext }) => {
+  const { page, panel, generationRequests } = await openVideo(browserContext);
+  await readSubtitle(panel, 1);
+  const worker = browserContext.serviceWorkers()[0];
+  const tabId = await worker.evaluate(async url => (await chrome.tabs.query({ url }))[0].id, videoUrl);
+  await page.evaluate(() => {
+    const button = document.createElement("button");
+    button.className = "video-pod__item";
+    button.dataset.key = "120012";
+    document.body.append(button);
+    button.click();
+    window.postMessage({ type: "BILI_PLAYINFO_DATA", info: {
+      _bvid: "BV1a23456789", _cid: 120012, _p: "1", _partCount: 2,
+      audio: [{ url: "https://e2e.bilivideo.com/next.m4s" }]
+    } }, "*");
+  });
+  const pending = worker.evaluate(id => chrome.tabs.sendMessage(id, {
+    action: "SIDE_PANEL_CONTENT_ACTION", command: "run-subtitle-tasks", tasks: ["summary"]
+  }), tabId);
+  await expect(panel.getByText("正在重新识别当前视频…", { exact: true }).first()).toBeVisible();
+  await page.getByRole("button", { name: "切到第 2 P" }).click();
+  expect(await pending).toMatchObject({ cancelled: true });
+  await readSubtitle(panel, 2);
+  expect(generationRequests).toEqual([]);
+  await expect.poll(() => worker.evaluate(async id => {
+    const key = "videoIdentityRecovery_" + id;
+    return (await chrome.storage.session.get(key))[key]?.at(-1);
+  }, tabId)).toMatchObject({ entry: "sidepanel", task: "summary", result: "PART_CHANGED", navigationChanged: true });
+});
+
+test("rejects a stale sidepanel request after P1 to P2 to P1 even when the CID matches", async ({ browserContext }) => {
+  const { page, panel, generationRequests } = await openVideo(browserContext);
+  await readSubtitle(panel, 1);
+  const worker = browserContext.serviceWorkers()[0];
+  const tabId = await worker.evaluate(async url => (await chrome.tabs.query({ url }))[0].id, videoUrl);
+  const action = (command, extra = {}) => worker.evaluate(({ tabId, command, extra }) =>
+    chrome.tabs.sendMessage(tabId, { action: "SIDE_PANEL_CONTENT_ACTION", command, ...extra }), { tabId, command, extra });
+  const before = await action("get-video-identity");
+  await page.getByRole("button", { name: "切到第 2 P" }).click();
+  await readSubtitle(panel, 2);
+  await browserContext.route("https://api.bilibili.com/x/player/pagelist?**", route => route.fulfill({
+    headers: { "access-control-allow-origin": "https://www.bilibili.com", "access-control-allow-credentials": "true" },
+    json: { code: 0, data: [{ page: 1, cid: 120011 }, { page: 2, cid: 120012 }] }
+  }));
+  const lookup = await worker.evaluate(async id => (await chrome.scripting.executeScript({
+    target: { tabId: id },
+    func: () => {
+      const { bvid, tid, navigationId } = readVideoIdentity();
+      return chrome.runtime.sendMessage({ action: "VERIFY_ROUTE_PART", bvid, tid, navigationId });
+    }
+  }))[0].result, tabId);
+  expect(lookup.identity).toMatchObject({ cid: 120012, partCount: 2 });
+  await page.getByRole("button", { name: "合集 A" }).click();
+  await readSubtitle(panel, 1);
+  const after = await action("get-video-identity");
+  expect(after.navigationId).not.toBe(before.navigationId);
+  expect(after.cid).toBe(before.cid);
+  expect(await action("run-subtitle-tasks", { expected: before, tasks: ["summary"] })).toMatchObject({ cancelled: true });
+  expect(generationRequests).toEqual([]);
+});
+
+test("non-video side panel saves settings and opens Bilibili from video tools", async ({ browserContext }) => {
+  const worker = browserContext.serviceWorkers()[0];
+  const panel = await browserContext.newPage();
+  await panel.setViewportSize({ width: 320, height: 720 });
+  await panel.addInitScript(() => {
+    chrome.tabs.query = async () => [{ id: 123 }];
+  });
+  await panel.goto(new URL("/sidepanel.html", worker.url()).href);
+  await expect(panel.locator("#setting-provider")).toHaveValue("openai");
+  await expect(panel.locator("#setting-model-select option").first()).toBeAttached();
+  await expect(panel.locator("#feedback-content")).toBeAttached();
+  await expect(panel.locator(".side-mode-btn")).toBeHidden();
+  await panel.locator("#setting-api-key").fill("new-test-key");
+  await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings.apiKey)).toBe("new-test-key");
+  for (const nav of ["CC", "summary", "chat", "real", "copy", "export"]) {
+    await panel.locator(`[data-nav="${nav}"]`).click();
+    await expect(panel.getByText("请打开B站页面试试哦")).toBeVisible();
+    await expect(panel.getByRole("button", { name: "打开B站" })).toBeVisible();
+  }
+  await browserContext.route("https://www.bilibili.com/", route => route.fulfill({ body: "Bilibili" }));
+  const opened = browserContext.waitForEvent("page");
+  await panel.getByRole("button", { name: "打开B站" }).click();
+  await expect(await opened).toHaveURL("https://www.bilibili.com/");
+  await panel.locator('[data-nav="settings"]').click();
+  await expect(panel.locator("#setting-api-key")).toHaveValue("new-test-key");
+});
+
+for (const surface of ["embedded", "sidepanel"]) {
+  test(`edits origin-bound custom headers in collapsed advanced settings (${surface})`, async ({ browserContext }) => {
+    const worker = browserContext.serviceWorkers()[0];
+    await worker.evaluate(async () => {
+      const { settings } = await chrome.storage.local.get("settings");
+      await chrome.storage.local.set({ settings: {
+        ...settings, provider: "custom", customBaseUrl: "https://example.org/v1",
+        customModel: "test-model", model: "test-model", providerModels: { custom: "test-model" }
+      } });
+    });
+    const { page, panel } = await openVideo(browserContext);
+    const root = surface === "embedded" ? panel : await openSidePanel(browserContext, page);
+    await root.getByRole("button", { name: "设置", exact: true }).first().click();
+    const advanced = root.locator("details.custom-provider-advanced");
+    await expect(advanced.locator("summary")).toBeVisible();
+    await expect(advanced).not.toHaveAttribute("open", "");
+    await advanced.locator("summary").click();
+    await advanced.locator("[data-custom-header-add]").click();
+    await advanced.locator("[data-custom-header-name]").fill("x-opencode-session");
+    const value = advanced.locator("[data-custom-header-value]");
+    await expect(value).toHaveAttribute("type", "password");
+    await value.fill("{{sessionId}}");
+    const saved = () => worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings.customHeaders);
+    await expect.poll(saved).toEqual([{ name: "x-opencode-session", value: "{{sessionId}}" }]);
+    await advanced.locator("input[id$='-base-url']").fill("https://other.example/v1");
+    await advanced.locator("input[id$='-base-url']").blur();
+    await expect(value).toHaveCount(0);
+    await expect.poll(saved).toEqual([]);
+  });
+}
+
+test("reuses the custom session header for two chat turns on the same part", async ({ browserContext }) => {
+  await browserContext.serviceWorkers()[0].evaluate(async () => {
+    const { settings } = await chrome.storage.local.get("settings");
+    await chrome.storage.local.set({ settings: {
+      ...settings, provider: "custom", customBaseUrl: "https://api.openai.com/v1",
+      customHeadersOrigin: "https://api.openai.com", customModel: "test-model",
+      customHeaders: [{ name: "x-opencode-session", value: "{{sessionId}}" }]
+    } });
+  });
+  const ids = [];
+  const { panel } = await openVideo(browserContext, { configureRoutes: async () => {
+    await browserContext.route("https://api.openai.com/v1/chat/completions", route => {
+      ids.push(route.request().headers()["x-opencode-session"]);
+      const chunk = JSON.stringify({ choices: [{ delta: { content: "answer" + ids.length } }] });
+      return route.fulfill({ contentType: "text/event-stream", body: `data: ${chunk}\n\ndata: [DONE]\n\n` });
+    });
+  } });
+  await readSubtitle(panel, 1);
+  await panel.getByRole("button", { name: "聊天", exact: true }).click();
+  for (const turn of [1, 2]) {
+    await panel.locator("#chat-input").fill("question" + turn);
+    await panel.locator('[data-action="chat-send"]').click();
+    await expect(panel.locator(".chat-item.assistant").last()).toHaveText("answer" + turn);
+  }
+  expect(ids[0]).toMatch(/^[a-f0-9-]{36}$/);
+  expect(ids[1]).toBe(ids[0]);
+});
+
+test("requests custom origin directly from the side panel click and allows retry", async ({ browserContext }) => {
+  const { page } = await openVideo(browserContext);
+  const panel = await openSidePanel(browserContext, page);
+  await panel.locator('[data-nav="settings"]').first().click();
+  await panel.locator("#setting-provider").selectOption("custom", { force: true });
+  await panel.locator("#setting-base-url").fill("http://127.0.0.1:8899/v1");
+  await panel.evaluate(() => {
+    window.requests = [];
+    chrome.permissions.request = async ({ origins }) => {
+      window.requests.push({ origins, active: navigator.userActivation.isActive });
+      return window.requests.length > 1;
+    };
+  });
+  const grant = panel.locator('[data-action="authorize-custom-origin"]');
+  await grant.click();
+  await expect(panel.getByText(/本次未完成授权/).first()).toBeVisible();
+  await grant.click();
+  await expect(panel.getByText("域名授权成功").first()).toBeVisible();
+  const request = { origins: ["http://127.0.0.1:8899/*"], active: true };
+  expect(await panel.evaluate(() => window.requests)).toEqual([request, request]);
+});
+
 for (const surface of ["embedded", "sidepanel", "language menu"]) {
 test(`keeps the original after invalid translation and retries via ${surface}`, async ({ browserContext }) => {
   let calls = 0;
@@ -853,8 +1042,25 @@ test("replies in the existing feedback thread and uploads three compressed scree
   }
 });
 
-test("shows the current chapter above the progress bar without hovering", async ({ browserContext }) => {
+for (const fallback of [false, true]) test(`shows the current chapter above the progress bar without hovering (${fallback ? "fallback" : "native"})`, async ({ browserContext }) => {
   const { page, panel } = await openVideo(browserContext);
+  if (fallback) {
+    await browserContext.serviceWorkers()[0].evaluate(async url => {
+      const [tab] = await chrome.tabs.query({ url });
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          delete HTMLElement.prototype.showPopover;
+          delete HTMLElement.prototype.hidePopover;
+          const query = document.querySelector.bind(document);
+          document.querySelector = selector => {
+            if (selector.includes(":popover-open")) throw new SyntaxError("unsupported selector");
+            return query(selector);
+          };
+        }
+      });
+    }, page.url());
+  }
   await page.evaluate(async () => {
     const video = document.querySelector("video");
     const samples = 12 * 8000;
@@ -895,6 +1101,7 @@ test("shows the current chapter above the progress bar without hovering", async 
   await label.click();
   const list = page.locator("#segments-float-window");
   await expect(list).toBeVisible();
+  if (fallback) await expect(list).toHaveClass(/is-fallback-open/);
   await expect(track).not.toHaveAttribute("data-clicked", "true");
   await page.keyboard.press("Escape");
   await expect(list).toBeHidden();
@@ -920,8 +1127,11 @@ test("shows the current chapter above the progress bar without hovering", async 
   await expect(label).toBeHidden();
   await page.locator("video").evaluate((video) => { video.currentTime = 1; });
   await expect(label).toBeVisible();
+  await label.click();
+  await expect(list).toBeVisible();
   await track.evaluate(node => node.classList.add("bpx-player-progress-schedule-segment"));
   await expect(track.locator(".segment-marker-layer")).toHaveCount(0);
+  await expect(list).toBeHidden();
   await expect(panel.getByRole("button", { name: /测试章节/ })).toBeVisible();
   await track.evaluate(node => node.classList.remove("bpx-player-progress-schedule-segment"));
   await expect(label).toBeVisible();
@@ -953,6 +1163,22 @@ test("shows the current chapter above the progress bar without hovering", async 
       await expect(label).toBeVisible();
     }
   }
+});
+
+test("hides the wide button in web fullscreen and restores it on exit", async ({ browserContext }) => {
+  const { page } = await openVideo(browserContext);
+  const button = page.locator("#__bili_ai_wide_side_panel_button__");
+  await page.evaluate(() => {
+    const right = document.querySelector(".right-container");
+    right.id = "danmukuBox";
+    right.style.marginTop = "120px";
+    document.querySelector("#bilibili-player").style.width = "700px";
+  });
+  await expect(button).toBeVisible();
+  await page.evaluate(() => document.body.classList.add("player-mode-web"));
+  await expect(button).toBeHidden();
+  await page.evaluate(() => document.body.classList.remove("player-mode-web"));
+  await expect(button).toBeVisible();
 });
 
 for (const mode of ["expanded", "collapsed", "disabled"]) {

@@ -298,6 +298,39 @@ describe("contentErrorReporter", () => {
     }
   });
 
+  it("filters page script noise, preserves plugin frames and samples unknown sources independently", async () => {
+    const handlers = {};
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("window", { addEventListener: (name, handler) => { handlers[name] = handler; } });
+    vi.stubGlobal("chrome", { runtime: { getURL: () => "chrome-extension://own-id/", sendMessage } });
+    vi.useFakeTimers();
+    try {
+      vi.resetModules();
+      await import("../content/contentErrorReporter.js");
+      const page = { message: "Script error.", filename: "https://s1.hdslb.com/bfs/static/nc/nc-loader.js", lineno: 42 };
+      handlers.error(page);
+      handlers.error({ ...page, filename: "chrome-extension://other-id/script.js" });
+      expect(sendMessage).not.toHaveBeenCalled();
+      const mixed = { ...page, error: { message: page.message, stack: "at render (chrome-extension://own-id/content.js:2:1)" } };
+      handlers.error(mixed);
+      handlers.error(mixed);
+      handlers.error({ ...page, message: "Unexpected plugin failure" });
+      expect(sendMessage).toHaveBeenCalledTimes(3);
+      const unknown = { ...page, filename: "https://other.test/a.js?private=1" };
+      handlers.error(unknown);
+      handlers.error({ ...unknown, filename: "https://other.test/b.js" });
+      vi.advanceTimersByTime(599999);
+      handlers.error({ ...unknown, filename: "https://other.test/a.js?private=2" });
+      expect(sendMessage).toHaveBeenCalledTimes(5);
+      vi.advanceTimersByTime(1);
+      handlers.error(unknown);
+      expect(sendMessage).toHaveBeenCalledTimes(6);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("ignores unattributed Firefox Text-node append errors but keeps extension-owned ones", () => {
     globalThis.chrome = {
       runtime: { getURL: () => "moz-extension://bilitato-id/" }

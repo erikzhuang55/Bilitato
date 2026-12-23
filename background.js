@@ -1,7 +1,7 @@
 import "./content/partCache.js";
 import SubtitleProcessor from "./utils/subtitleProcessor.js";
 import { robustJSONParse } from "./utils/jsonParse.js";
-import { callAI, callAIStream, isDeepSeekV4Model, PROVIDERS, resolveMaxOutputTokens, resolveProviderScopedModel } from "./utils/providerAdapter.js";
+import { callAI, callAIStream, customSessionSettings, normalizeCustomHeaders, isDeepSeekV4Model, PROVIDERS, resolveMaxOutputTokens, resolveProviderScopedModel } from "./utils/providerAdapter.js";
 import {
     DEFAULT_REMOTE_CONFIG,
     isRemoteConfigCacheFresh,
@@ -1089,6 +1089,8 @@ async function submitFeedbackFromContent(msg, sender) {
         cid: Number(route?.route_cid ?? tabState?.activeCid ?? 0),
         navigationId: tabState?.subtitleNavigationId
     }) : null;
+    const identityEvents = includeLogs ? await asrSummaryDiagnostics.readRecovery(tabId,
+        normalizeBvid(route?.route_bvid || msg.bvid || tabState?.activeBvid)) : null;
     const now = new Date().toISOString();
     const table = settings.supabaseFeedbackTable || SUPABASE_DEFAULT_FEEDBACK_TABLE;
     const feedbackId = crypto.randomUUID();
@@ -1105,6 +1107,7 @@ async function submitFeedbackFromContent(msg, sender) {
         logs,
         metadata: {
             ...(asrSummaryDiagnostic ? { asr_summary_diagnostic: asrSummaryDiagnostic } : {}),
+            ...(identityEvents?.length ? { video_identity_recovery: identityEvents } : {}),
             tab_id: tabId || 0,
             url: sender?.tab?.url || "",
             user_agent: navigator.userAgent || "",
@@ -1287,6 +1290,23 @@ function getAIQueue(component) {
 const inFlight = new Map();
 const globalLogs = [];
 const asrSummaryDiagnostics = createAsrSummaryDiagnostics(chrome.storage.session);
+
+async function recordIdentityRecovery(tabId, detail) {
+    const event = {
+        task: asrDiagnosticCode(String(detail.task).toUpperCase(), "UNKNOWN").toLowerCase(),
+        result: asrDiagnosticCode(detail.result, "IDENTITY_UNKNOWN"),
+        entry: detail.entry === "sidepanel" ? "sidepanel" : "embedded",
+        bvid: normalizeBvid(detail.bvid),
+        currentBvid: normalizeBvid(detail.currentBvid),
+        navigationChanged: !!detail.navigationChanged
+    };
+    for (const field of ["cid", "tid", "currentPart", "pageCid", "initialAudioCid", "playerCid", "pagelistCid",
+        "subtitleCid", "routeAgeMs", "attempts", "elapsedMs"]) {
+        const value = Number(detail[field]);
+        if (Number.isSafeInteger(value) && value >= 0) event[field] = value;
+    }
+    await asrSummaryDiagnostics.recordRecovery(tabId, event);
+}
 const MAX_LOGS = 2000;
 const lastSubtitleSync = new Map();
 const chatAbortControllers = new Map();
@@ -2509,6 +2529,18 @@ async function handleMessage(msg, sender) {
         const result = await ContentProvider.transcribeFallback(tabId, msg.payload || {});
         return result;
     }
+    if (msg.action === "VIDEO_IDENTITY_RECOVERY" && sender.tab?.id) {
+        await recordIdentityRecovery(sender.tab.id, msg.detail);
+        return {};
+    }
+    if (msg.action === "VERIFY_ROUTE_PART" && sender.tab?.id) {
+        const current = await chrome.tabs.sendMessage(sender.tab.id, {
+            action: "SIDE_PANEL_CONTENT_ACTION", command: "get-video-identity"
+        }).catch(() => null);
+        if (!current?.ok || current.switching || !current.rawBvid || current.bvid !== msg.bvid
+            || current.navigationId !== msg.navigationId || current.tid !== msg.tid) return {};
+        return { identity: await resolveBiliPagelistIdentityInPage(sender.tab.id, current.rawBvid, current.tid) };
+    }
     if (msg.action === "ASR_SUMMARY_PAGE_DIAGNOSTIC" && sender.tab?.id) {
         const bvid = normalizeBvid(msg.bvid);
         const cid = Number(msg.cid || 0);
@@ -2817,7 +2849,8 @@ async function handleMessage(msg, sender) {
         const large = whole && (lines.length > 40 || lines.join("").length > 3000);
         let result;
         try {
-            result = await callAIWithTimeoutStream({ ...settings, wholeSubtitle: whole, largeSubtitle: large },
+            const translationSettings = customSessionSettings(settings, { origin: settings.customHeadersOrigin, id: msg.sessionId });
+            result = await callAIWithTimeoutStream({ ...translationSettings, wholeSubtitle: whole, largeSubtitle: large },
                 [{ role: "user", content: prompt }], whole ? 180000 : TASK_TIMEOUT_MS,
                 translationProgressReporter(sender.tab.id, msg.requestId, lines.length), null, {
                     tabId: sender.tab.id, component: "translation",
@@ -3230,10 +3263,10 @@ async function fetchBiliPlayUrlForTab(tabId, identity, options = {}) {
     const results = await chrome.scripting.executeScript({
         target: { tabId },
         world: "MAIN",
-        func: (baseUrl, query) => new Promise((resolve, reject) => {
+        func: (baseUrl, query, timeoutMs) => new Promise((resolve, reject) => {
             const callbackName = `__bilitatoPlayurl_${Date.now()}_${Math.random().toString(36).slice(2)}`;
             const script = document.createElement("script");
-            const timeoutId = setTimeout(() => finish(new Error("B站播放接口请求超时")), 8000);
+            const timeoutId = setTimeout(() => finish(new Error("B站播放接口请求超时")), timeoutMs);
             const finish = (error, value) => {
                 clearTimeout(timeoutId);
                 script.remove();
@@ -3247,7 +3280,7 @@ async function fetchBiliPlayUrlForTab(tabId, identity, options = {}) {
             script.src = `${baseUrl}?${params.toString()}`;
             (document.head || document.documentElement).appendChild(script);
         }),
-        args: [BILI_PLAYURL_API, params]
+        args: [BILI_PLAYURL_API, params, Math.max(1, Number(options.timeoutMs) || 8000)]
     });
     const json = results?.[0]?.result || {};
     if (Number(json?.code || 0) !== 0) {
@@ -3663,6 +3696,136 @@ async function rememberMimoTokenPlanRegion(region) {
     });
 }
 
+async function recoverAsrAudioIdentity(tabId, scope, mismatch, signal, identityDeadline) {
+    const started = Date.now();
+    const suppliedDeadline = Number(identityDeadline);
+    const deadline = Number.isFinite(suppliedDeadline) && suppliedDeadline > 0
+        ? Math.min(started + 7000, suppliedDeadline)
+        : started + 7000;
+    const requestedPart = String(scope.tid || 1);
+    let attempts = 0;
+    let route = null;
+    let pagelistCid = 0;
+    let playerLagged = false;
+    let observedRoute = false;
+    let observedConflict = false;
+
+    const boundedRead = async (read, limit = 7000) => {
+        const remaining = Math.min(limit, deadline - Date.now());
+        if (remaining <= 0) return null;
+        let timer;
+        try {
+            return await Promise.race([
+                Promise.resolve().then(read).catch(() => null),
+                new Promise(resolve => { timer = setTimeout(() => resolve(null), remaining); })
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    };
+    const readRoute = (waitMs = 0) => boundedRead(() => chrome.tabs.sendMessage(tabId, {
+        action: "SIDE_PANEL_CONTENT_ACTION",
+        command: "get-video-identity",
+        ...(waitMs ? { waitMs, navigationId: scope.navigationId, cid: scope.cid } : {})
+    }), 600 + waitMs);
+    const classifyRouteChange = current => {
+        if (current?.ok) {
+            if (current.bvid && normalizeBvid(current.bvid) !== scope.bvid) return "VIDEO_CHANGED";
+            if (current.tid && String(current.tid) !== requestedPart && normalizeBvid(current.bvid) === scope.bvid) return "PART_CHANGED";
+            if (current.navigationId && current.navigationId !== scope.navigationId) return "NAVIGATION_CANCELLED";
+        }
+        return signal?.aborted ? "NAVIGATION_CANCELLED" : "";
+    };
+    const sameRoute = current => current?.ok && !current.switching
+        && !!scope.navigationId && current.navigationId === scope.navigationId
+        && normalizeBvid(current.bvid) === scope.bvid
+        && !!current.tid && String(current.tid) === requestedPart;
+    const samePlayer = current => {
+        const playerCid = Number(current?.playerCid || 0);
+        const playerBvid = normalizeBvid(current?.playerBvid);
+        const playerPart = String(current?.playerPart || "");
+        return (!playerCid || playerCid === scope.cid)
+            && (!playerBvid || playerBvid === scope.bvid)
+            && (!playerPart || playerPart === requestedPart);
+    };
+    const complete = async (result, media = null) => {
+        const detail = {
+            task: "transcribe",
+            entry: scope.entry,
+            result,
+            attempts,
+            elapsedMs: Date.now() - started,
+            bvid: scope.bvid,
+            cid: scope.cid,
+            tid: requestedPart,
+            pageCid: Number(route?.cid || 0),
+            playerCid: Number(route?.playerCid || 0),
+            pagelistCid,
+            initialAudioCid: Number(mismatch.audio_cid || 0),
+            currentBvid: normalizeBvid(route?.bvid),
+            currentPart: String(route?.tid || ""),
+            routeAgeMs: Number(route?.routeAgeMs || 0),
+            navigationChanged: !!(route?.navigationId && route.navigationId !== scope.navigationId)
+        };
+        await recordIdentityRecovery(tabId, detail);
+        return { result, media, detail };
+    };
+    for (const delay of [0, 300, 800, 1600, 3000]) {
+        const waitMs = Math.min(delay, deadline - Date.now());
+        const waitForPlayer = waitMs > 0 && sameRoute(route) && !samePlayer(route);
+        if (waitMs > 0 && !waitForPlayer) {
+            await new Promise(resolve => setTimeout(resolve, waitMs));
+        }
+        if (Date.now() >= deadline) break;
+        attempts += 1;
+        route = await readRoute(waitForPlayer ? waitMs : 0);
+        const changed = classifyRouteChange(route);
+        if (changed) return complete(changed);
+        if (!sameRoute(route)) continue;
+        observedRoute = true;
+        const rawBvid = String(route.rawBvid || route.bvid);
+        if (!pagelistCid) {
+            const canonical = await boundedRead(() => resolveBiliPagelistIdentityInPage(tabId, rawBvid, requestedPart), 2200);
+            pagelistCid = Number(canonical?.cid || 0);
+            route = await readRoute();
+            const changedAfterLookup = classifyRouteChange(route);
+            if (changedAfterLookup) return complete(changedAfterLookup);
+            if (!sameRoute(route)) continue;
+        }
+        if (!pagelistCid) continue;
+        if (pagelistCid !== scope.cid || !(scope.cid > 0)) {
+            return complete("IDENTITY_CONFLICT");
+        }
+        if (!samePlayer(route)) {
+            playerLagged = true;
+            observedConflict = true;
+            continue;
+        }
+        const identity = { rawBvid, bvid: scope.bvid, cid: scope.cid, page: Number(requestedPart) };
+        const data = await boundedRead(() => fetchBiliPlayUrlForTab(tabId, identity, {
+            fnval: 16,
+            timeoutMs: Math.max(1, deadline - Date.now())
+        }));
+        route = await readRoute();
+        const changedAfterFetch = classifyRouteChange(route);
+        if (changedAfterFetch) return complete(changedAfterFetch);
+        if (!sameRoute(route) || !samePlayer(route) || !data) continue;
+        const audio = buildCompatAudioPayload(data, identity).streams[0];
+        if (!audio?.url) continue;
+        return complete(playerLagged ? "PLAYER_SYNC_RECOVERED" : "STALE_PAGE_STATE_RECOVERED", {
+            url: audio.url,
+            urls: audio.urls,
+            source: "playurl_api_audio",
+            pageBvid: scope.bvid,
+            cid: scope.cid,
+            page: Number(requestedPart),
+            tid: requestedPart
+        });
+    }
+    if (signal?.aborted) return complete("NAVIGATION_CANCELLED");
+    return complete(observedConflict ? "IDENTITY_CONFLICT" : (observedRoute ? "IDENTITY_TIMEOUT" : "IDENTITY_UNKNOWN"));
+}
+
 class ContentProvider {
     static async transcribeFallback(tabId, payload) {
         const tabState = await getTabState(tabId);
@@ -3762,13 +3925,7 @@ class ContentProvider {
                     ...payloadAudioSummary
                 }
             });
-            await updateProgressState({
-                activeBvid: bvid,
-                activeCid: Number.isFinite(cid) ? cid : 0,
-                activeTid: tid || null,
-                transcriptionProgress: 5,
-                updatedAt: Date.now()
-            });
+            await updateProgressState({ transcriptionProgress: 5, updatedAt: Date.now() });
             await notifyProgress({ stage: "start", level: "info", text: "正在转录音轨...", progress: 5 });
             if (asrProvider === "groq") {
                 await updateProgressState({ transcriptionProgress: 12, updatedAt: Date.now() });
@@ -3796,30 +3953,33 @@ class ContentProvider {
                     media_source: String(media?.source || selectionError?.sentryContext?.media_source || "")
                 };
                 logASR.warn("asr_audio_source_identity_mismatch", { bvid, task: "asr", detail: mismatch });
-                const assertSameNavigation = async () => {
-                    const active = await getTabState(tabId);
-                    if (operationController.signal.aborted || (navigationId && active?.subtitleNavigationId !== navigationId)) {
-                        throw createAppError("ABORTED", "已取消旧分 P 的转录");
-                    }
-                };
-                await assertSameNavigation();
                 await notifyProgress({ stage: "identity_check", level: "info", text: "正在确认当前视频…", progress: 12 });
-                await new Promise(resolve => setTimeout(resolve, 750));
-                await assertSameNavigation();
-                const current = await getCurrentBiliVideoIdentity(tabId);
-                await assertSameNavigation();
-                if (cid > 0 && current.bvid === bvid && current.cid === cid) {
-                    const refreshed = await this.extractAudioSourceFromTab(tabId, { bvid, asrProvider }, { playUrlOnly: true });
-                    await assertSameNavigation();
-                    if (Number(refreshed?.cid) === cid && normalizeBvid(refreshed.pageBvid) === bvid && matchesPart(refreshed)) {
-                        media = refreshed;
-                    }
+                const recovery = await recoverAsrAudioIdentity(tabId, { ...scope, tid, entry: payload.entry }, mismatch, operationController.signal, payload?.identityDeadline);
+                if (diagnostic.id) await asrSummaryDiagnostics.record(tabId, diagnostic, "identity_recovery", recovery.detail);
+                if (["VIDEO_CHANGED", "PART_CHANGED", "NAVIGATION_CANCELLED"].includes(recovery.result)) {
+                    throw createAppError("ABORTED", "已取消旧分 P 的转录");
                 }
+                media = recovery.media;
                 if (!matchesPart(media)) {
                     throw attachSentryContext(selectionError || createAppError("PART_IDENTITY_MISMATCH", "音轨与当前分 P 不一致，请重试"), {
-                        ...mismatch, current_cid: current.cid
+                        ...mismatch,
+                        current_cid: recovery.detail.pageCid,
+                        identity_recovery_result: recovery.result,
+                        identity_entry: payload.entry || "embedded",
+                        identity_retry_count: recovery.detail.attempts,
+                        identity_recovery_ms: recovery.detail.elapsedMs,
+                        identity_player_cid: recovery.detail.playerCid,
+                        identity_pagelist_cid: recovery.detail.pagelistCid,
+                        identity_current_part: recovery.detail.currentPart,
+                        identity_requested_part: recovery.detail.tid,
+                        identity_route_age_ms: recovery.detail.routeAgeMs,
+                        identity_navigation_changed: recovery.detail.navigationChanged
                     });
                 }
+            }
+            const activeIdentity = await getTabState(tabId);
+            if (operationController.signal.aborted || (navigationId && activeIdentity?.subtitleNavigationId !== navigationId)) {
+                throw createAppError("ABORTED", "已取消旧分 P 的转录");
             }
             const effectiveCid = Number(media?.cid || media?.pageCid || cid || 0);
             const effectiveTid = media?.tid || media?.page || tid || null;
@@ -5432,6 +5592,8 @@ function normalizeTaskContext(raw) {
         tid,
         partCount,
         partKey,
+        navigationId: String(source.navigationId || ""),
+        entry: source.entry === "sidepanel" ? "sidepanel" : "embedded",
         videoDuration: {
             totalSeconds: Number.isFinite(totalSeconds) && totalSeconds > 0 ? Math.floor(totalSeconds) : 0,
             formattedTime
@@ -5565,6 +5727,9 @@ async function runTasksForTab(tabId, tasks, force, taskContext = {}, requestedBv
         });
         await captureTaskFailureToSentry(error, {
             source: "task_final_failure",
+            identity_entry: taskContext.entry,
+            requested_cid: taskContext.cid,
+            identity_requested_part: taskContext.tid,
             task,
             task_id: taskId,
             ...(diagnosticId ? { diagnostic_id: diagnosticId } : {}),
@@ -5597,6 +5762,27 @@ function recordAsrSummaryCacheSelection(tabId, bvid, context, cache, rawCache) {
     });
 }
 
+async function assertTaskRoute(tabId, bvid, context) {
+    if (!context?.navigationId) return;
+    const current = await chrome.tabs.sendMessage(tabId, {
+        action: "SIDE_PANEL_CONTENT_ACTION", command: "get-video-identity"
+    }).catch(() => null);
+    if (!current?.ok || current.switching || current.navigationId !== context.navigationId
+        || normalizeBvid(current.bvid) !== bvid || String(current.tid) !== String(context.tid || 1)
+        || (current.cid && context.cid && Number(current.cid) !== Number(context.cid))) {
+        const result = current?.bvid && normalizeBvid(current.bvid) !== bvid ? "VIDEO_CHANGED"
+            : current?.tid && String(current.tid) !== String(context.tid || 1) ? "PART_CHANGED"
+            : current?.navigationId === context.navigationId && !current.switching ? "IDENTITY_CONFLICT" : "NAVIGATION_CANCELLED";
+        await recordIdentityRecovery(tabId, {
+            task: "summary", entry: context.entry, result, bvid, cid: context.cid, tid: context.tid,
+            currentBvid: current?.bvid, currentPart: current?.tid, pageCid: current?.cid,
+            playerCid: current?.playerCid, navigationChanged: current?.navigationId !== context.navigationId
+        });
+        throw createAppError(result === "IDENTITY_CONFLICT" ? "VIDEO_IDENTITY_RECOVERY_FAILED" : "ABORTED",
+            result === "IDENTITY_CONFLICT" ? "暂时无法确认当前分 P，请刷新页面后再试。" : "已取消旧分 P 的任务");
+    }
+}
+
 async function executeTasksForTab(tabId, tasks, force, taskContext = {}, requestedBvid = "", settingsOverride = null) {
     const tabState = await getTabState(tabId);
     const bvid = normalizeBvid(requestedBvid || tabState?.activeBvid);
@@ -5623,6 +5809,7 @@ async function executeTasksForTab(tabId, tasks, force, taskContext = {}, request
         ...(tasks.some((task) => ["summary", "segments", "rumors"].includes(task)) ? ["subtitle"] : [])
     ])];
     await hydrateCloudCacheIfNeeded(bvid, hydrateTasks, resolvedSettings, taskContext);
+    if (taskContext.navigationId) await assertTaskRoute(tabId, bvid, taskContext);
     const hasSummarySegments = tasks.includes("summary") && tasks.includes("segments");
     const otherTasks = tasks.filter((task) => !(hasSummarySegments && (task === "summary" || task === "segments")));
     const taskResults = {};
@@ -5669,6 +5856,7 @@ async function executeTasksForTab(tabId, tasks, force, taskContext = {}, request
 }
 
 async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {}) {
+    settings = customSessionSettings(settings);
     const identity = resolvePartContext(bvid, taskContext);
     if (!force) {
         await hydrateCloudCacheIfNeeded(bvid, [task], settings, identity);
@@ -5718,6 +5906,7 @@ async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {
     }, settings);
     try {
         const result = await runWithDedup(key, () => requestTaskResult(bvid, task, settings, usageTaskContext));
+        if (taskContext.navigationId) await assertTaskRoute(tabId, bvid, taskContext);
         await mergeCacheByBvid(bvid, {
             cid: identity.cid,
             tid: identity.tid,
@@ -5970,6 +6159,7 @@ async function runChatForTab(tabId, text, messageId, requestedBvid = "", taskCon
     });
     if (!cache) throw createMissingSubtitleError();
     const history = Array.isArray(cache.history) ? cache.history : [];
+    const chatSettings = customSessionSettings(resolvedSettings, history.at(-1)?.customSession);
     const key = `${identity.partKey}|chat|${messageId}`;
     const startedAt = Date.now();
     const taskId = createUsageTaskId("chat");
@@ -5995,7 +6185,7 @@ async function runChatForTab(tabId, text, messageId, requestedBvid = "", taskCon
             const conversation = recent.map((item) => `${item.role === "assistant" ? "助手" : "用户"}：${item.content}`).join("\n");
             const prompt = `你是 B 站视频助手。基于字幕回答用户的问题，回答要准确、简洁。\n字幕：\n${subtitleText}\n历史：\n${conversation}\n用户问题：${text}`;
             logAIPromptBuilt({ bvid, task: "chat", provider: resolvedSettings.provider, mode: "chat", prompt, promptSettings: resolvedSettings.promptSettings });
-            const aiRes = await callAIWithTimeout(resolvedSettings, [{ role: "user", content: prompt }], TASK_TIMEOUT_MS, { tabId, component: "chat", bvid });
+            const aiRes = await callAIWithTimeout(chatSettings, [{ role: "user", content: prompt }], TASK_TIMEOUT_MS, { tabId, component: "chat", bvid });
             lastMetrics = aiRes.metrics || null;
             await appendMetrics(bvid, tabId, "chat", aiRes.metrics, identity);
             const answerText = requireChatAnswer(aiRes);
@@ -6005,7 +6195,7 @@ async function runChatForTab(tabId, text, messageId, requestedBvid = "", taskCon
         const mergedHistory = [
             ...history,
             { id: `u_${messageId}`, role: "user", content: text, createdAt: Date.now() },
-            { id: `a_${messageId}`, role: "assistant", content: answer, metrics: lastMetrics || null, createdAt: Date.now() }
+            { id: `a_${messageId}`, role: "assistant", content: answer, metrics: lastMetrics || null, createdAt: Date.now(), customSession: chatSettings.customSession }
         ];
         await mergeCacheByBvid(bvid, { cid: identity.cid, tid: identity.tid, partCount: identity.partCount, history: mergedHistory, updatedAt: Date.now() });
         await promotePendingSinglePartCacheForTab(bvid, tabId);
@@ -6090,10 +6280,6 @@ async function runChatForPort(port, msg) {
     const requestedReasoningEffort = ["auto", "low", "medium", "high"].includes(String(msg?.reasoningEffort || "").toLowerCase())
         ? String(msg.reasoningEffort).toLowerCase()
         : "auto";
-    const chatSettings = {
-        ...resolvedSettings,
-        reasoningEffort: requestedReasoningEffort === "auto" ? "" : requestedReasoningEffort
-    };
     await hydrateCloudCacheIfNeeded(bvid, ["subtitle"], resolvedSettings, identity);
     const rawCache = await getCache(bvid);
     const cache = getPartCacheForContext(rawCache, bvid, identity);
@@ -6107,6 +6293,10 @@ async function runChatForPort(port, msg) {
     });
     if (!cache) throw createMissingSubtitleError();
     const history = Array.isArray(cache.history) ? cache.history : [];
+    const chatSettings = {
+        ...customSessionSettings(resolvedSettings, history.at(-1)?.customSession),
+        reasoningEffort: requestedReasoningEffort === "auto" ? "" : requestedReasoningEffort
+    };
     const key = `${identity.partKey}|chat_stream|${messageId}`;
     const abortKey = `${tabId}|${messageId}`;
     const abortController = new AbortController();
@@ -6152,7 +6342,7 @@ async function runChatForPort(port, msg) {
         const mergedHistory = [
             ...history,
             { id: `u_${messageId}`, role: "user", content: text, createdAt: Date.now() },
-            { id: `a_${messageId}`, role: "assistant", content: answer, metrics: lastMetrics || null, createdAt: Date.now() }
+            { id: `a_${messageId}`, role: "assistant", content: answer, metrics: lastMetrics || null, createdAt: Date.now(), customSession: chatSettings.customSession }
         ];
         await mergeCacheByBvid(bvid, { cid: identity.cid, tid: identity.tid, partCount: identity.partCount, history: mergedHistory, updatedAt: Date.now() });
         await promotePendingSinglePartCacheForTab(bvid, tabId);
@@ -8152,6 +8342,7 @@ async function applySummarySegmentsResults(tabId, bvid, results, options = {}) {
     }
 
     if (Object.keys(cachePatch).length) {
+        if (options.taskContext?.navigationId) await assertTaskRoute(tabId, bvid, options.taskContext);
         await mergeCacheByBvid(bvid, { ...cachePatch, updatedAt: Date.now() });
         await promotePendingSinglePartCacheForTab(bvid, tabId);
     }
@@ -11310,11 +11501,20 @@ function normalizeSettings(settings, providerCatalog = PROVIDERS) {
     delete base.customAsrBaseUrl;
     delete base.customAsrApiKey;
     delete base.customAsrModel;
+    delete base.customSession;
     const customProtocol = String(base.customProtocol || "openai").toLowerCase() === "claude" ? "claude" : "openai";
     const rawCustomBaseUrl = String(base.customBaseUrl || "").trim();
     const customBaseUrl = /^(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(rawCustomBaseUrl)
         ? `http://${rawCustomBaseUrl.replace(/^\/+/, "")}`
         : ensureHttpsUrlPrefix(rawCustomBaseUrl);
+    let customHeadersOrigin = "";
+    if (base.customHeadersOrigin && customBaseUrl) {
+        try {
+            const origin = new URL(customBaseUrl).origin;
+            if (origin === base.customHeadersOrigin) customHeadersOrigin = origin;
+        } catch (_) {}
+    }
+    const customHeaders = customHeadersOrigin ? normalizeCustomHeaders(base.customHeaders) : [];
     const customModel = String(base.customModel || "").trim();
     const provider = String(base.provider || DEFAULT_SETTINGS.provider || "modelscope").trim() || "modelscope";
     const providerApiKeysRaw = base.providerApiKeys && typeof base.providerApiKeys === "object" ? base.providerApiKeys : {};
@@ -11396,6 +11596,8 @@ function normalizeSettings(settings, providerCatalog = PROVIDERS) {
         sentryEnabled,
         sentryDsn,
         customBaseUrl,
+        customHeaders,
+        customHeadersOrigin,
         customProtocol,
         customModel,
         asrProvider,

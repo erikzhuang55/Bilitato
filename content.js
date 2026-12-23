@@ -125,102 +125,7 @@ function getProviderModelOptions(providerKey) {
     if (Array.isArray(remoteModels) && remoteModels.length) {
         return prioritizeRecommendedProviderModels(key, remoteModels);
     }
-    const options = {
-        modelscope: [
-            "Qwen/Qwen3.8-Flash-Next",
-            "Qwen/Qwen3.8-27B",
-            "Qwen/Qwen3.5-397B-A17B",
-            "Qwen/Qwen3.5-122B-A10B",
-            "Qwen/Qwen3.5-35B-A3B",
-            "Qwen/Qwen3.5-27B",
-            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "deepseek-ai/DeepSeek-V4-Pro-0813",
-            "Qwen/Qwen4-35B-A3B"
-        ],
-        zhipu: [
-            "glm-5.3",
-            "glm-5.3-flash",
-            "glm-5.2",
-            "glm-5-turbo",
-            "glm-5.1",
-            "glm-5",
-            "glm-4.7",
-            "glm-4.6",
-            "glm-4.5"
-        ],
-        gemini: [
-            "gemini-3.8-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
-            "gemini-3.1-pro-preview",
-            "gemini-3-flash-preview",
-            "gemini-2.5-flash-lite"
-        ],
-        openai: [
-            "gpt-6.2-sol",
-            "gpt-6.2-astra",
-            "gpt-6.1-sol",
-            "gpt-6.1-terra",
-            "gpt-6-astra",
-            "gpt-6-luna",
-            "gpt-5.6",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-5.5",
-            "gpt-5.4",
-            "gpt-5.4-mini",
-            "gpt-5.2"
-        ],
-        openrouter: [
-            "openrouter/auto",
-            "openrouter/free",
-            "~openai/gpt-latest",
-            "~openai/gpt-mini-latest",
-            "openai/gpt-6.2-sol",
-            "openai/gpt-6.1-sol",
-            "openai/gpt-6-astra",
-            "openai/gpt-6-luna",
-            "openai/gpt-5.5",
-            "openai/gpt-chat-latest",
-            "~anthropic/claude-sonnet-latest",
-            "anthropic/claude-sonnet-5.5",
-            "anthropic/claude-opus-5.5",
-            "anthropic/claude-opus-4.7",
-            "~google/gemini-pro-latest",
-            "~google/gemini-flash-latest",
-            "google/gemini-4-neon",
-            "google/gemini-3.8-flash",
-            "qwen/qwen3.7-max",
-            "deepseek/deepseek-v4-pro",
-            "deepseek/deepseek-v3.2",
-            "moonshotai/kimi-k3",
-            "moonshotai/kimi-k3.1-pro",
-            "z-ai/glm-5.2",
-            "z-ai/glm-5.1",
-            "x-ai/grok-4.3",
-            "x-ai/grok-build-0.1"
-        ],
-        deepseek: [
-            "deepseek-flash",
-            "deepseek-v4-pro"
-        ],
-        kimi: [
-            "kimi-k3"
-        ],
-        mimo: [
-            "mimo-v2.6-flash",
-            "mimo-v2.6-pro"
-        ],
-        claude: [
-            "claude-sonnet-5-5",
-            "claude-opus-5-5",
-            "claude-haiku-5-5",
-            "claude-fable-5-2",
-            "claude-sonnet-4-6",
-            "claude-opus-4-5",
-            "claude-haiku-4-5"
-        ]
-    };
+    const options = globalThis.BilitatoContentSettings.providerModelPresets;
     return prioritizeRecommendedProviderModels(key, options[key] || []);
 }
 
@@ -686,12 +591,15 @@ const playInfoWaiters = new Set();
 const subtitleCacheSyncInFlight = new Map();
 const subtitleDocumentId = crypto.randomUUID();
 let subtitleNavigationRoute = "";
+let subtitleRouteChangedAt = Date.now();
+let pendingPartClick = null;
 let subtitleNavigationGeneration = 0;
 
 function getSubtitleNavigationId() {
     const route = getCurrentSubtitleRouteKey();
     if (route !== subtitleNavigationRoute) {
         subtitleNavigationRoute = route;
+        subtitleRouteChangedAt = Date.now();
         subtitleNavigationGeneration += 1;
     }
     return `${subtitleDocumentId}|${subtitleNavigationGeneration}|${route}`;
@@ -705,6 +613,37 @@ function normalizeComparablePartId(value) {
 
 function getCurrentSubtitleRouteKey() {
     return `${String(getBvidFromUrl(location.href) || "").toLowerCase()}|${normalizeComparablePartId(getRoutePartId())}`;
+}
+
+function readVideoIdentity() {
+    const navigationId = getSubtitleNavigationId();
+    const rawBvid = getBvidFromUrl(location.href) || "";
+    const info = appState.playInfo;
+    return {
+        rawBvid, bvid: normalizeBvidCase(rawBvid), navigationId,
+        tid: normalizeComparablePartId(getRoutePartId()), cid: getCurrentRouteCid(),
+        playerCid: Number(info?._cid || 0), playerBvid: normalizeBvidCase(info?._bvid || ""),
+        playerPart: info?._p ? String(info._p) : "",
+        routeAgeMs: Date.now() - subtitleRouteChangedAt,
+        switching: pendingPartClick?.navigationId === navigationId && Date.now() - pendingPartClick.at < 1500
+    };
+}
+
+function reportIdentityOutcome(start, task, entry, result, attempts, startedAt, pagelistCid = 0) {
+    const current = readVideoIdentity();
+    const navigationChanged = current.navigationId !== start.navigationId;
+    if (navigationChanged) {
+        result = current.bvid && current.bvid !== start.bvid ? "VIDEO_CHANGED"
+            : current.bvid === start.bvid && current.tid !== start.tid ? "PART_CHANGED" : "NAVIGATION_CANCELLED";
+    }
+    const detail = {
+        task, entry, result, attempts, elapsedMs: Date.now() - startedAt, navigationChanged,
+        bvid: start.bvid, cid: start.cid, tid: start.tid, routeAgeMs: start.routeAgeMs,
+        currentBvid: current.bvid, currentPart: current.tid, pageCid: current.cid,
+        playerCid: current.playerCid, pagelistCid, subtitleCid: getVerifiedSubtitleCidForCurrentRoute(current.bvid)
+    };
+    logContent.info("video_identity_recovery", { bvid: start.bvid, detail });
+    chrome.runtime.sendMessage({ action: "VIDEO_IDENTITY_RECOVERY", detail }).catch(() => {});
 }
 
 function getCurrentSubtitleStateRows() {
@@ -2109,6 +2048,12 @@ async function bootstrap() {
     window.addEventListener("message", onInjectMessage, false);
     chrome.runtime.onMessage.addListener(onBackgroundMessage);
     chrome.runtime.onMessage.addListener(onSidePanelMessage);
+    document.addEventListener("click", event => {
+        const item = event.target.closest?.(".video-pod__item[data-key]:not(.active)");
+        if (item && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+            pendingPartClick = { navigationId: getSubtitleNavigationId(), at: Date.now() };
+        }
+    }, true);
     window.addEventListener("keydown", isolateChatInputKeyboardEvent, true);
     window.addEventListener("keydown", onGlobalShortcut, true);
     window.addEventListener("resize", syncPanelHeightMode);
@@ -2728,8 +2673,12 @@ function getPlayerWideLayoutMetrics() {
     };
 }
 
+function isPlayerFullscreen() {
+    return !!document.fullscreenElement || !!document.body?.matches(".player-mode-web, .player-mode-webfullscreen, .player-mode-fullscreen");
+}
+
 function isPlayerWideMode() {
-    return !!isWidePlayerLayout?.(getPlayerWideLayoutMetrics());
+    return !isPlayerFullscreen() && !!isWidePlayerLayout?.(getPlayerWideLayoutMetrics());
 }
 
 function isWideScreenToggleClick(event) {
@@ -2752,8 +2701,15 @@ function isWideScreenToggleClick(event) {
 }
 
 function syncPlayerWideMode() {
+    if (isPlayerFullscreen()) {
+        syncWideSidePanelButton();
+        return false;
+    }
     const nextWide = isPlayerWideMode();
-    if (nextWide === playerWideModeActive) return nextWide;
+    if (nextWide === playerWideModeActive) {
+        syncWideSidePanelButton();
+        return nextWide;
+    }
     playerWideModeActive = nextWide;
     syncWideSidePanelButton();
     if (!nextWide) {
@@ -2803,11 +2759,11 @@ function syncWideSidePanelButton() {
         document.body.appendChild(button);
     }
     const embeddedPanel = document.getElementById("__bili_ai_plugin_root__");
-    if (button) button.style.display = playerWideModeActive && embeddedPanel?.style.display !== "none" ? "" : "none";
+    if (button) button.style.display = playerWideModeActive && !isPlayerFullscreen() && embeddedPanel?.style.display !== "none" ? "" : "none";
 }
 
 function onPlayerWideToggleClick(event) {
-    if (!isWideScreenToggleClick(event)) return;
+    if (isPlayerFullscreen() || !isWideScreenToggleClick(event)) return;
     if (appState.settings && appState.settings.autoOpenSidePanelInWideMode !== false
         && !appState.isCollapsed && !isPlayerWideMode()) {
         openSidePanelForWideMode({ automatic: true });
@@ -2818,8 +2774,20 @@ function onPlayerWideToggleClick(event) {
 
 function initPlayerWideModeBridge() {
     playerWideModeActive = isPlayerWideMode();
-    if (document.body) syncWideSidePanelButton();
-    else document.addEventListener("DOMContentLoaded", syncWideSidePanelButton, { once: true });
+    const observePlayerMode = () => {
+        syncWideSidePanelButton();
+        let fullscreen = isPlayerFullscreen();
+        const update = () => {
+            if (fullscreen === isPlayerFullscreen()) return;
+            fullscreen = !fullscreen;
+            syncPlayerWideMode();
+            if (!fullscreen) requestAnimationFrame(syncPluginHeight);
+        };
+        new MutationObserver(update).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+        document.addEventListener("fullscreenchange", update);
+    };
+    if (document.body) observePlayerMode();
+    else document.addEventListener("DOMContentLoaded", observePlayerMode, { once: true });
     document.addEventListener("click", onPlayerWideToggleClick, true);
 }
 
@@ -3001,7 +2969,7 @@ function initResizeObserver() {
 }
 
 function syncPluginHeight() {
-    if (appState.isCollapsed) return;
+    if (appState.isCollapsed || isPlayerFullscreen()) return;
     const box = panelShadowRoot ? panelShadowRoot.querySelector(".ai-summary-plugin-box") : null;
     if (!box) return;
 
@@ -4807,6 +4775,12 @@ async function takePanelScreenshot() {
 }
 
 function renderSummary(panel) {
+    const recovery = getVideoIdentityRecovery();
+    if (recovery?.phase === "checking" && ["summary", "segments"].includes(recovery.task)) {
+        panel.dataset.lastSignature = "";
+        panel.innerHTML = '<div class="page-header"><h3>总结</h3></div><div class="action-container"><p role="status" class="action-tip">正在重新识别当前视频…</p></div>';
+        return;
+    }
     const debugErrorView = appState.panelErrors?.summary;
     if (debugErrorView && renderErrorPanel) {
         panel.classList.remove("summary-no-apikey");
@@ -6222,10 +6196,10 @@ function maybeAutoShowSetupGuideOnFirstRun() {
     }
 }
 
-function renderSettings(panel) {
-    const settings = appState.settings || {};
-    const feedbackState = getFeedbackState();
-    const signature = JSON.stringify({
+const settingsSignatures = new WeakMap();
+
+function settingsSignature(settings, feedbackState) {
+    return JSON.stringify({
         settings,
         feedback: {
             rows: feedbackState.rows,
@@ -6236,16 +6210,23 @@ function renderSettings(panel) {
             errorText: feedbackState.errorText
         }
     });
-    if (panel.dataset.lastSignature === signature && panel.innerHTML.trim()) return;
+}
+
+function renderSettings(panel) {
+    const settings = appState.settings || {};
+    const feedbackState = getFeedbackState();
+    const signature = settingsSignature(settings, feedbackState);
+    if (panel.dataset.lastSignature === "settings" && settingsSignatures.get(panel) === signature && panel.innerHTML.trim()) return;
     const prevScrollBody = panel.querySelector(".settings-scroll-body");
     const prevScrollTop = Number(prevScrollBody?.scrollTop || 0);
     const activeElement = panelShadowRoot.activeElement;
-    if (panel.contains(activeElement) && activeElement.matches('textarea[id^="settings-prompt-"]')) return;
+    if (panel.contains(activeElement) && activeElement.matches('textarea[id^="settings-prompt-"], #settings-base-url, [data-custom-header-name], [data-custom-header-value]')) return;
     const shouldRestoreFocus = !!(activeElement && panel.contains(activeElement));
     const activeId = shouldRestoreFocus ? String(activeElement.id || "") : "";
     const activeSelectionStart = shouldRestoreFocus && typeof activeElement.selectionStart === "number" ? Number(activeElement.selectionStart) : -1;
     const activeSelectionEnd = shouldRestoreFocus && typeof activeElement.selectionEnd === "number" ? Number(activeElement.selectionEnd) : -1;
-    panel.dataset.lastSignature = signature;
+    panel.dataset.lastSignature = "settings";
+    settingsSignatures.set(panel, signature);
 
     const providers = { ...(appState.providers || {}) };
     if (!providers.custom) {
@@ -6365,6 +6346,7 @@ function renderSettings(panel) {
         ? `<datalist id="${escapeHtmlAttr(id)}">${models.map((model) => `<option value="${escapeHtmlAttr(model)}"></option>`).join("")}</datalist>`
         : "";
     const customVisible = providerKey === "custom" ? "" : "settings-hidden";
+    const customDraft = globalThis.BilitatoContentSettings.getCustomProviderDraft(settings);
     const groqVisible = asrProviderKey === "groq" ? "" : "settings-hidden";
     const siliconFlowVisible = asrProviderKey === "siliconflow" ? "" : "settings-hidden";
     const mimoVisible = asrProviderKey === "mimo" ? "" : "settings-hidden";
@@ -6425,9 +6407,15 @@ function renderSettings(panel) {
                         <option value="openai" ${customProtocol === "openai" ? "selected" : ""}>OpenAI 协议</option>
                         <option value="claude" ${customProtocol === "claude" ? "selected" : ""}>Claude 协议</option>
                     </select>
-                    <label>Base URL</label>
-                    <input id="settings-base-url" type="text" value="${escapeHtml(settings.customBaseUrl || "")}" placeholder="示例：https://api.example.com/v1">
-                    <button type="button" class="panel-btn ghost" data-action="settings-authorize-custom-origin">授权当前域名</button>
+                    <details id="settings-custom-advanced" class="custom-provider-advanced" ${customDraft.open ? "open" : ""}>
+                        <summary>高级设置（Base URL、请求头）</summary>
+                        <div class="custom-provider-advanced-fields">
+                            <label for="settings-base-url">Base URL</label>
+                            <input id="settings-base-url" type="text" value="${escapeHtml(customDraft.baseUrl)}" placeholder="示例：https://api.example.com/v1">
+                            <button type="button" class="panel-btn ghost" data-action="settings-authorize-custom-origin">授权当前域名</button>
+                            ${globalThis.BilitatoContentSettings.renderCustomHeadersEditor()}
+                        </div>
+                    </details>
                 </div>
                 <span data-mimo-region-slot="main" hidden></span>
                 <div class="settings-group-title" id="settings-asr-section" data-settings-section="asr" tabindex="-1">ASR（音频识别）模型配置</div>
@@ -6741,6 +6729,10 @@ function renderSettings(panel) {
         return pending;
     };
     const debouncedSave = debounce(triggerAutoSave, 500);
+    globalThis.BilitatoContentSettings.bindCustomProviderEditor(
+        panel.querySelector("#settings-custom-advanced"), panel.querySelector("#settings-base-url"),
+        customDraft, normalizeCustomBaseUrlInput, debouncedSave
+    );
 
     // Initialize all sliders
     panel.querySelectorAll("input[type='range']").forEach(slider => {
@@ -7775,6 +7767,30 @@ async function runTasks(tasks, options = {}) {
     const requestRouteKey = getCurrentSubtitleRouteKey();
     const isRequestRouteCurrent = () => getSubtitleNavigationId() === navigationId;
     const requiresSubtitle = needsSubtitleForTasks(tasks);
+    const entry = options.entry || "embedded";
+    const expected = options.expected;
+    if (requiresSubtitle) {
+        const start = readVideoIdentity();
+        const verifiedCid = getVerifiedSubtitleCidForCurrentRoute(currentBvid);
+        const conflict = start.cid && verifiedCid && start.cid !== verifiedCid;
+        if (expected && ((expected.navigationId && expected.navigationId !== navigationId)
+            || (expected.bvid && normalizeBvidCase(expected.bvid) !== start.bvid)
+            || (expected.tid && String(expected.tid) !== start.tid))) {
+            reportIdentityOutcome({ ...start, ...expected }, tasks[0], entry, "NAVIGATION_CANCELLED", 0, Date.now());
+            return { cancelled: true };
+        }
+        if (start.switching || conflict || (!start.cid && !verifiedCid)) {
+            if (getVideoIdentityRecovery()?.phase === "checking") return { cancelled: true };
+            const identity = await confirmVideoForSubtitleAction({ navigationId, task: tasks[0], entry });
+            if (!isRequestRouteCurrent()) return { cancelled: true };
+            if (!identity) {
+                const error = { code: "VIDEO_IDENTITY_RECOVERY_FAILED", message: "暂时无法识别当前视频，请刷新页面后再试。" };
+                setPanelError(tasks.includes("rumors") ? "real" : "summary", error, error.message);
+                renderContent();
+                return { identityError: true };
+            }
+        }
+    }
     const reportSummaryGate = (result, cid = getCurrentRouteCid()) => {
         if (tasks.includes("summary") && isRequestRouteCurrent()) {
             reportAsrSummaryPageStage("summary_gate", result, { bvid: currentBvid, cid, navigationId });
@@ -7848,11 +7864,14 @@ async function runTasks(tasks, options = {}) {
 
     const taskId = buildTasksProgressTaskId(tasks);
     try {
-        const taskCid = resolveCid() || getVerifiedSubtitleCidForCurrentRoute(currentBvid);
-        if (requiresSubtitle && !(taskCid > 0)) {
+        const verifiedCid = getVerifiedSubtitleCidForCurrentRoute(currentBvid);
+        const taskCid = resolveCid() || verifiedCid;
+        if (requiresSubtitle && (!(taskCid > 0) || (verifiedCid && verifiedCid !== taskCid)
+            || (expected?.cid && expected.cid !== taskCid) || readVideoIdentity().switching)) {
             reportSummaryGate("cid_pending");
-            showToast("正在确认当前分 P，请稍后再试");
-            return;
+            const error = { code: "VIDEO_IDENTITY_RECOVERY_FAILED", message: "暂时无法确认当前分 P，请刷新页面后再试。" };
+            setPanelError(tasks.includes("rumors") ? "real" : "summary", error, error.message);
+            return { identityError: true };
         }
         appState.visibleProgressCompletedTaskIds.delete(taskId);
         tasks.forEach((t) => appState.sessionGeneratedTasks.add(t));
@@ -7868,6 +7887,7 @@ async function runTasks(tasks, options = {}) {
             cid: taskCid,
             tid: getTidFromUrl(location.href),
             partCount: getCurrentRoutePartCount(),
+            entry,
             navigationId
         };
         const runtimeAction = String(options?.overrideAction || "RUN_TASKS");
@@ -7907,7 +7927,7 @@ async function runTasks(tasks, options = {}) {
         if (!appState.visibleProgressCompletedTaskIds.has(taskId)) {
             finishAsymptoticPseudoProgress(taskId, false);
         }
-        if (tasks.includes("summary") && res?.taskResults?.summary === true) {
+        if (entry !== "sidepanel" && tasks.includes("summary") && res?.taskResults?.summary === true) {
             expandPanelAfterSummaryCompletion();
         }
     } catch (error) {
@@ -7938,6 +7958,7 @@ async function runTasks(tasks, options = {}) {
             }
         });
         const targetPage = tasks.includes("rumors") ? "real" : "summary";
+        if (entry === "sidepanel") throw error;
         const view = setPanelError(targetPage, error, error.message || "任务失败");
         if (view?.presentation === "toast") showToast(view.message);
         else renderContent();
@@ -8518,7 +8539,8 @@ async function translateSubtitleBatch(session, language, lines) {
         let result;
         try {
             result = await chrome.runtime.sendMessage({
-                action: "TRANSLATE_SUBTITLE_BATCH", requestId, language, whole, lines: indices.map(index => lines[index])
+                action: "TRANSLATE_SUBTITLE_BATCH", requestId, language, whole,
+                sessionId: session.providerSessionId ??= crypto.randomUUID(), lines: indices.map(index => lines[index])
             });
         } finally {
             session.requestId = null;
@@ -9302,9 +9324,14 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
     const asrProvider = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
     const customBaseUrlInput = panel.querySelector("#settings-base-url");
     let customBaseUrl = ensureCustomBaseUrlPrefixInput(appState.settings?.customBaseUrl);
+    let customHeaderSettings = {
+        customHeaders: appState.settings?.customHeaders || [],
+        customHeadersOrigin: appState.settings?.customHeadersOrigin || ""
+    };
     try {
         if (providerValue === "custom") {
             customBaseUrl = normalizeCustomBaseUrlInput(customBaseUrlInput?.value);
+            customHeaderSettings = globalThis.BilitatoContentSettings.readCustomHeaderSettings(customBaseUrl, normalizeCustomBaseUrlInput);
             if (customBaseUrlInput && customBaseUrl) customBaseUrlInput.value = customBaseUrl;
         }
     } catch (error) {
@@ -9320,6 +9347,7 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
         providerModels,
         model: resolvedModelValue,
         customBaseUrl,
+        ...customHeaderSettings,
         customModel: providerValue === "custom"
             ? resolvedModelValue
             : String(appState.settings?.customModel || "").trim(),
@@ -9380,12 +9408,14 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
                 request: !!opts.requestCustomPermission
             });
             if (!permissionRes?.granted) {
-                const grantedAfterPrompt = await requestCustomOriginPermissionFromSettings(customUrl, statusEl);
+                const grantedAfterPrompt = !isAutoSave && await requestCustomOriginPermissionFromSettings(customUrl, statusEl);
                 if (!grantedAfterPrompt) {
                     if (isAutoSave) {
                         const saveRes = await writeSettings();
                         if (appState.settingsSaveRevision !== saveRevision) return;
-                        if (saveRes?.settings) appState.settings = saveRes.settings;
+                        if (!saveRes?.ok) throw new Error(saveRes?.error || "保存失败");
+                        appState.settings = saveRes.settings || payload;
+                        globalThis.BilitatoContentSettings.customProviderSettingsSaved(payload, normalizeCustomBaseUrlInput);
                         reportSettingsSavedUsageEvent(appState.settings || payload, "autosave");
                         if (statusEl) {
                             statusEl.textContent = "授权后才会启用自定义 API";
@@ -9429,6 +9459,7 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
         if (appState.settingsSaveRevision !== saveRevision) return;
         if (!res?.ok) throw new Error(res?.error || "保存失败");
         appState.settings = res.settings || payload;
+        globalThis.BilitatoContentSettings.customProviderSettingsSaved(payload, normalizeCustomBaseUrlInput);
         applyThemeMode();
         if (appState.settingsPromptDraft === promptSettingsDraft) appState.settingsPromptDraft = null;
         if (appState.activePage !== "settings") renderContent();
@@ -9436,17 +9467,7 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
         
     if (isAutoSave) {
         const livePanel = panel;
-        livePanel.dataset.lastSignature = JSON.stringify({
-            settings: appState.settings,
-            feedback: {
-                rows: getFeedbackState().rows,
-                unreadCount: getFeedbackState().unreadCount,
-                loading: getFeedbackState().loading,
-                submitting: getFeedbackState().submitting,
-                statusText: getFeedbackState().statusText,
-                errorText: getFeedbackState().errorText
-            }
-        });
+        settingsSignatures.set(livePanel, settingsSignature(appState.settings, getFeedbackState()));
         const liveStatusEl = livePanel.querySelector("#save-status");
         if (liveStatusEl) {
             // Cancel previous timers
@@ -9830,6 +9851,23 @@ function removeSegmentsFloatWindow() {
     if (node) node.remove();
 }
 
+function supportsSegmentPopover() {
+    return typeof HTMLElement.prototype.showPopover === "function"
+        && typeof HTMLElement.prototype.hidePopover === "function"
+        && globalThis.CSS?.supports?.("selector(:popover-open)");
+}
+
+function hideSegmentsFloatWindow(node) {
+    if (!node) return;
+    node.classList.remove("is-fallback-open");
+    if (!node.hasAttribute("popover")) return;
+    try {
+        node.hidePopover?.();
+    } catch (error) {
+        if (error.name !== "InvalidStateError") throw error;
+    }
+}
+
 function renderSegmentsFloatWindow() {
     const segments = getSegmentsForFloatWindow();
     if (!segments.length) {
@@ -9840,7 +9878,7 @@ function renderSegmentsFloatWindow() {
     if (!node) {
         node = document.createElement("section");
         node.id = "segments-float-window";
-        node.setAttribute("popover", "auto");
+        if (supportsSegmentPopover()) node.setAttribute("popover", "auto");
         node.className = "segments-float-window";
         node.dataset.side = "right";
         node.style.top = "180px";
@@ -9871,13 +9909,13 @@ function bindSegmentsFloatWindowEvents(node) {
     node.addEventListener("click", (event) => {
         const toggleBtn = event.target.closest('[data-action="segments-toggle"]');
         if (toggleBtn) {
-            node.hidePopover();
+            hideSegmentsFloatWindow(node);
             return;
         }
         const jumpBtn = event.target.closest(".segments-float-item");
         if (!jumpBtn) return;
         const sec = Number(jumpBtn.dataset.start || 0);
-        node.hidePopover();
+        hideSegmentsFloatWindow(node);
         jumpTo(sec);
     });
     node.addEventListener("mousedown", (event) => {
@@ -9952,7 +9990,7 @@ let segmentProgressEvents;
 function removeSegmentsProgressMarkers() {
     segmentProgressEvents?.abort();
     segmentProgressEvents = null;
-    document.querySelector("#segments-float-window:popover-open")?.hidePopover();
+    hideSegmentsFloatWindow(document.getElementById("segments-float-window"));
     document.querySelectorAll(".segment-marker-layer").forEach((node) => node.remove());
 }
 
@@ -10016,6 +10054,15 @@ function renderSegmentsProgressMarkers() {
 function bindSegmentProgress(layer, host) {
     segmentProgressEvents = new AbortController();
     const options = { signal: segmentProgressEvents.signal, passive: true };
+    if (!supportsSegmentPopover()) {
+        document.addEventListener("keydown", event => {
+            if (event.key === "Escape") hideSegmentsFloatWindow(document.getElementById("segments-float-window"));
+        }, options);
+        document.addEventListener("pointerdown", event => {
+            const list = document.getElementById("segments-float-window");
+            if (list && !list.contains(event.target)) hideSegmentsFloatWindow(list);
+        }, options);
+    }
     const area = host.closest(".bpx-player-progress-area") || host;
     let frame = 0;
     const refresh = () => {
@@ -10048,7 +10095,8 @@ function bindSegmentProgress(layer, host) {
         event.stopPropagation();
         const list = document.getElementById("segments-float-window");
         if (!list) return;
-        list.showPopover();
+        if (list.hasAttribute("popover")) list.showPopover();
+        else list.classList.add("is-fallback-open");
         const selected = list.querySelector(`.segments-float-item[data-start="${event.target.dataset.start}"]`);
         selected?.focus({ preventScroll: true });
         selected?.scrollIntoView({ block: "nearest" });
@@ -10224,7 +10272,7 @@ function hasNativeCCSubtitleDom() {
     });
 }
 
-async function startTranscriptionFromCapsule() {
+async function startTranscriptionFromCapsule(entry = "embedded") {
     const navigationId = getSubtitleNavigationId();
     const asrKeyRequirement = await refreshAsrSettingsFromBackground();
     if (navigationId !== getSubtitleNavigationId()) return;
@@ -10258,14 +10306,14 @@ async function startTranscriptionFromCapsule() {
         showToast("总结生成中，请完成后再转录字幕");
         return;
     }
-    const identity = await confirmVideoForSubtitleAction({ navigationId, needsAudio: true });
+    const identity = await confirmVideoForSubtitleAction({ navigationId, needsAudio: true, entry });
     if (!identity || navigationId !== getSubtitleNavigationId() || isTranscriptionRunning()) return;
     const { bvid, cid: confirmedCid, playInfo: freshPlayInfo } = identity;
     const progressTaskId = `transcribe:${bvid}`;
     const confirmedMeta = {
         bvid,
         cid: confirmedCid,
-        tid: getRoutePartId() || null,
+        tid: getRoutePartId() || "1",
         title: cleanBilibiliTitle(document.title)
     };
     acceptConfirmedRouteCid(bvid, confirmedCid, "asr_preflight");
@@ -10337,6 +10385,7 @@ async function startTranscriptionFromCapsule() {
             payload: {
                 ...confirmedMeta,
                 cid: confirmedCid,
+                entry, identityDeadline: identity.deadline,
                 navigationId,
                 audioUrl,
                 asrRunId
@@ -10387,12 +10436,12 @@ async function startTranscriptionFromCapsule() {
     }
 }
 
-async function handleRegenerateGroqSubtitle() {
+async function handleRegenerateGroqSubtitle(entry = "embedded") {
     const navigationId = getSubtitleNavigationId();
     if (appState.regeneratingSubtitle === navigationId || isTranscriptionRunning()) return;
     const subtitleSource = String(appState.cache?.subtitleSource || appState.tabState?.subtitleSource || "");
     if (!(subtitleSource === "groq" || subtitleSource === "whisper" || subtitleSource === "siliconflow" || subtitleSource === "funasr" || subtitleSource === "mimo" || subtitleSource === "custom_asr")) return;
-    const identity = await confirmVideoForSubtitleAction({ navigationId, needsAudio: true });
+    const identity = await confirmVideoForSubtitleAction({ navigationId, needsAudio: true, entry });
     if (!identity || navigationId !== getSubtitleNavigationId() || isTranscriptionRunning()) return;
     const { bvid: injectBvid, cid: confirmedCid, playInfo: freshPlayInfo } = identity;
     appState.subtitleTimeline = [];
@@ -10410,8 +10459,9 @@ async function handleRegenerateGroqSubtitle() {
     const payload = {
         bvid: injectBvid,
         cid: confirmedCid,
+        entry, identityDeadline: identity.deadline,
         navigationId,
-        tid: appState.tabState?.activeTid || getTidFromUrl(location.href),
+        tid: getTidFromUrl(location.href) || "1",
         title: cleanBilibiliTitle(document.title)
     };
     try {
@@ -11894,19 +11944,32 @@ function clearCCListImmediately() {
     scheduleSubtitleRender("clear_cc_list");
 }
 
-async function requestFromInject(timeoutMs = 500) {
-    return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-            window.removeEventListener("message", onMessage, false);
+function waitForPlayInfoUpdate(bvid, timeoutMs, cid = 0) {
+    return new Promise(resolve => {
+        const waiter = { bvid, cid, resolve };
+        waiter.timer = setTimeout(() => {
+            playInfoWaiters.delete(waiter);
             resolve(null);
-        }, Math.max(50, Number(timeoutMs) || 500));
+        }, timeoutMs);
+        playInfoWaiters.add(waiter);
+    });
+}
+
+async function requestFromInject(timeoutMs = 500, bvid = "") {
+    return new Promise((resolve) => {
+        const finish = info => {
+            clearTimeout(waiter.timer);
+            playInfoWaiters.delete(waiter);
+            window.removeEventListener("message", onMessage, false);
+            resolve(info);
+        };
+        const waiter = { bvid, resolve: finish, timer: setTimeout(() => finish(null), timeoutMs) };
+        if (bvid) playInfoWaiters.add(waiter);
 
         const onMessage = (event) => {
             if (event.source !== window) return;
             if (String(event?.data?.type || "") !== "SEND_PLAY_INFO") return;
-            clearTimeout(timer);
-            window.removeEventListener("message", onMessage, false);
-            resolve(event.data?.data || null);
+            finish(event.data?.data || null);
         };
 
         window.addEventListener("message", onMessage, false);
@@ -11914,20 +11977,28 @@ async function requestFromInject(timeoutMs = 500) {
     });
 }
 
-async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigationId(), needsAudio = false } = {}) {
+async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigationId(), needsAudio = false, entry = "embedded", task = needsAudio ? "transcribe" : "subtitle" } = {}) {
     if (navigationId !== getSubtitleNavigationId() || getVideoIdentityRecovery()) return null;
     const bvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
     const expectedPart = normalizeComparablePartId(getRoutePartId());
+    const start = readVideoIdentity();
+    const startedAt = Date.now();
+    let attempts = 0;
+    let pagelistCid = 0;
+    let conflict = false;
     const readIdentity = () => {
         const cid = getCurrentRouteCid();
         const playInfo = appState.playInfo;
-        if (!bvid || !(cid > 0)) return null;
+        if (!bvid || !(cid > 0) || readVideoIdentity().switching) return null;
+        if (conflict && cid !== pagelistCid) return null;
+        const verifiedCid = !needsAudio && getVerifiedSubtitleCidForCurrentRoute(bvid);
+        if (verifiedCid && verifiedCid !== cid) return null;
         if (needsAudio && !isAsrPlayInfoFreshForBvid(playInfo, bvid, cid)) return null;
         return { bvid, cid, playInfo };
     };
     const ready = readIdentity();
     if (ready) return ready;
-    const attempt = { navigationId, phase: "checking" };
+    const attempt = { navigationId, phase: "checking", task };
     appState.videoIdentityRecovery = attempt;
     clearPanelError("CC");
     logContent.info("video_identity_recovery_started", {
@@ -11936,16 +12007,33 @@ async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigat
     });
     clearStreamCache();
     renderContent();
-    const deadline = Date.now() + 7000;
+    const deadline = startedAt + 7000;
+    let pushed = null;
     while (Date.now() < deadline && navigationId === getSubtitleNavigationId()) {
-        const incoming = normalizeIncomingPlayInfo(await requestFromInject(450));
+        attempts++;
+        const incoming = pushed || normalizeIncomingPlayInfo(await requestFromInject(Math.min(450, deadline - Date.now()), bvid));
         if (navigationId !== getSubtitleNavigationId()) break;
         const currentCid = getCurrentRouteCid();
         const incomingCid = Number(incoming?._cid || 0);
-        if (bvid && incomingCid > 0 && (!currentCid || currentCid === incomingCid)
+        const subtitleCid = getVerifiedSubtitleCidForCurrentRoute(bvid);
+        const aligned = bvid && incomingCid > 0
             && normalizeBvidCase(incoming?._bvid || "") === bvid
-            && normalizeComparablePartId(incoming?._p) === expectedPart) {
-            if (!currentCid) acceptConfirmedRouteCid(bvid, incomingCid, "subtitle_identity_recovery");
+            && normalizeComparablePartId(incoming?._p) === expectedPart;
+        if (currentCid && ((aligned && currentCid !== incomingCid) || (!needsAudio && subtitleCid && currentCid !== subtitleCid))) conflict = true;
+        if (bvid && !pagelistCid && (conflict || (!needsAudio && !currentCid && !aligned)) && deadline - Date.now() > 2100 && !readVideoIdentity().switching) {
+            const check = await Promise.race([
+                chrome.runtime.sendMessage({ action: "VERIFY_ROUTE_PART", bvid, tid: expectedPart, navigationId }).catch(() => null),
+                sleep(Math.max(0, deadline - Date.now())).then(() => null)
+            ]);
+            if (navigationId !== getSubtitleNavigationId()) break;
+            pagelistCid = Number(check?.identity?.cid || 0);
+            if (pagelistCid && !needsAudio && (!subtitleCid || pagelistCid === subtitleCid) && !readVideoIdentity().switching) {
+                acceptConfirmedRouteCid(bvid, pagelistCid, "pagelist_recovery");
+            }
+        }
+        if (aligned && !readVideoIdentity().switching && (!pagelistCid || pagelistCid === incomingCid)
+            && (conflict ? incomingCid === pagelistCid : !currentCid || currentCid === incomingCid)) {
+            if (currentCid !== incomingCid) acceptConfirmedRouteCid(bvid, incomingCid, "subtitle_identity_recovery");
             appState.playInfo = incoming;
             appState.playInfoUpdatedAt = Date.now();
             appState.isPlayInfoReady = hasUsablePlayInfoForBvid(incoming, bvid);
@@ -11953,12 +12041,14 @@ async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigat
         const result = readIdentity();
         if (result) {
             appState.videoIdentityRecovery = null;
+            reportIdentityOutcome(start, task, entry, start.cid && start.cid !== result.cid ? "STALE_REQUEST_CID_RECOVERED" : "PLAYER_SYNC_RECOVERED", attempts, startedAt, pagelistCid);
             logContent.info("video_identity_recovery_succeeded", { bvid, detail: { cid: result.cid, part: expectedPart, needs_audio: needsAudio } });
             renderContent();
-            return result;
+            return { ...result, deadline };
         }
-        await sleep(160);
+        pushed = await waitForPlayInfoUpdate(bvid, Math.min(160, Math.max(0, deadline - Date.now())));
     }
+    reportIdentityOutcome(start, task, entry, !bvid ? "IDENTITY_UNKNOWN" : conflict ? "IDENTITY_CONFLICT" : "IDENTITY_TIMEOUT", attempts, startedAt, pagelistCid);
     if (navigationId === getSubtitleNavigationId()) {
         const code = !bvid ? "ASR_VIDEO_STATE_CHANGED"
             : getCurrentRouteCid() ? "ASR_PLAYINFO_NOT_FRESH" : "PART_IDENTITY_PENDING";
@@ -11978,20 +12068,9 @@ async function waitForAlignedPlayInfo(targetBvid, targetCid = 0) {
     const navigationId = getSubtitleNavigationId();
     logContent.info("playinfo_received", { source: "route_wait_start", bvid: expectedBvid });
 
-    const freshData = await new Promise((resolve) => {
-            const waiter = {
-                bvid: expectedBvid,
-                cid: expectedCid,
-                resolve,
-                timer: null
-            };
-            waiter.timer = setTimeout(() => {
-                playInfoWaiters.delete(waiter);
-                resolve(null);
-            }, 7000);
-            playInfoWaiters.add(waiter);
-            window.postMessage({ type: "GET_PLAY_INFO" }, "*");
-        });
+    const pending = waitForPlayInfoUpdate(expectedBvid, 7000, expectedCid);
+    window.postMessage({ type: "GET_PLAY_INFO" }, "*");
+    const freshData = await pending;
 
     if (navigationId !== getSubtitleNavigationId()) return null;
     if (freshData && normalizeBvidCase(getBvidFromUrl(location.href) || "") === expectedBvid) {
@@ -12489,15 +12568,31 @@ function onSidePanelMessage(message, sender, sendResponse) {
             return {};
         }
         if (command === "transcribe") {
-            await startTranscriptionFromCapsule();
+            await startTranscriptionFromCapsule("sidepanel");
             return {};
+        }
+        if (command === "get-video-identity") {
+            const current = readVideoIdentity();
+            if (message.waitMs > 0 && current.navigationId === message.navigationId
+                && !isAsrPlayInfoFreshForBvid(appState.playInfo, current.bvid, message.cid)) {
+                await waitForPlayInfoUpdate(current.bvid, Math.min(3000, message.waitMs), message.cid);
+                return readVideoIdentity();
+            }
+            return current;
+        }
+        if (command === "run-subtitle-tasks") {
+            const tasks = message.tasks;
+            if (!Array.isArray(tasks) || !tasks.length || !tasks.every(task => ["summary", "segments", "rumors"].includes(task))) {
+                throw new Error("不支持的字幕任务");
+            }
+            return await runTasks(tasks, { entry: "sidepanel", expected: message.expected }) || {};
         }
         if (command === "retry-subtitle-load") {
             await retrySubtitleLoad();
             return {};
         }
         if (command === "retranscribe") {
-            await handleRegenerateGroqSubtitle();
+            await handleRegenerateGroqSubtitle("sidepanel");
             return {};
         }
         if (command === "get-subtitle-options") {
@@ -12514,6 +12609,7 @@ function onSidePanelMessage(message, sender, sendResponse) {
                 failedLanguage: session?.failedLanguage || "",
                 source: String(appState.cache?.subtitleSource || appState.tabState?.subtitleSource || ""),
                 asrIdentityChecking: getVideoIdentityRecovery()?.phase === "checking",
+                identityTask: getVideoIdentityRecovery()?.task,
                 subtitleRetryAvailable: ["timeout", "trigger_failed", "probe_failed"].includes(subtitleUiCoordinator.phase),
                 readingSubtitleAfterSwitch: isSubtitleUiLoading() && appState.subtitleSwitchNoticeId === getSubtitleNavigationId(),
                 asrIdentityError: isAsrIdentityError(appState.panelErrors?.CC) ? appState.panelErrors.CC : null

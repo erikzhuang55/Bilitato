@@ -110,12 +110,19 @@
     });
 
     window.fetch = async function (...args) {
-        const url = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
-        if (isSubtitleRequest(url)) syncCaptureStateWithRoute();
-        const requestMeta = resolveCurrentVideoMeta();
-        rememberSubtitleMetadataIdentity(url, requestMeta);
+        let url, requestMeta, subtitle;
+        try {
+            url = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
+            subtitle = isSubtitleRequest(url);
+            if (subtitle || getSubtitleMetadataIdentity(url)) {
+                if (subtitle) syncCaptureStateWithRoute();
+                requestMeta = resolveCurrentVideoMeta();
+                rememberSubtitleMetadataIdentity(url, requestMeta);
+            }
+        } catch (_) {}
+        if (!subtitle || !requestMeta) return originalFetch.apply(this, args);
         const response = await originalFetch.apply(this, args);
-        if (isSubtitleRequest(url)) {
+        try {
             logSubtitleDiagnostic("source_request", { source: "inject.fetch", subtitleUrl: url, requestMeta });
             emitLog("subtitle_request_start", { source: "fetch", url, requestMeta });
             scheduleAutoTriggerFlow("fetch_detected");
@@ -124,7 +131,7 @@
                 emitLog("subtitle_response_done", { source: "fetch", url, requestMeta, currentMeta: resolveCurrentVideoMeta() });
                 emitSubtitlePayload(text, url, requestMeta);
             }).catch(() => {});
-        }
+        } catch (_) {}
         return response;
     };
 
@@ -133,16 +140,28 @@
         if (rawUrl.includes(".m4s") || rawUrl.includes("upos")) {
             latestAudioProbe = rawUrl;
         }
-        this.__biliUrl = url;
-        if (isSubtitleRequest(rawUrl)) syncCaptureStateWithRoute();
-        this.__biliRequestMeta = resolveCurrentVideoMeta();
-        rememberSubtitleMetadataIdentity(rawUrl, this.__biliRequestMeta);
+        this.__biliUrl = "";
+        this.__biliRequestMeta = null;
+        try {
+            const subtitle = isSubtitleRequest(rawUrl);
+            if (subtitle || isPlayurlRequest(rawUrl) || getSubtitleMetadataIdentity(rawUrl)) {
+                if (subtitle) syncCaptureStateWithRoute();
+                this.__biliRequestMeta = resolveCurrentVideoMeta();
+                rememberSubtitleMetadataIdentity(rawUrl, this.__biliRequestMeta);
+                this.__biliUrl = rawUrl;
+            }
+        } catch (_) {}
         return originalOpen.apply(this, arguments);
     };
 
     XMLHttpRequest.prototype.send = function () {
-        const url = this.__biliUrl || "";
+        if (this.__biliUrl) {
+            try { observePlayerRequest.call(this, this.__biliUrl); } catch (_) {}
+        }
+        return originalSend.apply(this, arguments);
+    };
 
+    function observePlayerRequest(url) {
         if (isSubtitleRequest(url)) {
             const requestMeta = this.__biliRequestMeta || resolveCurrentVideoMeta();
             const requestStartedAt = performance.now();
@@ -190,8 +209,7 @@
                 } catch (_) {}
             });
         }
-        return originalSend.apply(this, arguments);
-    };
+    }
 
     function emitSubtitlePayload(rawText, url, requestMeta = null) {
         syncCaptureStateWithRoute();

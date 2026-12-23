@@ -61,7 +61,9 @@ describe("native side panel", () => {
     expect(background).toContain("setPanelBehavior({ openPanelOnActionClick: true })");
     expect(content).toContain('"SIDE_PANEL_CONTENT_ACTION"');
     expect(sidepanel).toContain('action: "GET_BOOTSTRAP"');
-    expect(sidepanel).toContain('action: "RUN_TASKS"');
+    expect(sidepanel).toContain('contentAction("run-subtitle-tasks", { tasks, expected })');
+    expect(sidepanel).not.toContain('action: "RUN_TASKS"');
+    expect(content).toContain('runTasks(tasks, { entry: "sidepanel", expected: message.expected })');
     expect(sidepanel).toContain('action: "RUN_CHAT_STREAM"');
     expect(sidepanel).toContain('data-streaming-answer="true"');
     expect(sidepanel).toContain("list.scrollTop = list.scrollHeight");
@@ -85,7 +87,7 @@ describe("native side panel", () => {
     expect(content).toContain("initPlayerWideModeBridge()");
     expect(content).toContain('automatic ? "wide_mode_toggle" : "wide_mode_button"');
     expect(content).toContain('button.addEventListener("click", (event) => {');
-    expect(content).toContain('playerWideModeActive && embeddedPanel?.style.display !== "none"');
+    expect(content).toContain('playerWideModeActive && !isPlayerFullscreen() && embeddedPanel?.style.display !== "none"');
     expect(content).toContain('command === "get-player-layout"');
     expect(sidepanel).toContain("openedDuringWideMode");
     expect(sidepanel).toContain('command: "get-player-layout"');
@@ -238,7 +240,10 @@ describe("native side panel", () => {
   });
 
   it("keeps the ModelScope preset list aligned with currently supported models", () => {
-    const modelScopeList = content.match(/modelscope:\s*\[([\s\S]*?)\]/)?.[1] || "";
+    const sharedSettings = readFileSync(new URL("../content/contentSettings.js", import.meta.url), "utf8");
+    const modelScopeList = sharedSettings.match(/modelscope:\s*\[([\s\S]*?)\]/)?.[1] || "";
+    expect(content).toContain("BilitatoContentSettings.providerModelPresets");
+    expect(sidepanel).toContain("BilitatoContentSettings.providerModelPresets");
     expect(modelScopeList).not.toContain('"deepseek-ai/DeepSeek-V4-Flash"');
     expect(modelScopeList).toContain('"deepseek-ai/DeepSeek-V4.1-Flash-1017"');
     expect(modelScopeList).toContain('"deepseek-ai/DeepSeek-V4-Pro-0813"');
@@ -660,7 +665,7 @@ describe("native side panel", () => {
     expect(content).toContain("const asrKeyRequirement = getAsrApiKeyRequirement(appState.settings || {});");
     expect(content).toMatch(/asrKeyRequirement\.missing\r?\n    \]\.join\("\|"\);/);
     expect(content).toContain('const asrKeyRequirement = await refreshAsrSettingsFromBackground();');
-    expect(sidepanel).toContain('if (nav.dataset.nav === "CC") await refreshAsrSettingsFromBackground();');
+    expect(sidepanel).toContain('if (state.tabId && nav.dataset.nav === "CC") await refreshAsrSettingsFromBackground();');
     expect(content).toContain('if (appState.activePage !== "settings") renderContent();');
   });
 

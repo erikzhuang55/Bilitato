@@ -184,13 +184,246 @@
         fitLastSection();
     }
 
+    let customProviderDraft;
+
+    function getCustomProviderDraft(settings) {
+        if (!customProviderDraft?.dirty) {
+            const baseUrl = String(settings.customBaseUrl || "");
+            customProviderDraft = {
+                baseUrl,
+                origin: String(settings.customHeadersOrigin || ""),
+                rows: (Array.isArray(settings.customHeaders) ? settings.customHeaders : []).map(header => ({ ...header })),
+                open: !baseUrl || customProviderDraft?.open === true,
+                dirty: false
+            };
+        }
+        return customProviderDraft;
+    }
+
+    function customProviderOrigin(value, normalizeBaseUrl) {
+        try {
+            return new URL(normalizeBaseUrl(value)).origin;
+        } catch (_) {
+            return "";
+        }
+    }
+
+    function renderCustomHeadersEditor() {
+        return `<div class="custom-headers-editor" data-custom-header-editor>
+            <label>自定义请求头</label>
+            <small class="custom-headers-hint">仅发送至当前域名。可用 {{sessionId}} 生成会话 ID。</small>
+            <div data-custom-header-rows></div>
+            <button type="button" class="panel-btn ghost" data-custom-header-add>＋ 添加请求头</button>
+            <small role="status" data-custom-header-status></small>
+        </div>`;
+    }
+
+    function bindCustomProviderEditor(details, baseInput, draft, normalizeBaseUrl, onSave) {
+        if (!details || !baseInput) return;
+        const editor = details.querySelector("[data-custom-header-editor]");
+        const rows = editor.querySelector("[data-custom-header-rows]");
+        const add = editor.querySelector("[data-custom-header-add]");
+        const status = editor.querySelector("[data-custom-header-status]");
+        const origin = () => customProviderOrigin(draft.baseUrl, normalizeBaseUrl);
+        const matches = () => !!origin() && draft.origin === origin();
+        const isComplete = () => draft.rows.every(row => row.name.trim() && row.value !== "");
+        function updateStatus() {
+            status.textContent = !origin() ? "请先填写有效的 Base URL。"
+                : !matches() && draft.rows.length ? "域名已变化，旧请求头不会发送至新域名。"
+                : matches() && !isComplete() ? "请填写请求头名称和值。" : "";
+            add.disabled = !origin();
+        }
+        function renderRows() {
+            rows.replaceChildren();
+            if (matches()) {
+                draft.rows.forEach((row, index) => {
+                    const line = document.createElement("div");
+                    line.className = "custom-header-row";
+                    line.dataset.customHeaderRow = "";
+                    line.innerHTML = `<input type="text" aria-label="请求头名称" placeholder="名称" autocomplete="off" data-manual-save="true" data-custom-header-name>
+                        <input type="password" aria-label="请求头值" placeholder="值" autocomplete="off" data-manual-save="true" data-custom-header-value>
+                        <button type="button" class="panel-btn ghost" aria-label="移除请求头" data-custom-header-remove>×</button>`;
+                    const name = line.querySelector("[data-custom-header-name]");
+                    const value = line.querySelector("[data-custom-header-value]");
+                    name.value = row.name;
+                    value.value = row.value;
+                    const update = event => {
+                        if (event.isComposing) return;
+                        row.name = name.value;
+                        row.value = value.value;
+                        draft.dirty = true;
+                        updateStatus();
+                        if (isComplete()) onSave();
+                    };
+                    for (const input of [name, value]) {
+                        input.addEventListener("input", update);
+                        input.addEventListener("compositionend", update);
+                    }
+                    line.querySelector("[data-custom-header-remove]").onclick = () => {
+                        draft.rows.splice(index, 1);
+                        draft.dirty = true;
+                        renderRows();
+                        if (isComplete()) onSave();
+                    };
+                    rows.append(line);
+                });
+            }
+            updateStatus();
+        }
+        baseInput.addEventListener("input", () => {
+            const before = origin();
+            draft.baseUrl = baseInput.value;
+            draft.dirty = true;
+            if (before !== origin()) renderRows();
+        });
+        details.addEventListener("toggle", () => { draft.open = details.open; });
+        add.onclick = () => {
+            if (!origin()) return;
+            if (!matches()) {
+                draft.origin = origin();
+                draft.rows = [];
+            }
+            draft.rows.push({ name: "", value: "" });
+            draft.dirty = true;
+            renderRows();
+            rows.lastElementChild?.querySelector("[data-custom-header-name]")?.focus();
+        };
+        renderRows();
+    }
+
+    function readCustomHeaderSettings(baseUrl, normalizeBaseUrl) {
+        const origin = customProviderOrigin(baseUrl, normalizeBaseUrl);
+        const rows = origin && origin === customProviderDraft?.origin ? customProviderDraft.rows : [];
+        if (rows.some(row => !row.name.trim() || row.value === "")) {
+            throw new Error("请填写请求头名称和值。");
+        }
+        return {
+            customHeaders: rows.map(row => ({ name: row.name.trim(), value: row.value })),
+            customHeadersOrigin: rows.length ? origin : ""
+        };
+    }
+
+    function customProviderSettingsSaved(settings, normalizeBaseUrl) {
+        if (settings.provider !== "custom" || !customProviderDraft) return;
+        try {
+            const draft = customProviderDraft;
+            const current = readCustomHeaderSettings(draft.baseUrl, normalizeBaseUrl);
+            if (normalizeBaseUrl(draft.baseUrl) !== settings.customBaseUrl
+                || JSON.stringify(current.customHeaders) !== JSON.stringify(settings.customHeaders)
+                || current.customHeadersOrigin !== settings.customHeadersOrigin) return;
+            draft.dirty = false;
+            if (draft.origin !== settings.customHeadersOrigin && !settings.customHeaders.length) {
+                draft.origin = "";
+                draft.rows = [];
+            }
+        } catch (_) {}
+    }
+
     let settingsWrite = Promise.resolve();
     function queueSettingsSave(write) {
         settingsWrite = settingsWrite.then(write, write);
         return settingsWrite;
     }
 
+    const providerModelPresets = {
+        modelscope: [
+            "Qwen/Qwen3.8-Flash-Next",
+            "Qwen/Qwen3.8-27B",
+            "Qwen/Qwen3.5-397B-A17B",
+            "Qwen/Qwen3.5-122B-A10B",
+            "Qwen/Qwen3.5-35B-A3B",
+            "Qwen/Qwen3.5-27B",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "deepseek-ai/DeepSeek-V4-Pro-0813",
+            "Qwen/Qwen4-35B-A3B"
+        ],
+        zhipu: [
+            "glm-5.3",
+            "glm-5.3-flash",
+            "glm-5.2",
+            "glm-5-turbo",
+            "glm-5.1",
+            "glm-5",
+            "glm-4.7",
+            "glm-4.6",
+            "glm-4.5"
+        ],
+        gemini: [
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-pro-preview",
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash-lite"
+        ],
+        openai: [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-astra",
+            "gpt-6-luna",
+            "gpt-5.6",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-5.5",
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.2"
+        ],
+        openrouter: [
+            "openrouter/auto",
+            "openrouter/free",
+            "~openai/gpt-latest",
+            "~openai/gpt-mini-latest",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.1-sol",
+            "openai/gpt-6-astra",
+            "openai/gpt-6-luna",
+            "openai/gpt-5.5",
+            "openai/gpt-chat-latest",
+            "~anthropic/claude-sonnet-latest",
+            "anthropic/claude-sonnet-5.5",
+            "anthropic/claude-opus-5.5",
+            "anthropic/claude-opus-4.7",
+            "~google/gemini-pro-latest",
+            "~google/gemini-flash-latest",
+            "google/gemini-4-neon",
+            "google/gemini-3.8-flash",
+            "qwen/qwen3.7-max",
+            "deepseek/deepseek-v4-pro",
+            "deepseek/deepseek-v3.2",
+            "moonshotai/kimi-k3",
+            "moonshotai/kimi-k3.1-pro",
+            "z-ai/glm-5.2",
+            "z-ai/glm-5.1",
+            "x-ai/grok-4.3",
+            "x-ai/grok-build-0.1"
+        ],
+        deepseek: [
+            "deepseek-flash",
+            "deepseek-v4-pro"
+        ],
+        kimi: [
+            "kimi-k3"
+        ],
+        mimo: [
+            "mimo-v2.6-flash",
+            "mimo-v2.6-pro"
+        ],
+        claude: [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-sonnet-4-6",
+            "claude-opus-4-5",
+            "claude-haiku-4-5"
+        ]
+    };
+
     globalThis.BilitatoContentSettings = {
+        providerModelPresets,
         DEFAULT_PROMPT_SETTINGS,
         TASK_PROMPTS_DEFAULT,
         normalizePromptSettingsState,
@@ -199,6 +432,11 @@
         renderSettingsNavigation,
         renderSegmentTitleOptions,
         bindSettingsNavigation,
-        queueSettingsSave
+        queueSettingsSave,
+        getCustomProviderDraft,
+        renderCustomHeadersEditor,
+        bindCustomProviderEditor,
+        readCustomHeaderSettings,
+        customProviderSettingsSaved
     };
 })();

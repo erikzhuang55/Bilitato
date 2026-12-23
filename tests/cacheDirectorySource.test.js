@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import SubtitleProcessor from "../utils/subtitleProcessor.js";
+import { customSessionSettings } from "../utils/providerAdapter.js";
 import "../content/contentUtils.js";
 import "../content/partCache.js";
 
@@ -266,6 +267,7 @@ it("uses the original subtitle version if the active part and cache change while
   const noop = () => {};
   let latest = initial;
   const run = readFunctionWithContext(backgroundSource, "runSingleTask", {
+    customSessionSettings,
     resolvePartContext: (_, context) => ({ bvid, ...context, partKey: `${bvid}::${context.cid}` }),
     getCache: async () => structuredClone(latest),
     getPartCacheForContext: (cache) => cache,
@@ -361,6 +363,8 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
       setLocalPendingTasks: (_, pending) => { localPending = pending; },
       resolveCurrentBvid: () => bvid,
       getSubtitleNavigationId: () => routeKey,
+      readVideoIdentity: () => ({ bvid, cid, navigationId: routeKey, tid: "1" }),
+      getVerifiedSubtitleCidForCurrentRoute: () => cid,
       getCurrentRouteCid: () => cid,
       reportAsrSummaryPageStage: noop,
       getCurrentSubtitleRouteKey: () => routeKey,

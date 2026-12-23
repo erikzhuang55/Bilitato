@@ -20,6 +20,24 @@ function fakeSessionStorage() {
 
 afterEach(() => vi.useRealTimers());
 
+it("keeps only recent recovery outcomes for the feedback video across worker restarts", async () => {
+    vi.useFakeTimers();
+    const storage = fakeSessionStorage();
+    const diagnostics = createAsrSummaryDiagnostics(storage);
+    for (let cid = 1; cid <= 10; cid++) {
+        await diagnostics.recordRecovery(1, { bvid: route.bvid, cid, result: "PART_CHANGED" });
+    }
+    await diagnostics.recordRecovery(1, { bvid: "bvother", result: "IDENTITY_TIMEOUT" });
+    const restored = createAsrSummaryDiagnostics(storage);
+    expect((await restored.readRecovery(1, route.bvid)).map(row => row.cid)).toEqual([4, 5, 6, 7, 8, 9, 10]);
+    expect(await restored.readRecovery(2, route.bvid)).toEqual([]);
+    vi.advanceTimersByTime(30 * 60_000);
+    expect(await restored.readRecovery(1, route.bvid)).toEqual([]);
+    await restored.recordRecovery(1, { bvid: route.bvid, result: "IDENTITY_CONFLICT" });
+    await restored.remove(1);
+    expect(await restored.readRecovery(1, route.bvid)).toEqual([]);
+});
+
 it("keeps multiple stages under one ID after the background worker restarts", async () => {
     const storage = fakeSessionStorage();
     const writer = createAsrSummaryDiagnostics(storage);

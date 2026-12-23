@@ -43,7 +43,10 @@ function setupPlayer({ closeWorks = true, trackInitiallyReady = true, subtitleFe
     postMessage: (message) => messages.push(message)
   };
   class BrowserEvent {}
-  class XMLHttpRequest {}
+  class XMLHttpRequest {
+    open(method, url) { this.opened = url; }
+    send() { this.sent = true; }
+  }
   const location = new URL(`https://www.bilibili.com/video/${bvid}`);
   runInNewContext(inject, {
     window, document, XMLHttpRequest, URL, Date, crypto,
@@ -52,6 +55,7 @@ function setupPlayer({ closeWorks = true, trackInitiallyReady = true, subtitleFe
     MouseEvent: BrowserEvent, KeyboardEvent: BrowserEvent
   });
   return {
+    window, XMLHttpRequest,
     actions,
     messages,
     showTrack: () => { trackReady = true; },
@@ -80,6 +84,25 @@ function subtitleResponse(content) {
 }
 
 afterEach(() => vi.useRealTimers());
+
+it("leaves comment fetch and XHR alone and forwards requests even if the player is unavailable", async () => {
+  const fetch = vi.fn(async () => new Response("ok"));
+  const player = setupPlayer({ subtitleFetch: fetch });
+  const read = vi.fn(() => { throw new Error("player unavailable"); });
+  Object.defineProperty(player.window, "__INITIAL_STATE__", { get: read });
+  const xhr = new player.XMLHttpRequest();
+  for (const path of ["/x/v2/reply/wbi/main", "/bfs/ai_subtitle/test.json"]) {
+    expect(await (await player.window.fetch(path)).text()).toBe("ok");
+    xhr.sent = false;
+    xhr.open("GET", path);
+    xhr.send();
+    expect(xhr.opened).toBe(path);
+    expect(xhr.sent).toBe(true);
+    if (path.includes("reply")) expect(read).not.toHaveBeenCalled();
+  }
+  expect(read).toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
 
 describe("native subtitle visibility", () => {
   it.each([

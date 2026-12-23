@@ -438,7 +438,7 @@ function createInvalidProviderResponseError(req, response, rawResponse = "", req
         status: Number(response?.status || 0) || undefined,
         responseContentType: contentType,
         responseKind: isHtml ? "html" : "invalid_json",
-        responsePreview: String(rawResponse || "").slice(0, MAX_INVALID_RESPONSE_PREVIEW_CHARS),
+        responsePreview: req?.hasCustomHeaders ? "" : String(rawResponse || "").slice(0, MAX_INVALID_RESPONSE_PREVIEW_CHARS),
         requestEndpoint: req?.finalUrl || "",
         requestHost: safeUrlHost(req?.finalUrl),
         requestProtocol: req?.protocol || "",
@@ -479,10 +479,11 @@ function getResponseContentState(content) {
 }
 
 function buildProviderResponseMeta(data, req, text = "") {
+    const rawResponse = req.hasCustomHeaders ? "" : serializeProviderResponseForDebug(data);
     if (req.provider.type === "google") {
         const candidates = Array.isArray(data?.candidates) ? data.candidates : [];
         return {
-            rawResponse: serializeProviderResponseForDebug(data),
+            rawResponse,
             contentState: String(text || "").trim() ? "text" : (candidates.length ? "empty" : "missing"),
             finishReason: String(candidates[0]?.finishReason || ""),
             choiceCount: candidates.length,
@@ -492,7 +493,7 @@ function buildProviderResponseMeta(data, req, text = "") {
     if (isClaudeRequest(req)) {
         const content = data?.content;
         return {
-            rawResponse: serializeProviderResponseForDebug(data),
+            rawResponse,
             contentState: getResponseContentState(content),
             finishReason: String(data?.stop_reason || ""),
             choiceCount: Array.isArray(content) ? content.length : 0,
@@ -505,7 +506,7 @@ function buildProviderResponseMeta(data, req, text = "") {
         ? message.content
         : choices[0]?.text;
     return {
-        rawResponse: serializeProviderResponseForDebug(data),
+        rawResponse,
         contentState: getResponseContentState(content),
         finishReason: String(choices[0]?.finish_reason || ""),
         choiceCount: choices.length,
@@ -540,6 +541,33 @@ function getSseDataPayloads(part) {
         }
     });
     return everyLineIsStandalonePayload ? payloads : [payloads.join("\n").trim()].filter(Boolean);
+}
+
+const RESERVED_HEADER = /^(?:authorization|host|content-length|content-type|cookie2?|set-cookie|x-api-key|anthropic-version|user-agent|origin|referer|accept-encoding|accept-charset|access-control-request-.+|connection|date|dnt|expect|keep-alive|permissions-policy|te|trailer|transfer-encoding|upgrade|via|proxy-.*|sec-.*|x-(?:http-)?method(?:-override)?|__proto__|constructor|prototype)$/i;
+
+export function normalizeCustomHeaders(rows) {
+    if (rows == null) return [];
+    if (!Array.isArray(rows)) throw new Error("自定义请求头格式无效");
+    const names = new Set();
+    return rows.map((row, index) => {
+        const name = String(row?.name ?? "").trim();
+        const value = String(row?.value ?? "");
+        const label = `第 ${index + 1} 个自定义请求头`;
+        if (!/^[a-z0-9!#$%&'*+.^_\x60|~-]+$/i.test(name) || RESERVED_HEADER.test(name)) {
+            throw new Error(`${label}名称无效或受保护`);
+        }
+        if (names.has(name.toLowerCase())) throw new Error(`${label}名称重复`);
+        names.add(name.toLowerCase());
+        if (!value.trim() || /[^\x20-\x7e]/.test(value)) throw new Error(`${label}的值须为非空可打印 ASCII 字符`);
+        return { name, value: value.trim() };
+    });
+}
+
+export function customSessionSettings(settings, previous) {
+    if (settings.provider !== "custom" || !settings.customHeaders?.some(row => row?.value?.includes("{{sessionId}}"))) return settings;
+    const origin = new URL(settings.customBaseUrl).origin;
+    const id = previous?.origin === origin && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(previous.id) ? previous.id : null;
+    return { ...settings, customSession: { origin, id: id || crypto.randomUUID() } };
 }
 
 function resolveProviderRequest(providerKey, config, messages, streaming) {
@@ -617,6 +645,19 @@ function resolveProviderRequest(providerKey, config, messages, streaming) {
         headers["anthropic-version"] = "2023-06-01";
     } else if (provider.headerKey && provider.type !== "google") {
         headers[provider.headerKey] = (provider.tokenPrefix || "") + apiKey;
+    }
+
+    if (isCustom && config.customHeaders?.length) {
+        const url = new URL(finalUrl);
+        if (url.origin !== config.customHeadersOrigin || url.username || url.password ||
+            !(url.protocol === "https:" || (url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname)))) {
+            throw new Error("自定义请求头与当前地址不匹配，请重新设置");
+        }
+        const rows = normalizeCustomHeaders(config.customHeaders);
+        const sessionId = customSessionSettings({ ...config, provider: "custom" }, config.customSession).customSession?.id;
+        for (const { name, value } of rows) {
+            headers[name] = value.replaceAll("{{sessionId}}", sessionId);
+        }
     }
 
     const maxOutputTokens = resolveMaxOutputTokens(config);
@@ -790,6 +831,7 @@ export async function callAI(providerKey, config, messages, signal, callbacks = 
         throw lastError;
     }
     const req = resolveProviderRequest(providerKey, config, messages, false);
+    req.hasCustomHeaders = req.isCustom && !!config.customHeaders?.length;
     const requestBody = req.body || {};
     const retryDelaysMs = getProviderRetryDelays(config);
     const maxAttempts = retryDelaysMs.length + 1;
@@ -817,6 +859,7 @@ export async function callAI(providerKey, config, messages, signal, callbacks = 
             res = await fetch(req.finalUrl, {
                 method: "POST",
                 headers: req.headers,
+                ...(req.hasCustomHeaders ? { redirect: "error" } : {}),
                 body: JSON.stringify(req.body),
                 signal
             });
@@ -857,7 +900,7 @@ export async function callAI(providerKey, config, messages, signal, callbacks = 
     }
     if (typeof callbacks?.onResponseStart === "function") callbacks.onResponseStart();
     if (!res.ok) {
-        const errText = await res.text();
+        const errText = req.hasCustomHeaders ? "自定义接口请求失败" : await res.text();
         if (req.isCustom && (getResponseContentType(res).includes("text/html") || looksLikeHtmlResponse(errText))) {
             throw createInvalidProviderResponseError(req, res, errText, false);
         }
@@ -943,6 +986,7 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
         throw lastError;
     }
     const req = resolveProviderRequest(providerKey, config, messages, true);
+    req.hasCustomHeaders = req.isCustom && !!config.customHeaders?.length;
     const requestBody = req.body || {};
     if (typeof callbacks?.onRequestMetadata === "function") {
         callbacks.onRequestMetadata(buildProviderRequestMetadata(config, requestBody, messages, true, req.requestPolicy));
@@ -965,6 +1009,7 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
         res = await fetch(req.finalUrl, {
             method: "POST",
             headers: req.headers,
+            ...(req.hasCustomHeaders ? { redirect: "error" } : {}),
             body: JSON.stringify(req.body),
             signal
         });
@@ -986,7 +1031,7 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
     }
     if (typeof callbacks?.onResponseHeaders === "function") callbacks.onResponseHeaders();
     if (!res.ok) {
-        const errText = await res.text();
+        const errText = req.hasCustomHeaders ? "自定义接口请求失败" : await res.text();
         if (req.isCustom && (getResponseContentType(res).includes("text/html") || looksLikeHtmlResponse(errText))) {
             throw createInvalidProviderResponseError(req, res, errText, true);
         }
@@ -1038,6 +1083,7 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
         if (typeof callbacks?.onFirstStreamEvent === "function") callbacks.onFirstStreamEvent();
     };
     const appendRawResponse = (value) => {
+        if (req.hasCustomHeaders) return;
         if (rawResponse.length >= MAX_PROVIDER_RESPONSE_DEBUG_CHARS) return;
         const next = `${rawResponse ? "\n" : ""}${String(value || "")}`;
         rawResponse += next.slice(0, MAX_PROVIDER_RESPONSE_DEBUG_CHARS - rawResponse.length);

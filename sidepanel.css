@@ -112,6 +112,10 @@ button {
     transition: transform 0.2s ease, filter 0.2s ease, background 0.2s ease;
 }
 
+.side-mode-btn[hidden] {
+    display: none;
+}
+
 .header-icon-btn:hover {
     background: #eef2f6;
     transform: translateY(-2px);
@@ -1642,6 +1646,56 @@ button {
 
 .settings-hidden {
     display: none !important;
+}
+
+.custom-provider-advanced {
+    min-width: 0;
+    margin-top: 6px;
+}
+.custom-provider-advanced > summary {
+    cursor: pointer;
+    font-size: 12px;
+    padding: 6px 0;
+}
+.custom-provider-advanced-fields,
+.custom-headers-editor,
+.custom-headers-editor [data-custom-header-rows] {
+    display: grid;
+    min-width: 0;
+    gap: 6px;
+}
+.custom-headers-editor {
+    padding-top: 6px;
+}
+.custom-headers-editor > label,
+.custom-headers-hint {
+    font-size: 12px;
+}
+.custom-headers-hint {
+    opacity: 0.85;
+}
+.custom-header-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    gap: 4px;
+    align-items: center;
+}
+.custom-header-row input {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: 32px;
+    padding: 6px 8px;
+    border: 1px solid #dfe5ed;
+    border-radius: 8px;
+    font-size: 12px;
+}
+.custom-headers-editor [data-custom-header-status] {
+    color: #c45e79;
+    font-size: 12px;
+}
+.custom-headers-editor [data-custom-header-status]:empty {
+    display: none;
 }
 
 .settings-native-select-hidden {

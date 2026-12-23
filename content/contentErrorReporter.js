@@ -1,6 +1,10 @@
 (function () {
     const GLOBAL_ERROR_SAMPLE_INTERVAL_MS = 60_000;
-    let lastUnattributedScriptErrorAt = null;
+    const SCRIPT_ERROR_INTERVAL_MS = 10 * 60_000;
+    const scriptErrorTimes = new Map();
+    const debugLog = globalThis.AIPluginLogger?.create("content", {
+        getDebugMode: () => !!globalThis.BilitatoAppState?.settings?.debugMode
+    });
     let lastPageColsLogAt = null;
 
     const IGNORED_ERROR_PATTERNS = [
@@ -72,7 +76,7 @@
         const code = String(errorInput?.code || context?.code || "").trim().toUpperCase();
         if (code === "HTTP_401" || normalized.status === 401 || /\b(?:HTTP|API Error)\s*401\b/i.test(normalized.message)) return false;
         if (IGNORED_ERROR_CODES.has(code)) return false;
-        if (isClearlyThirdPartyExtensionError(normalized.stack, context)) return false;
+        if (isClearlyThirdPartyExtensionError([context.script_source, normalized.stack].join("\n"), context)) return false;
         if (isUnattributedBlobWorkerError(normalized, context)) return false;
         if (isUnattributedFirefoxDomError(normalized, context)) return false;
         if (isUnattributedGenericRejection(normalized, context)) return false;
@@ -236,17 +240,28 @@
         };
     }
 
+    function skipPageScriptError(error, location) {
+        if (error.message.trim() !== "Script error.") return false;
+        const source = location.script_source || "";
+        const evidence = [source, error.stack].join("\n");
+        if (hasBilitatoFunctionalStack(evidence)) return false;
+        const external = /^https?:\/\/(?:[\w-]+\.)*hdslb\.com\//i.test(source)
+            || isClearlyThirdPartyExtensionError(evidence, { source: "content_window_error" });
+        const key = source || "unknown";
+        const now = Date.now();
+        const last = scriptErrorTimes.get(key);
+        if (last !== undefined && now - last < SCRIPT_ERROR_INTERVAL_MS) return true;
+        if (scriptErrorTimes.size >= 100) scriptErrorTimes.delete(scriptErrorTimes.keys().next().value);
+        scriptErrorTimes.set(key, now);
+        if (external) debugLog?.debug("ignored_page_script_error", { script_source: source });
+        return external;
+    }
+
     if (globalThis.window?.addEventListener) {
         window.addEventListener("error", (event) => {
             const error = normalizeError(event.error || event.message);
             const location = getScriptLocation(event);
-            if (error.message.trim() === "Script error." && !error.stack
-                && !(location.script_source && location.script_line)) {
-                const now = Date.now();
-                if (lastUnattributedScriptErrorAt !== null
-                    && now - lastUnattributedScriptErrorAt < GLOBAL_ERROR_SAMPLE_INTERVAL_MS) return;
-                lastUnattributedScriptErrorAt = now;
-            }
+            if (skipPageScriptError(error, location)) return;
             reportContentError(error, {
                 task: "global_error",
                 source: "content_window_error",

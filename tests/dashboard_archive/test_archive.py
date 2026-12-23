@@ -105,7 +105,8 @@ def test_90_day_snapshot_requires_all_sources_and_unpruned_detail():
 
 
 def test_snapshot_ranges_keep_actual_mau_and_filter_older_tasks():
-    with duckdb.connect(config={"TimeZone": "UTC"}) as db:
+    with duckdb.connect() as db:
+        db.execute("SET TimeZone='UTC'")
         for source in SOURCES:
             db.execute(f"CREATE TABLE {source.table} ({table_definition(source)})")
         db.execute("""
@@ -126,7 +127,8 @@ def test_snapshot_ranges_keep_actual_mau_and_filter_older_tasks():
 
 
 def test_site_views_use_exact_version_scopes_and_model_quantiles():
-    with duckdb.connect(config={"TimeZone": "UTC"}) as db:
+    with duckdb.connect() as db:
+        db.execute("SET TimeZone='UTC'")
         for source in SOURCES:
             db.execute(f"CREATE TABLE {source.table} ({table_definition(source)})")
         db.execute("""
@@ -184,7 +186,8 @@ def test_standard_snapshots_publish_independently_of_90_day_report(
 
 
 def test_snapshot_uses_exact_cohorts_and_deduplicates_terminal_and_exposure():
-    with duckdb.connect(config={"TimeZone": "UTC"}) as db:
+    with duckdb.connect() as db:
+        db.execute("SET TimeZone='UTC'")
         for source in SOURCES:
             db.execute(f"CREATE TABLE {source.table} ({table_definition(source)})")
         db.execute("""

@@ -62,14 +62,18 @@ class Storage:
 
     def request(self, method: str, path: str, *, data: bytes | None = None,
                 limit: int, content_type: str = "application/json",
-                upsert: bool = False) -> tuple[int, bytes]:
+                upsert: bool = False, mirror: bool = False) -> tuple[int, bytes]:
         self.budget.charge((len(data) if data else 0) + limit + 2048)
         headers = {"apikey": self.secret, "Content-Type": content_type,
                    "x-upsert": str(upsert).lower(), "Cache-Control": "no-cache"}
+        endpoint = "/storage/v1/"
+        if mirror:
+            endpoint = "/rest/v1/"
+            headers["Prefer"] = "resolution=merge-duplicates,return=representation"
         if not self.secret.startswith("sb_secret_"):
             headers["Authorization"] = f"Bearer {self.secret}"
         with closing(HTTPSConnection(f"{PROJECT}.supabase.co", timeout=20)) as connection:
-            connection.request(method, f"/storage/v1/{path}", body=data, headers=headers)
+            connection.request(method, f"{endpoint}{path}", body=data, headers=headers)
             with connection.getresponse() as response:
                 body = response.read(limit + 1)
                 if len(body) > limit:
@@ -387,8 +391,9 @@ def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None,
     manifest = json.loads(state) if state is not None else {
         "days": {}, "indexed_days": [], "users": None, "stored_bytes": 0,
     }
-    config = {"threads": 1, "memory_limit": "512MB", "TimeZone": "UTC"}
+    config = {"threads": 1, "memory_limit": "512MB"}
     with TemporaryDirectory() as directory, duckdb.connect(config=config) as db:
+        db.execute("SET TimeZone='UTC'")
         work = Path(directory)
         end = today - timedelta(days=2)
         priority = set(priority_dates(today))
@@ -440,13 +445,25 @@ def publish_snapshots(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str,
     history = snapshot_inputs(end, HISTORY_DAYS, archived)
     if not history:
         print("90-day shadow snapshot pending complete detail coverage")
+        publish_report(db, storage, dsn, work, end, 30)
         return
     if storage.budget.remaining < extra_history_download_budget(end, archived) or storage.budget.queries == 0:
         print("90-day shadow snapshot deferred within the daily budget")
+        publish_report(db, storage, dsn, work, end, 30)
         return
     for source in SOURCES:
         consume(db, storage, work, [entry["sources"][source.table] for entry in history], source)
     publish_window(db, storage, dsn, manifest, end, HISTORY_DAYS, history, "v1/shadow/90d/latest.json")
+    publish_report(db, storage, dsn, work, end, HISTORY_DAYS)
+
+
+def publish_report(db, storage, dsn, work, end, days):
+    from daily_report import publish
+    try:
+        publish(db, storage, dsn, work, end + timedelta(days=1), days, sys.modules[__name__])
+    except Exception as exc:
+        # Preserve successful dashboard publication and allow the remaining archive jobs.
+        print(f"::warning::Daily report unavailable ({type(exc).__name__}); check report date")
 
 
 def publish_window(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str, manifest: dict,

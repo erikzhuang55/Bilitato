@@ -879,14 +879,19 @@ body::-webkit-scrollbar {
     line-height: 1.4;
 }
 
-.summary-result-text ul {
+.summary-result-text :is(ul, ol),
+.chat-item.assistant :is(ul, ol),
+.rumor-overview :is(ul, ol) {
     margin-top: 0;
     margin-bottom: 16px;
-    padding-left: 22px;
-    list-style-type: disc;
+    padding-inline-start: 1.65em;
+    list-style-position: outside;
 }
 
-.summary-result-text li {
+.summary-result-text li,
+.chat-item.assistant li,
+.rumor-overview li {
+    overflow-wrap: anywhere;
     margin-bottom: 6px;
 }
 
@@ -4360,6 +4365,65 @@ input[type="range"]:active::-webkit-slider-thumb {
     }
 }
 
+.summary-result-text :is(ul, ol):has(+ :is(ul, ol)),
+.chat-item.assistant :is(ul, ol):has(+ :is(ul, ol)) {
+    margin-bottom: 6px;
+}
+
+.result-text.summary-result-text,
+.chat-item.assistant,
+.rumor-overview {
+    white-space: normal;
+}
+
+.rich-quote {
+    margin: 8px 0 14px;
+    border-left: 3px solid #ff80a5;
+    padding: 8px 12px;
+    background: rgba(255, 102, 153, 0.07);
+    border-radius: 0 6px 6px 0;
+}
+
+.rich-code {
+    overflow-x: auto;
+    white-space: pre;
+    padding: 10px;
+    background: rgba(128, 128, 128, 0.1);
+    border-radius: 6px;
+}
+
+:is(.summary-result-text, .chat-item.assistant, .rumor-overview) a {
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-color: #ff80a5;
+    text-underline-offset: 3px;
+    overflow-wrap: anywhere;
+}
+
+.math-formula {
+    display: inline-block;
+    vertical-align: middle;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: thin;
+    padding: 0.15em 0;
+    text-align: left;
+    white-space: nowrap;
+    color: inherit;
+}
+
+.math-formula.math-block {
+    display: block;
+    margin: 0.65em 0;
+}
+
+.math-formula .katex-display {
+    margin: 0;
+    width: max-content;
+    min-width: 100%;
+}
+
 .rich-text-paragraph {
     margin: 0 0 12px 0;
     line-height: 1.6;
@@ -4381,6 +4445,7 @@ input[type="range"]:active::-webkit-slider-thumb {
 
 .rich-table-wrap {
     overflow-x: auto;
+    margin-bottom: 14px;
 }
 
 .rich-table {

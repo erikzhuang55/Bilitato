@@ -334,8 +334,11 @@ describe("native side panel", () => {
     expect(background).toContain("const aiCache = getChineseSubtitleCache(cache)");
     expect(background).toContain("clearDerived");
     expect(sidepanel).toContain('contentAction("switch-subtitle-language"');
-    expect(content).toContain("const canSwitchOfficialSubtitle = rows.length > 0 && !isAsrSubtitle && !running");
-    expect(sidepanel).toContain("const languageButton = canSwitchOfficialSubtitle");
+    for (const source of [content, sidepanel]) {
+      expect(source).toContain("const canSwitchLanguage = rows.length > 0 && !running");
+      expect(source).toContain("const retryTranslation = canSwitchLanguage");
+    }
+    expect(sidepanel).toContain("const languageButton = canSwitchLanguage");
     expect(sidepanel).toContain("showSubtitleLanguageMenu");
     expect(sidepanelCss).toContain(".subtitle-language-option.active");
     expect(sidepanelCss).toContain('.ai-summary-plugin-box[data-theme="dark"] .metrics-box');

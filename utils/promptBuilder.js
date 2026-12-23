@@ -337,6 +337,8 @@ export function buildNoTimestampTaskRule(type, taskContext) {
     return "";
 }
 
+export const MATH_RULE = String.raw`有数学公式时用 LaTeX，行内用 \(...\)，独立公式用 \[...\]，不要用代码块包裹公式。`;
+
 export function buildPrompt({
     type,
     subtitle,
@@ -348,6 +350,7 @@ export function buildPrompt({
     const noTimestampRule = buildNoTimestampTaskRule(type, taskContext);
     const formatRule = [
         TASK_PROMPT_FORMAT_RULES[type] || "",
+        type === "summary" ? MATH_RULE : "",
         type === "segments" && taskContext?.noSubtitleTimestamps
             ? "补充：无时间轴字幕中 start/end 可使用 line_id 兼容值；start_line/end_line 才是最终依据。"
             : ""
@@ -435,7 +438,7 @@ export function buildMergedSummarySegmentsPrompt({
     const segmentsPrompt = mode === "custom"
         ? (customPrompts.segments || TASK_PROMPTS.segments || "")
         : (TASK_PROMPTS.segments || "");
-    const parts = [BASE_PROMPT, "【任务1：视频总结】", summaryPrompt];
+    const parts = [BASE_PROMPT, "【任务1：视频总结】", summaryPrompt, MATH_RULE];
     if (mode !== "custom") {
         const toneRule = TONE_PROMPTS[guided.tone || "balanced"] || "";
         const detailRule = DETAIL_PROMPTS[guided.detail || "normal"] || "";

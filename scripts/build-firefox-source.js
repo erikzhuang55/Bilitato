@@ -45,6 +45,8 @@ const sourceFiles = [
 ];
 
 const sourceDirectories = [
+  "vendor/katex",
+  "vendor/markdown-it",
   "assets",
   "content",
   "scripts",

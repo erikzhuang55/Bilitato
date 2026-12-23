@@ -2839,6 +2839,17 @@ async function waitPanelMount() {
         const styleLink = document.createElement("link");
         styleLink.rel = "stylesheet";
         styleLink.href = chrome.runtime.getURL("content.css");
+        const mathStyle = document.createElement("link");
+        mathStyle.rel = "stylesheet";
+        mathStyle.href = chrome.runtime.getURL("vendor/katex/katex.min.css");
+        panelShadowRoot.appendChild(mathStyle);
+        const fontUrl = chrome.runtime.getURL("vendor/katex/fonts.css");
+        if (!document.querySelector(`link[href="${fontUrl}"]`)) {
+            const fonts = document.createElement("link");
+            fonts.rel = "stylesheet";
+            fonts.href = fontUrl;
+            document.head.appendChild(fonts);
+        }
         const revealHost = () => {
             rootHost.style.opacity = "1";
         };
@@ -4992,7 +5003,7 @@ function renderSummary(panel) {
                 <button class="segment-card ${item.type === "ad" ? "ad" : ""} ${itemNoTimestamp ? "no-timestamp" : ""}"
                         ${actionAttrs}>
                     <span class="seg-time">${escapeHtml(timeText)}</span>
-                    <span class="seg-label">${escapeHtml(item.label)}</span>
+                    <span class="seg-label">${MarkdownRenderer.renderMathText(item.label)}</span>
                     ${item.type === "ad" ? '<span class="ad-tag">广告片段</span>' : ""}
                 </button>`;
             }).join("")}
@@ -5295,11 +5306,11 @@ function renderCC(panel) {
     const refreshIconSrc = chrome.runtime.getURL(`${UI_ICON_BASE_DIR}/default/refresh.png`);
     const languageIconSrc = chrome.runtime.getURL(`${UI_ICON_BASE_DIR}/default/language.png`);
     const languageActiveIconSrc = chrome.runtime.getURL(`${UI_ICON_BASE_DIR}/active/language.png`);
-    const canSwitchOfficialSubtitle = rows.length > 0 && !isAsrSubtitle && !running;
-    const retryTranslation = canSwitchOfficialSubtitle && translation?.failedLanguage
+    const canSwitchLanguage = rows.length > 0 && !running;
+    const retryTranslation = canSwitchLanguage && translation?.failedLanguage
         ? `<button type="button" class="panel-icon-btn" data-action="cc-switch-language" data-language-id="translate:${escapeHtmlAttr(translation.failedLanguage)}" data-button-tooltip="重试翻译" aria-label="重试翻译"><img src="${refreshIconSrc}" alt="" style="width:16px;height:16px;"></button>`
         : "";
-    const languageBtnHtml = canSwitchOfficialSubtitle
+    const languageBtnHtml = canSwitchLanguage
         ? `<button class="panel-icon-btn cc-language-btn" data-action="cc-language-menu" data-button-tooltip="切换字幕语言" aria-label="切换字幕语言"><img class="icon-default" src="${languageIconSrc}" alt=""><img class="icon-active" src="${languageActiveIconSrc}" alt=""></button>`
         : "";
     const regenBtnHtml = shouldShowRegenerate ? `<button class="panel-icon-btn" data-action="cc-regenerate-transcribe" data-button-tooltip="重新转录" aria-label="重新转录"><img src="${refreshIconSrc}" style="width:16px;height:16px;object-fit:contain;transform:scale(0.9);"></button>` : "";
@@ -5906,8 +5917,8 @@ function renderReal(panel) {
                         ${verdictLabel}
                     </div>
                 </div>
-                <div class="claim-content">${escapeHtml(item.claim)}</div>
-                <div class="claim-analysis">${escapeHtml(item.analysis)}</div>
+                <div class="claim-content">${MarkdownRenderer.renderMathText(item.claim)}</div>
+                <div class="claim-analysis">${MarkdownRenderer.renderMathText(item.analysis)}</div>
             </div>
         `;
     }).join("");
@@ -5973,7 +5984,7 @@ function renderReal(panel) {
         </div>
         ${realNoticeHtml}
         <div class="page-body">
-            <div class="result-text" style="margin-bottom:12px;">${escapeHtml(rumors?.overview || "")}</div>
+            <div class="result-text" style="margin-bottom:12px;">${MarkdownRenderer.renderMathText(rumors?.overview)}</div>
             <div class="claim-list">${claimListHtml}</div>
         </div>
     `;
@@ -8153,6 +8164,7 @@ function getChatStreamPort() {
     return port;
 }
 
+let pendingChatFrame = 0;
 function onChatStreamMessage(message) {
     const type = String(message?.type || "");
     const messageId = String(message?.messageId || "");
@@ -8186,7 +8198,10 @@ function onChatStreamMessage(message) {
             const nextText = `${item.content || ""}${delta}`;
             return { ...item, status: "streaming", content: nextText };
         });
-        rerenderChatKeepInputAndScroll("");
+        if (!pendingChatFrame) pendingChatFrame = requestAnimationFrame(() => {
+            pendingChatFrame = 0;
+            if (appState.chatActiveMessageId === messageId) rerenderChatKeepInputAndScroll();
+        });
         return;
     }
     if (type === "done") {
@@ -8506,9 +8521,14 @@ function getSubtitleTranslation() {
     return translation;
 }
 
+function hasAsrSubtitleTrack() {
+    return isAsrSubtitleSourceValue(appState.cache?.subtitleSource || appState.tabState?.subtitleSource);
+}
+
 function subtitleMenuState() {
-    const options = mergeSubtitleOptions(getOfficialSubtitleOptionsForCurrentVideo(), collectSubtitleOptionsFromDom());
-    const source = appState.activeSubtitleId || appState.cache?.subtitleLanguage;
+    const asr = hasAsrSubtitleTrack();
+    const options = asr ? [] : mergeSubtitleOptions(getOfficialSubtitleOptionsForCurrentVideo(), collectSubtitleOptionsFromDom());
+    const source = asr ? "" : appState.activeSubtitleId || appState.cache?.subtitleLanguage;
     const original = findSubtitleOption(options, source) || (!source && options.length === 1 ? options[0] : null);
     const originalId = original?.id || (source && normalizeSubtitleLanguageKey({ id: source })) || "original";
     if (!original) options.unshift({ id: originalId, label: commonSubtitleLanguages[originalId] || "原字幕" });
@@ -8628,7 +8648,9 @@ async function toggleSubtitleLanguageMenu(buttonNode) {
         return;
     }
     const navigationId = getSubtitleNavigationId();
-    await refreshSubtitleOptionsForCurrentVideo({ force: getOfficialSubtitleOptionsForCurrentVideo().length <= 1 }).catch(() => {});
+    if (!hasAsrSubtitleTrack()) {
+        await refreshSubtitleOptionsForCurrentVideo({ force: getOfficialSubtitleOptionsForCurrentVideo().length <= 1 }).catch(() => {});
+    }
     if (navigationId !== getSubtitleNavigationId() || document.getElementById("subtitle-language-menu")) return;
     const { options, activeId } = subtitleMenuState();
     const overlay = document.createElement("div");
@@ -12596,7 +12618,7 @@ function onSidePanelMessage(message, sender, sendResponse) {
             return {};
         }
         if (command === "get-subtitle-options") {
-            await refreshSubtitleOptionsForCurrentVideo().catch(() => {});
+            if (!hasAsrSubtitleTrack()) await refreshSubtitleOptionsForCurrentVideo().catch(() => {});
             const { options, activeId } = subtitleMenuState();
             const session = getSubtitleTranslation();
             const translationKey = session?.rows ? [session.navigationId, session.cid, session.digest, activeId].join("|") : "";

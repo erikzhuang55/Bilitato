@@ -1,144 +1,92 @@
 (function initMarkdownRenderer(global) {
-    function escapeHtml(value) {
-        return String(value || "")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#39;");
-    }
+    const md = global.markdownit({ html: false, breaks: true, linkify: false });
+    const { escapeHtml } = md.utils;
+    const rules = md.renderer.rules;
+    md.validateLink = url => /^https?:\/\//i.test(url);
+    rules.link_open = (tokens, index, options, env, self) => {
+        const title = tokens[index].attrGet("title");
+        if (title) tokens[index].attrSet("title", restoreSource(title, env));
+        tokens[index].attrSet("target", "_blank");
+        tokens[index].attrSet("rel", "noopener noreferrer");
+        return self.renderToken(tokens, index, options);
+    };
+    rules.image = (tokens, index, options, env) => escapeHtml(restoreSource(tokens[index].content, env));
+    rules.paragraph_open = (tokens, index) => tokens[index].hidden ? "" : '<p class="rich-text-paragraph">';
+    rules.table_open = () => '<div class="rich-table-wrap"><table class="rich-table">';
+    rules.table_close = () => "</table></div>\n";
+    rules.blockquote_open = () => '<blockquote class="rich-quote">';
+    rules.fence = rules.code_block = (tokens, index, options, env) =>
+        '<pre class="rich-code"><code>' + escapeHtml(restoreSource(tokens[index].content, env)) + "</code></pre>\n";
+    rules.code_inline = (tokens, index, options, env) =>
+        "<code>" + escapeHtml(restoreSource(tokens[index].content, env)) + "</code>";
 
-    function splitTableLine(line) {
-        return String(line || "")
-            .trim()
-            .replace(/^\|/, "")
-            .replace(/\|$/, "")
-            .split("|")
-            .map((cell) => String(cell || "").trim());
-    }
+    md.inline.ruler.before("emphasis", "multiplication", (state, silent) => {
+        const i = state.pos;
+        if (state.src[i] !== "*" || !/\w/.test(state.src.charAt(i - 1)) || !/\w/.test(state.src.charAt(i + 1))) return false;
+        if (!silent) state.pending += "*";
+        state.pos++;
+        return true;
+    });
 
-    function isTableSeparator(line) {
-        return /^\s*\|?[\s:\-|]+\|?\s*$/.test(String(line || ""));
-    }
-
-    function renderInline(text) {
-        const escaped = escapeHtml(text);
-        return escaped
-            .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-            .replace(/\*(.+?)\*/g, "<em>$1</em>")
-            .replace(/`([^`]+)`/g, "<code>$1</code>");
-    }
-
-    function renderParagraph(block) {
-        // 将换行符替换为 <br>，并用 <p> 包裹以获得更好的段落间距
-        return `<p class="rich-text-paragraph">${renderInline(block).replace(/\n/g, "<br>")}</p>`;
-    }
-
-    function renderCodeBlock(block) {
-        const lines = String(block || "").split(/\r?\n/);
-        const body = lines.slice(1, -1).join("\n");
-        return `<pre class="rich-code"><code>${escapeHtml(body)}</code></pre>`;
-    }
-
-    function renderTable(headerLine, rowLines) {
-        const headers = splitTableLine(headerLine);
-        const headHtml = headers.map((cell) => `<th>${renderInline(cell)}</th>`).join("");
-        const bodyHtml = rowLines.map((line) => {
-            const cols = splitTableLine(line);
-            const cells = headers.map((_, idx) => `<td>${renderInline(cols[idx] || "")}</td>`).join("");
-            return `<tr>${cells}</tr>`;
-        }).join("");
-        return `<div class="rich-table-wrap"><table class="rich-table"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`;
-    }
-
-    function renderHeader(line) {
-        const match = line.match(/^(#{1,6})\s+(.*)$/);
-        if (!match) return renderParagraph(line);
-        const level = match[1].length;
-        const content = match[2];
-        return `<h${level}>${renderInline(content)}</h${level}>`;
-    }
-
-    function renderList(lines) {
-        const items = lines.map((line) => {
-            const content = line.replace(/^\s*-\s+/, "");
-            return `<li>${renderInline(content)}</li>`;
-        }).join("");
-        return `<ul>${items}</ul>`;
-    }
-
-    function render(markdownText) {
-        const text = String(markdownText || "").trim();
-        if (!text) return "";
-        const lines = text.split(/\r?\n/);
-        const out = [];
-        let i = 0;
-        while (i < lines.length) {
-            if (String(lines[i]).trim() === "") {
-                i += 1;
-                continue;
+    const mathCache = new Map();
+    function renderFormula(raw, tex, block) {
+        if (!tex.trim() || tex.length > 4096 || !global.katex) return escapeHtml(raw);
+        if (mathCache.has(raw)) return mathCache.get(raw);
+        try {
+            const math = global.katex.renderToString(tex.trim(), {
+                displayMode: block, trust: false, throwOnError: true, maxSize: 20, maxExpand: 500
+            });
+            const html = '<span class="math-formula' + (block ? ' math-block' : '') + '">' + math + '</span>';
+            if (html.length < 32768) {
+                if (mathCache.size >= 64) mathCache.delete(mathCache.keys().next().value);
+                mathCache.set(raw, html);
             }
-            if (/^---+$/.test(lines[i].trim())) {
-                i += 1;
-                continue;
-            }
-
-            if (/^```/.test(lines[i])) {
-                let j = i + 1;
-                while (j < lines.length && !/^```/.test(lines[j])) j += 1;
-                if (j < lines.length) j += 1;
-                out.push(renderCodeBlock(lines.slice(i, j).join("\n")));
-                i = j;
-                continue;
-            }
-            if (i + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]) && isTableSeparator(lines[i + 1])) {
-                let j = i + 2;
-                const rowLines = [];
-                while (j < lines.length && /^\s*\|.*\|\s*$/.test(lines[j])) {
-                    rowLines.push(lines[j]);
-                    j += 1;
-                }
-                out.push(renderTable(lines[i], rowLines));
-                i = j;
-                continue;
-            }
-            // Header
-            if (/^#{1,6}\s/.test(lines[i])) {
-                out.push(renderHeader(lines[i]));
-                i += 1;
-                continue;
-            }
-            // List
-            if (/^\s*-\s/.test(lines[i])) {
-                const listLines = [];
-                let j = i;
-                while (j < lines.length && /^\s*-\s/.test(lines[j])) {
-                    listLines.push(lines[j]);
-                    j += 1;
-                }
-                out.push(renderList(listLines));
-                i = j;
-                continue;
-            }
-            
-            let j = i;
-            const block = [];
-            while (j < lines.length && String(lines[j]).trim() !== "") {
-                if (j + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[j]) && isTableSeparator(lines[j + 1])) break;
-                if (/^```/.test(lines[j])) break;
-                if (/^#{1,6}\s/.test(lines[j])) break;
-                if (/^\s*-\s/.test(lines[j])) break;
-                block.push(lines[j]);
-                j += 1;
-            }
-            if (block.length > 0) {
-                out.push(renderParagraph(block.join("\n")));
-            }
-            i = j;
+            return html;
+        } catch {
+            return escapeHtml(raw);
         }
-        return out.join("");
     }
 
-    global.MarkdownRenderer = { render };
+    function restoreSource(text, env) {
+        return env.pattern ? text.replace(env.pattern, (key, i) => env.formulas[i]?.raw ?? key) : text;
+    }
+
+    function renderText(text, env) {
+        const escaped = escapeHtml(text);
+        if (!env.pattern) return escaped;
+        return escaped.replace(env.pattern, (key, i) => {
+            const entry = env.formulas[i];
+            if (!entry) return key;
+            if (entry.tex === undefined) return escapeHtml(entry.raw).replace(/\r?\n/g, "<br>");
+            return renderFormula(entry.raw, entry.tex, entry.block);
+        });
+    }
+
+    rules.text = (tokens, index, options, env) => renderText(tokens[index].content, env);
+
+    function render(value, plain = false) {
+        let text = String(value ?? "");
+        const env = {};
+        if (/[$\\]/.test(text)) {
+            const formulas = [];
+            let marker = "\uE000";
+            while (text.includes(marker)) marker += "\uE001";
+            const tokens = /^ {0,3}(~{3,}|`{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[~`]*[ \t]*\r?$|(?![\s\S]))|(`+)[^\n]*?\2|\\\$|\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]|\\\((.*?)\\\)|(?<!\$)\$(?![\s$])([^\n$]*?[^\s$])\$(?![\d$])|(?:\$\$|\\\[)[\s\S]*$(?![\s\S])/gm;
+            text = text.replace(tokens, (raw, fence, code, display, bracket, paren, inline) => {
+                if (fence || code || raw === "\\$") return raw;
+                const tex = display ?? bracket ?? paren ?? inline;
+                const block = display !== undefined || bracket !== undefined;
+                return marker + (formulas.push({ raw, tex, block }) - 1) + marker;
+            });
+            env.formulas = formulas;
+            env.pattern = new RegExp(marker + "(\\d+)" + marker, "g");
+        }
+        return plain ? renderText(text, env) : md.render(text, env).trim();
+    }
+
+    global.MarkdownRenderer = {
+        render: text => render(text),
+        renderMathText: text => render(text, true)
+    };
 })(window);
 

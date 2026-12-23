@@ -136,6 +136,48 @@ test("opening either language picker leaves the native player subtitle menu alon
   await expect(trigger).toHaveAttribute("data-events", "", { timeout: 500 });
 });
 
+for (const surface of ["embedded", "sidepanel"]) {
+  test(`translates cached cloud ASR subtitles and restores originals in ${surface}`, async ({ browserContext }) => {
+    const worker = browserContext.serviceWorkers()[0];
+    const original = "这是云端转录的原文";
+    const calls = [];
+    const { page, panel } = await openVideo(browserContext, {
+      configureRoutes: async () => {
+        await browserContext.route("https://api.openai.com/v1/chat/completions", route => {
+          calls.push(route.request().postDataJSON().messages.at(-1).content);
+          return route.fulfill({ json: { choices: [{ message: { content: '["Cloud translation"]' }, finish_reason: "stop" }] } });
+        });
+      }
+    });
+    await readSubtitle(panel, 1);
+    await worker.evaluate((text) => {
+      const bvid = "bv1a23456789";
+      const rows = [{ start: 2, end: 5, text }];
+      const part = {
+        bvid, cid: 120011, tid: "1", partCount: 2, updatedAt: Date.now(),
+        rawSubtitle: rows, processedSubtitle: rows, subtitleCacheSource: "cloud",
+        subtitleSource: "groq"
+      };
+      return chrome.storage.local.set({ ["cache_" + bvid]: { ...part, schemaVersion: 3, parts: { [bvid + "::120011"]: part } } });
+    }, original);
+    const target = surface === "embedded" ? panel : await openSidePanel(browserContext, page);
+    await expect(target.locator(".cc-text").first()).toHaveText(original);
+    await expect(target.getByText("云端缓存", { exact: true }).first()).toBeVisible();
+    const button = target.getByRole("button", { name: "切换字幕语言" });
+    await expect(button).toBeVisible({ timeout: 2500 });
+    const menu = surface === "embedded" ? page.locator("#subtitle-language-menu") : target.locator("#side-action-menu");
+    await button.click();
+    await menu.locator('[data-language-id="translate:en"]').click();
+    await expect(target.locator(".cc-text").first()).toHaveText("Cloud translation");
+    await expect(target.locator(".cc-row").first()).toHaveAttribute("data-start", "2");
+    await button.click();
+    await menu.locator('[data-language-id="original"]').click();
+    await expect(target.locator(".cc-text").first()).toHaveText(original);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain(original);
+  });
+}
+
 test("prefers official languages and translates missing tracks on demand only", async ({ browserContext }) => {
   const calls = [];
   const { page, panel } = await openVideo(browserContext, {

@@ -922,15 +922,6 @@ button {
     line-height: 1.4;
 }
 
-.summary-result-text ul {
-    margin: 0 0 16px;
-    padding-left: 22px;
-}
-
-.summary-result-text li {
-    margin-bottom: 6px;
-}
-
 .rich-text-paragraph {
     margin: 0 0 12px;
     color: #2f3542;

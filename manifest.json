@@ -83,6 +83,9 @@
         "assets/icons/*.png",
         "inject.js",
         "logger.js",
+        "vendor/katex/katex.min.css",
+        "vendor/katex/fonts.css",
+        "vendor/katex/fonts/*.woff2",
         "content.css"
       ],
       "matches": [
@@ -95,6 +98,8 @@
       "js": [
         "logger.js",
         "html2canvas.min.js",
+        "vendor/katex/katex.min.js",
+        "vendor/markdown-it/markdown-it.umd.min.js",
         "markdownRenderer.js",
         "storeConfig.js",
         "content/contentUtils.js",

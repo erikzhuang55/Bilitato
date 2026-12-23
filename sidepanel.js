@@ -963,11 +963,11 @@ function renderCC() {
             ? `请先填写${asrKeyRequirement.providerName}的API Key，再开始转录` : "未检测到字幕，可开启在线转录";
     const actionText = checking ? "正在重新识别当前视频…" : running ? `转录中 ${progress}%`
         : retrySubtitle ? "重新读取字幕" : asrKeyRequirement.missing ? "去设置" : "开始在线转录";
-    const canSwitchOfficialSubtitle = rows.length > 0 && !isAsrSubtitle && !running;
-    const retryTranslation = canSwitchOfficialSubtitle && state.failedLanguage
+    const canSwitchLanguage = rows.length > 0 && !running;
+    const retryTranslation = canSwitchLanguage && state.failedLanguage
         ? `<button class="panel-icon-btn" data-action="retry-translation" data-tooltip="重试翻译" data-tooltip-placement="bottom" aria-label="重试翻译"><img src="assets/ui/default/refresh.png" alt=""></button>`
         : "";
-    const languageButton = canSwitchOfficialSubtitle
+    const languageButton = canSwitchLanguage
         ? `<button class="panel-icon-btn cc-language-btn" data-action="subtitle-language-menu" data-tooltip="切换字幕语言" data-tooltip-placement="bottom" aria-label="切换字幕语言"><img class="icon-default" src="assets/ui/default/language.png" alt=""><img class="icon-active" src="assets/ui/active/language.png" alt=""></button>`
         : "";
     const list = filtered.map(({ row, index }) => {
@@ -1043,7 +1043,7 @@ function renderSummary() {
         const noTimestamp = !!(item?.no_timestamp || ["siliconflow", "funasr", "mimo"].includes(String(state.cache?.subtitleSource || "").toLowerCase()));
         return `<button class="segment-card ${isAd ? "ad" : ""} ${noTimestamp ? "no-timestamp" : ""}" ${noTimestamp ? "disabled" : `data-action="seek" data-time="${start}"`}>
             <span class="seg-time">${noTimestamp ? "无时间轴" : `${formatTime(start)}-${formatTime(end)}`}</span>
-            <span class="seg-label">${escapeHtml(title)}</span>
+            <span class="seg-label">${globalThis.MarkdownRenderer?.renderMathText?.(title) || escapeHtml(title)}</span>
             ${isAd ? `<span class="ad-tag">广告片段</span>` : ""}
         </button>`;
     }).join("");
@@ -1103,7 +1103,7 @@ function renderChat() {
             ? (globalThis.MarkdownRenderer?.render(content) || escapeHtml(content))
             : escapeHtml(content);
         const meta = item?.metrics ? `<div class="chat-item-meta">${escapeHtml(`${Number(item.metrics.latencyMs || 0) ? `${(Number(item.metrics.latencyMs) / 1000).toFixed(2)}s` : ""}${Number(item.metrics.tokens || 0) ? ` · ${item.metrics.tokens} Tokens` : ""}`)}</div>` : "";
-        return `<div class="chat-message-wrap ${role}" ${item?.streaming ? 'data-streaming-answer="true"' : ""}><div class="chat-item ${role}">${html}</div>${role === "assistant" && content && !item?.streaming ? `<button class="chat-copy-mini-btn" data-action="copy-chat">复制</button>${meta}` : ""}</div>`;
+        return `<div class="chat-message-wrap ${role}" ${item?.streaming ? 'data-streaming-answer="true"' : ""}><div class="chat-item ${role}">${html}</div>${role === "assistant" && content && !item?.streaming ? `<button class="chat-copy-mini-btn" data-action="copy-chat" data-text="${escapeHtml(content)}">复制</button>${meta}` : ""}</div>`;
     }).join("");
     const guide = displayHistory.length || state.chatGuideHidden ? "" : `
         <div class="chat-greeting">Hello, Ask me anything!</div>
@@ -1187,8 +1187,8 @@ function renderReal() {
                 ${noTimestamp ? `<span class="claim-time-btn claim-time-static">无时间轴</span>` : `<button class="claim-time-btn" data-action="seek" data-time="${time}">${formatTime(time)}</button>`}
                 <span class="claim-status-tag ${cls || "unknown"}" data-tooltip="${escapeHtml(tooltip)}">${label}</span>
             </div>
-            <div class="claim-content">${escapeHtml(item?.claim || item?.title || "待验真内容")}</div>
-            <div class="claim-analysis">${escapeHtml(item?.analysis || item?.reason || "")}</div>
+            <div class="claim-content">${(globalThis.MarkdownRenderer?.renderMathText || escapeHtml)(item?.claim || item?.title || "待验真内容")}</div>
+            <div class="claim-analysis">${(globalThis.MarkdownRenderer?.renderMathText || escapeHtml)(item?.analysis || item?.reason || "")}</div>
         </div>`;
     }).join("");
     return `<section class="page real-page-shell">
@@ -1653,6 +1653,7 @@ function startChatStream(text) {
     render();
     const port = chrome.runtime.connect({ name: "chat-stream" });
     state.chatPort = port;
+    let pendingFrame = 0;
     logPartScopeDiagnostic("task_request_identity", {
         feature: "chat",
         messageId,
@@ -1686,13 +1687,16 @@ function startChatStream(text) {
         }, `chat-stream:${messageId}:${message?.type || ""}`);
         if (message.type === "delta") {
             state.chatStreaming.answer += String(message.delta || "");
-            const answerNode = document.querySelector('[data-streaming-answer="true"] .chat-item');
-            if (answerNode) {
+            if (!pendingFrame) pendingFrame = requestAnimationFrame(() => {
+                pendingFrame = 0;
+                if (state.chatStreaming?.messageId !== messageId || getActivePartKey() !== requestPartKey) return;
+                const answerNode = document.querySelector('[data-streaming-answer="true"] .chat-item');
+                if (!answerNode) return;
                 answerNode.innerHTML = globalThis.MarkdownRenderer?.render(state.chatStreaming.answer)
                     || escapeHtml(state.chatStreaming.answer);
-            }
-            const list = document.querySelector(".chat-display-area");
-            if (list) list.scrollTop = list.scrollHeight;
+                const list = document.querySelector(".chat-display-area");
+                if (list) list.scrollTop = list.scrollHeight;
+            });
             return;
         }
         if (message.type === "done" || message.type === "aborted") {
@@ -1912,7 +1916,7 @@ async function handleAction(actionNode) {
         return;
     }
     if (action === "copy-chat") {
-        await copyText(actionNode.closest(".chat-message-wrap")?.querySelector(".chat-item")?.textContent, "暂无回答");
+        await copyText(actionNode.dataset.text, "暂无回答");
         showCopyFeedback(actionNode, "复制");
         return;
     }

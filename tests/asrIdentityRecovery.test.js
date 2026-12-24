@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const source = readFileSync(new URL("../background.js", import.meta.url), "utf8");
 const helper = source.match(/async function recoverAsrAudioIdentity\([^)]*\) \{[\s\S]*?\n\}/)?.[0];
+const extractAudioSource = source.match(/    static async extractAudioSourceFromTab\([\s\S]*?\n    \}/)?.[0];
 const scope = { bvid: "bv1video", cid: 202, tid: "2", navigationId: "nav-two" };
 const initialMismatch = { audio_cid: 101 };
 const currentRoute = {
@@ -36,6 +37,46 @@ async function runWithTimers(operation) {
     await vi.runAllTimersAsync();
     return result;
 }
+
+describe("initial ASR audio selection", () => {
+    function setupSelection(identity) {
+        const fetchBiliPlayUrlForTab = vi.fn().mockResolvedValue({ audio: true });
+        const getCurrentBiliVideoIdentity = vi.fn().mockResolvedValue(identity);
+        const context = {
+            getCurrentBiliVideoIdentity, fetchBiliPlayUrlForTab,
+            buildCompatAudioPayload: () => ({ streams: [{ url: "test-audio" }] }),
+            normalizeBvid: value => String(value || "").toLowerCase(),
+            logASR: { warn: vi.fn() },
+            createAppError: (code, message) => Object.assign(new Error(message), { code }),
+            attachSentryContext: (error, sentryContext) => Object.assign(error, { sentryContext })
+        };
+        const provider = Function(...Object.keys(context), `return class { ${extractAudioSource} }`)(...Object.values(context));
+        return { select: () => provider.extractAudioSourceFromTab(1, scope), fetchBiliPlayUrlForTab };
+    }
+
+    it("reports stale page identity before requesting a playurl for the previous part", async () => {
+        const ctx = setupSelection({ bvid: scope.bvid, cid: 101, page: 1 });
+        await expect(ctx.select()).rejects.toMatchObject({
+            code: "PART_IDENTITY_MISMATCH",
+            sentryContext: { audio_cid: 101 }
+        });
+        expect(ctx.fetchBiliPlayUrlForTab).not.toHaveBeenCalled();
+    });
+
+    it("does not fetch audio for a different video", async () => {
+        const ctx = setupSelection({ bvid: "bv1other", cid: scope.cid });
+        await expect(ctx.select()).rejects.toMatchObject({ code: "ASR_AUDIO_SOURCE_BVID_MISMATCH" });
+        expect(ctx.fetchBiliPlayUrlForTab).not.toHaveBeenCalled();
+    });
+
+    it("fetches the requested part when the background identity is current", async () => {
+        const identity = { bvid: scope.bvid, cid: scope.cid, page: 2 };
+        const ctx = setupSelection(identity);
+        await expect(ctx.select()).resolves.toMatchObject({ cid: 202, tid: "2", url: "test-audio" });
+        expect(ctx.fetchBiliPlayUrlForTab).toHaveBeenCalledOnce();
+        expect(ctx.fetchBiliPlayUrlForTab.mock.calls[0].slice(0, 2)).toEqual([1, identity]);
+    });
+});
 
 describe("ASR audio identity recovery", () => {
     beforeEach(() => vi.useFakeTimers());

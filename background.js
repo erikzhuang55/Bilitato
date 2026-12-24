@@ -3937,7 +3937,7 @@ class ContentProvider {
             try {
                 media = await this.extractAudioSourceFromTab(tabId, { ...payload, asrProvider });
             } catch (error) {
-                if (error?.code !== "ASR_AUDIO_SOURCE_BVID_MISMATCH") throw error;
+                if (!["ASR_AUDIO_SOURCE_BVID_MISMATCH", "PART_IDENTITY_MISMATCH"].includes(error?.code)) throw error;
                 selectionError = error;
             }
             if (!media?.url && !selectionError) throw new Error("未提取到音轨地址，可能是付费视频、CDN 限制或页面未完成加载");
@@ -4290,46 +4290,39 @@ class ContentProvider {
     static async extractAudioSourceFromTab(tabId, payload, { playUrlOnly = false } = {}) {
         const requestedProvider = String(payload?.asrProvider || "").toLowerCase();
         const provider = ["groq", "siliconflow", "mimo"].includes(requestedProvider) ? requestedProvider : "groq";
-        let identityMismatchError = null;
         // 优先按当前 tab 的 aid/cid 主动请求 B 站 playurl，避免 SPA 页面缓存音频串线。
         try {
-            const result = await getCompatPlayUrlForTab(tabId, {
-                ...payload,
-                type: "audio"
-            });
+            const identity = await getCurrentBiliVideoIdentity(tabId, payload);
             const expectedBvid = normalizeBvid(payload?.bvid || "");
-            const identityBvid = normalizeBvid(result?.identity?.bvid || "");
-            const audio = Array.isArray(result?.streams) ? result.streams[0] : null;
-            if (audio?.url && (!expectedBvid || !identityBvid || expectedBvid === identityBvid)) {
-                return {
-                    url: audio.url,
-                    urls: audio.urls,
-                    title: String(result?.identity?.title || payload?.title || "").trim(),
-                    source: "playurl_api_audio",
-                    pageBvid: identityBvid || expectedBvid,
-                    cid: Number(result?.identity?.cid || payload?.cid || 0),
-                    page: Number(result?.identity?.page || payload?.tid || 0) || null,
-                    tid: result?.identity?.page ? String(result.identity.page) : (payload?.tid || null)
-                };
-            }
-            if (expectedBvid && identityBvid && expectedBvid !== identityBvid) {
-                logASR.warn("asr_playurl_identity_mismatch", {
-                    bvid: expectedBvid,
-                    task: "asr",
-                    provider,
-                    code: "ASR_PLAYURL_IDENTITY_MISMATCH",
-                    detail: {
-                        playurl_bvid: identityBvid,
-                        expected_bvid: expectedBvid
-                    }
-                });
-                identityMismatchError = attachSentryContext(createAppError("ASR_AUDIO_SOURCE_BVID_MISMATCH", "播放器信息还没同步，请重试"), {
+            const identityBvid = normalizeBvid(identity.bvid || "");
+            const wrongVideo = expectedBvid && identityBvid && expectedBvid !== identityBvid;
+            const wrongPart = Number(payload?.cid) > 0 && Number(identity.cid) > 0 && Number(payload.cid) !== Number(identity.cid);
+            if (wrongVideo || wrongPart) {
+                const error = wrongVideo
+                    ? createAppError("ASR_AUDIO_SOURCE_BVID_MISMATCH", "播放器信息还没同步，请重试")
+                    : createAppError("PART_IDENTITY_MISMATCH", "音轨与当前分 P 不一致，请重试");
+                throw attachSentryContext(error, {
                     audio_bvid: identityBvid,
-                    audio_cid: Number(result?.identity?.cid || 0),
+                    audio_cid: Number(identity.cid || 0),
                     media_source: "playurl_api_audio"
                 });
             }
+            const data = await fetchBiliPlayUrlForTab(tabId, identity, { fnval: 16, qn: 0 });
+            const audio = buildCompatAudioPayload(data, identity).streams[0];
+            if (audio?.url) {
+                return {
+                    url: audio.url,
+                    urls: audio.urls,
+                    title: String(identity.title || payload?.title || "").trim(),
+                    source: "playurl_api_audio",
+                    pageBvid: identityBvid || expectedBvid,
+                    cid: Number(identity.cid || payload?.cid || 0),
+                    page: Number(identity.page || payload?.tid || 0) || null,
+                    tid: identity.page ? String(identity.page) : (payload?.tid || null)
+                };
+            }
         } catch (error) {
+            if (["ASR_AUDIO_SOURCE_BVID_MISMATCH", "PART_IDENTITY_MISMATCH"].includes(error?.code)) throw error;
             logASR.warn("asr_playurl_audio_fetch_failed", {
                 bvid: normalizeBvid(payload?.bvid || ""),
                 task: "asr",
@@ -4342,7 +4335,6 @@ class ContentProvider {
         }
 
         if (playUrlOnly) return null;
-        if (identityMismatchError) throw identityMismatchError;
 
         // 降级使用 content.js 传来的音频地址。
         if (payload?.audioUrl) {

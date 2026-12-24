@@ -512,7 +512,7 @@ describe("native side panel", () => {
   it("stores ASR subtitles with the current part cid resolved from playurl", () => {
     expect(background).toContain("const effectiveCid = Number(media?.cid || media?.pageCid || cid || 0)");
     expect(background).toContain("cid: Number.isFinite(effectiveCid) ? effectiveCid : 0");
-    expect(background).toContain("cid: Number(result?.identity?.cid || payload?.cid || 0)");
+    expect(background).toContain("cid: Number(identity.cid || payload?.cid || 0)");
     expect(background).toContain("Number(params.get(\"p\") || state.p || fallbackData.page || 1)");
     expect(inject).toContain('_cid: Number.isFinite(currentCid) && currentCid > 0 ? currentCid : 0');
     expect(inject).toContain('emitLog("playinfo_stale_skip"');

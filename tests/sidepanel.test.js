@@ -798,8 +798,10 @@ describe("native side panel", () => {
     expect(background).toContain('SUPABASE_ANNOUNCEMENTS_TABLE = "extension_announcements"');
     expect(background).toContain('ANNOUNCEMENT_CACHE_TTL_MS = 6 * 60 * 60 * 1000');
     expect(background).toContain('msg.action === "GET_ANNOUNCEMENTS"');
-    expect(content).toContain('https://modelscope.cn/my/overview');
-    expect(content).toContain('每日登录赠送200魔粒');
+    const sharedSettings = readFileSync(new URL("../content/contentSettings.js", import.meta.url), "utf8");
+    expect(sharedSettings).toContain('https://modelscope.cn/my/overview');
+    expect(sharedSettings).toContain('每日登录赠送200魔粒');
+    for (const surface of [content, sidepanel]) expect(surface).toContain("BilitatoContentSettings.BUILTIN_ANNOUNCEMENTS");
     expect(contentCss).toContain('.ai-summary-plugin-box.is-collapsed .plugin-top-announcement-slot');
     expect(contentCss).toContain('.plugin-announcement-overlay[data-theme="dark"] .plugin-announcement-item');
     expect(announcementsMigration).toContain('create table if not exists public.extension_announcements');
@@ -814,7 +816,7 @@ describe("native side panel", () => {
     expect(background).toContain("groqBaseUrl: DEFAULT_GROQ_BASE_URL");
     expect(background).toContain('buildAsrEndpoint(baseUrl, "models", DEFAULT_GROQ_BASE_URL)');
     expect(background).toContain('buildAsrEndpoint(baseUrl, "audio/transcriptions", DEFAULT_GROQ_BASE_URL)');
-    expect(background).toContain("baseUrl: String(options.baseUrl || DEFAULT_GROQ_BASE_URL)");
+    expect(background).toContain('provider === "custom_asr" ? "" : DEFAULT_GROQ_BASE_URL');
     expect(offscreen).toContain('buildAsrEndpoint(baseUrl, "audio/transcriptions", DEFAULT_GROQ_BASE_URL)');
     expect(content).toContain('data-action="settings-edit-groq-base-url"');
     expect(content).toContain('data-action="settings-reset-groq-base-url"');
@@ -824,13 +826,13 @@ describe("native side panel", () => {
     expect(sidepanel).toContain('DEFAULT_SILICONFLOW_ASR_BASE_URL = "https://api.siliconflow.cn/v1"');
   });
 
-  it("supports Xiaomi MiMo transcription and removes the generic custom ASR provider", () => {
+  it("supports Xiaomi MiMo and independent custom ASR in both panels", () => {
     expect(background).toContain('mimoApiKey: ""');
     expect(background).toContain("mimoAsrModel: MIMO_ASR_MODEL");
     expect(background).toContain('mimoTokenPlanRegion: "cn"');
     expect(background).toContain('mimoTokenPlanRegionMode: "auto"');
     expect(background).toContain("rememberMimoTokenPlanRegion");
-    expect(background).toContain('["groq", "siliconflow", "mimo"].includes(requestedAsrProvider)');
+    expect(background).toContain('["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedAsrProvider)');
     expect(background).toContain("subtitleSource = asrProvider");
     expect(background).toContain('provider: asrProvider');
     expect(background).toContain('asrProvider === "mimo" || audioBlob.size >= asrMaxAudioBytes');
@@ -843,15 +845,15 @@ describe("native side panel", () => {
     expect(content).toContain('id="settings-mimo-asr-model"');
     expect(sidepanel).toContain('secretField("setting-mimo-key"');
     expect(sidepanel).toContain('id="setting-mimo-model"');
-    expect(offscreen).toContain('["groq", "siliconflow", "mimo"].includes(requestedProvider)');
+    expect(offscreen).toContain('["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedProvider)');
     expect(offscreen).toContain('mimeType: isMimo ? "audio/mpeg" : "audio/mp4"');
     expect(offscreen).toContain('"libmp3lame"');
     expect(offscreen).toContain('provider === "mimo" ? MIMO_ASR_CHUNK_SECONDS : DEFAULT_ASR_CHUNK_SECONDS');
     expect(offscreen).toContain("ASR_CHUNK_TRANSCRIBE_EMPTY");
-    expect(content).not.toContain('settings-authorize-custom-asr-origin');
-    expect(sidepanel).not.toContain('authorize-custom-asr-origin');
-    expect(content).not.toContain('id="settings-custom-asr-base-url"');
-    expect(sidepanel).not.toContain('id="setting-custom-asr-base-url"');
+    expect(content).toContain('settings-authorize-custom-asr-origin');
+    expect(sidepanel).toContain('authorize-custom-asr-origin');
+    expect(content).toContain('renderCustomAsr("settings"');
+    expect(sidepanel).toContain('renderCustomAsr("setting"');
     expect(manifest.host_permissions).toContain("https://api.xiaomimimo.com/*");
   });
 

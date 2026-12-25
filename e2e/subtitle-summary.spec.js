@@ -555,6 +555,164 @@ test("rejects a stale sidepanel request after P1 to P2 to P1 even when the CID m
   expect(generationRequests).toEqual([]);
 });
 
+async function openSideWithSubtitle(context) {
+  const { page, panel } = await openVideo(context);
+  await readSubtitle(panel, 1);
+  const side = await openSidePanel(context, page);
+  await expect.poll(() => side.evaluate(() => getActiveCid())).toBe(120011);
+  return { page, side, worker: context.serviceWorkers()[0] };
+}
+
+test("sidepanel regression: summary-only mode and cached result survive switching back to embedded", async ({ browserContext }) => {
+  const { page, panel, generationRequests } = await openVideo(browserContext);
+  await readSubtitle(panel, 1);
+  const side = await openSidePanel(browserContext, page);
+  await expect(panel).toBeHidden();
+  await side.getByRole("button", { name: "总结", exact: true }).click();
+  await side.getByRole("button", { name: "选择生成内容" }).click();
+  await side.getByRole("button", { name: "仅生成总结", exact: true }).click();
+  await expect(side.locator(".summary-result-text")).toHaveText(summaries[1]);
+  await expect(side.getByText("尚未生成分段")).toBeVisible();
+  await side.getByRole("button", { name: "切换回内嵌插件" }).click();
+  await expect(panel).toBeVisible();
+  await panel.getByRole("button", { name: "总结", exact: true }).click();
+  await expect(panel.locator(".summary-result-text")).toHaveText(summaries[1]);
+  await page.locator("#part-two").click();
+  await readSubtitle(panel, 2);
+  await panel.getByRole("button", { name: "总结", exact: true }).click();
+  await expect(panel.locator(".summary-generation-primary")).toHaveText("仅生成总结");
+  await expect(panel.locator(".summary-result-text")).toHaveCount(0);
+  expect(generationRequests).toEqual(["summary"]);
+});
+
+test("sidepanel regression: download errors only appear for the originating tab and part", async ({ browserContext }) => {
+  const { page, side, worker } = await openSideWithSubtitle(browserContext);
+  const source = await side.evaluate(() => ({ tabId: state.tabId, routeKey: getDownloadRouteKey() }));
+  expect(source.routeKey).toBeTruthy();
+  await page.locator("#part-two").click();
+  await readSubtitle(side, 2);
+  const current = await side.evaluate(() => ({ tabId: state.tabId, routeKey: getDownloadRouteKey() }));
+  expect(current.routeKey).not.toBe(source.routeKey);
+  const notify = (target, text) => worker.evaluate(async message => {
+    await chrome.runtime.sendMessage(message).catch(() => {});
+  }, { action: "DOWNLOAD_INTERRUPTED", ...target, text });
+  await notify(source, "旧分 P 的下载错误");
+  await notify({ ...current, tabId: current.tabId + 1 }, "其他标签页的下载错误");
+  await expect(side.locator(".toast")).toHaveCount(0);
+  await notify(current, "下载被服务器拒绝");
+  await expect(side.locator(".toast")).toHaveText("下载被服务器拒绝");
+});
+
+test("sidepanel regression: switches tabs without leaking a draft and restores the old embedded panel", async ({ browserContext }) => {
+  const { page, side, worker } = await openSideWithSubtitle(browserContext);
+  const oldPanel = page.locator("#__bili_ai_plugin_root__");
+  await expect(oldPanel).toBeHidden();
+  await side.getByRole("button", { name: "聊天", exact: true }).click();
+  await side.locator("#chat-input").fill("第一个标签页的未发送问题");
+  const next = await browserContext.newPage();
+  await next.goto(videoUrl + "?p=2");
+  const nextPanel = next.locator("#__bili_ai_plugin_root__");
+  await readSubtitle(nextPanel, 2);
+  const nextId = await worker.evaluate(async url => (await chrome.tabs.query({ url }))[0].id, next.url());
+  await side.evaluate(id => {
+    const query = chrome.tabs.query.bind(chrome.tabs);
+    chrome.tabs.query = options => options.active ? chrome.tabs.get(id).then(tab => [tab]) : query(options);
+    return refreshState();
+  }, nextId);
+  await expect(side.locator("#chat-input")).toHaveValue("");
+  await expect(oldPanel).toBeVisible();
+  await expect(nextPanel).toBeHidden();
+  await readSubtitle(side, 2);
+  await side.close();
+  await expect(nextPanel).toBeVisible();
+});
+
+test("sidepanel regression: rejects other parts' summary updates and clears", async ({ browserContext }) => {
+  const { side, worker } = await openSideWithSubtitle(browserContext);
+  await side.evaluate(() => {
+    state.activePage = "summary";
+    state.tabState.taskStatus = { summary: "processing" };
+    render();
+  });
+  const send = (cid, clear = false) => worker.evaluate(async ({ cid, clear }) => {
+    const draft = { bvid: "BV1a23456789", cid, text: "草稿" + cid, updatedAt: Date.now() };
+    await chrome.runtime.sendMessage({ action: clear ? "SUMMARY_STREAM_CLEAR" : "SUMMARY_STREAM_UPDATE",
+      bvid: draft.bvid, cid, draft }).catch(() => {});
+    if (clear) await chrome.storage.local.remove("summaryDraft_bv1a23456789");
+    else await chrome.storage.local.set({ summaryDraft_bv1a23456789: draft });
+  }, { cid, clear });
+  await send(120011);
+  await expect(side.locator(".summary-result-text")).toHaveText("草稿120011");
+  await send(120012);
+  await send(120012, true);
+  await expect(side.locator(".summary-result-text")).toHaveText("草稿120011");
+  await send(120011, true);
+  await expect.poll(() => side.evaluate(() => state.summaryStreamDraft)).toBeNull();
+});
+
+test("sidepanel regression: slow bootstrap survives polling after a part switch", async ({ browserContext }) => {
+  const { side, page } = await openSideWithSubtitle(browserContext);
+  await side.evaluate(() => {
+    const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = async (message, ...rest) => {
+      const result = await send(message, ...rest);
+      if (message.action === "GET_BOOTSTRAP") await new Promise(resolve => setTimeout(resolve, 1800));
+      return result;
+    };
+  });
+  await page.locator("#part-two").click();
+  await expect(side.getByText(subtitles[2], { exact: true })).toBeVisible({ timeout: 12000 });
+  expect(await side.evaluate(() => getActiveCid())).toBe(120012);
+});
+
+test("sidepanel regression: aborts chat on the original tab and keeps the panel open on another tab", async ({ browserContext }) => {
+  const { side, worker } = await openSideWithSubtitle(browserContext);
+  const next = await browserContext.newPage();
+  await next.goto(videoUrl + "?p=2");
+  await next.locator("#__bili_ai_plugin_root__").waitFor();
+  const nextId = await worker.evaluate(async url => (await chrome.tabs.query({ url }))[0].id, next.url());
+  const [originalId, messages, closed] = await side.evaluate(async nextId => {
+    const originalId = state.tabId;
+    const messages = [];
+    let closed = false;
+    window.close = () => { closed = true; };
+    chrome.runtime.connect = () => ({
+      onMessage: { addListener() {} }, onDisconnect: { addListener() {} },
+      postMessage: m => messages.push([m.action, m.tabId]), disconnect() {}
+    });
+    startChatStream("测试跨标签页停止");
+    state.openedDuringWideMode = originalId;
+    const query = chrome.tabs.query.bind(chrome.tabs);
+    chrome.tabs.query = options => options.active ? chrome.tabs.get(nextId).then(tab => [tab]) : query(options);
+    await refreshState();
+    return [originalId, messages, closed];
+  }, nextId);
+  expect(messages).toEqual([["RUN_CHAT_STREAM", originalId], ["ABORT_CHAT_STREAM", originalId]]);
+  expect(closed).toBe(false);
+});
+
+test("sidepanel regression: closes only on a confirmed exit after automatic wide opening", async ({ browserContext }) => {
+  const { side } = await openSideWithSubtitle(browserContext);
+  const closes = await side.evaluate(async () => {
+    const send = chrome.tabs.sendMessage.bind(chrome.tabs);
+    let closed = 0;
+    window.close = () => { closed++; };
+    const results = [];
+    for (const layout of [{ wide: true }, { wide: false }, { wide: true, autoOpened: true },
+      null, { wide: false, fullscreen: true }, { wide: false }]) {
+      chrome.tabs.sendMessage = async (id, message) => {
+        if (message.command !== "get-player-layout") return send(id, message);
+        if (!layout) throw new Error("No receiving end");
+        return { ok: true, ...layout };
+      };
+      await refreshState();
+      results.push(closed);
+    }
+    return results;
+  });
+  expect(closes).toEqual([0, 0, 0, 0, 0, 1]);
+});
+
 test("non-video side panel saves settings and opens Bilibili from video tools", async ({ browserContext }) => {
   const worker = browserContext.serviceWorkers()[0];
   const panel = await browserContext.newPage();
@@ -567,6 +725,13 @@ test("non-video side panel saves settings and opens Bilibili from video tools", 
   await expect(panel.locator("#setting-model-select option").first()).toBeAttached();
   await expect(panel.locator("#feedback-content")).toBeAttached();
   await expect(panel.locator(".side-mode-btn")).toBeHidden();
+  for (const [action, text] of [["open-setup-guide", "主模型配置"], ["open-announcements", "ModelScope 免费额度机制更新"]]) {
+    await panel.locator(`[data-action="${action}"]`).click();
+    const dialog = panel.getByRole("dialog");
+    await expect(dialog).toContainText(text);
+    await dialog.getByRole("button", { name: "关闭" }).click();
+    await expect(dialog).toHaveCount(0);
+  }
   await panel.locator("#setting-api-key").fill("new-test-key");
   await expect.poll(() => worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings.apiKey)).toBe("new-test-key");
   for (const nav of ["CC", "summary", "chat", "real", "copy", "export"]) {
@@ -598,6 +763,9 @@ for (const surface of ["embedded", "sidepanel"]) {
     const advanced = root.locator("details.custom-provider-advanced");
     await expect(advanced.locator("summary")).toBeVisible();
     await expect(advanced).not.toHaveAttribute("open", "");
+    const baseUrl = root.locator(surface === "embedded" ? "#settings-base-url" : "#setting-base-url");
+    await expect(baseUrl).toBeVisible();
+    await expect(root.locator('[data-action$="authorize-custom-origin"]')).toBeVisible();
     await advanced.locator("summary").click();
     await advanced.locator("[data-custom-header-add]").click();
     await advanced.locator("[data-custom-header-name]").fill("x-opencode-session");
@@ -606,14 +774,14 @@ for (const surface of ["embedded", "sidepanel"]) {
     await value.fill("{{sessionId}}");
     const saved = () => worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings.customHeaders);
     await expect.poll(saved).toEqual([{ name: "x-opencode-session", value: "{{sessionId}}" }]);
-    await advanced.locator("input[id$='-base-url']").fill("https://other.example/v1");
-    await advanced.locator("input[id$='-base-url']").blur();
+    await baseUrl.fill("https://other.example/v1");
+    await baseUrl.blur();
     await expect(value).toHaveCount(0);
     await expect.poll(saved).toEqual([]);
   });
 }
 
-test("reuses the custom session header for two chat turns on the same part", async ({ browserContext }) => {
+for (const surface of ["embedded", "sidepanel"]) test(`reuses the custom session header for two chat turns on the same part (${surface})`, async ({ browserContext }) => {
   await browserContext.serviceWorkers()[0].evaluate(async () => {
     const { settings } = await chrome.storage.local.get("settings");
     await chrome.storage.local.set({ settings: {
@@ -623,22 +791,97 @@ test("reuses the custom session header for two chat turns on the same part", asy
     } });
   });
   const ids = [];
-  const { panel } = await openVideo(browserContext, { configureRoutes: async () => {
+  const { page, panel: embedded } = await openVideo(browserContext, { configureRoutes: async () => {
     await browserContext.route("https://api.openai.com/v1/chat/completions", route => {
       ids.push(route.request().headers()["x-opencode-session"]);
       const chunk = JSON.stringify({ choices: [{ delta: { content: "answer" + ids.length } }] });
       return route.fulfill({ contentType: "text/event-stream", body: `data: ${chunk}\n\ndata: [DONE]\n\n` });
     });
   } });
+  const panel = surface === "embedded" ? embedded : await openSidePanel(browserContext, page);
   await readSubtitle(panel, 1);
   await panel.getByRole("button", { name: "聊天", exact: true }).click();
   for (const turn of [1, 2]) {
     await panel.locator("#chat-input").fill("question" + turn);
-    await panel.locator('[data-action="chat-send"]').click();
+    await panel.getByRole("button", { name: "发送", exact: true }).click();
     await expect(panel.locator(".chat-item.assistant").last()).toHaveText("answer" + turn);
   }
   expect(ids[0]).toMatch(/^[a-f0-9-]{36}$/);
   expect(ids[1]).toBe(ids[0]);
+});
+
+for (const surface of ["embedded", "sidepanel"]) {
+  test(`saves isolated custom ASR settings in ${surface}`, async ({ browserContext }) => {
+    const worker = browserContext.serviceWorkers()[0];
+    await worker.evaluate(async () => {
+      const { settings } = await chrome.storage.local.get("settings");
+      await chrome.storage.local.set({ settings: { ...settings, groqApiKey: "keep-groq" } });
+    });
+    const { page, panel } = await openVideo(browserContext);
+    const root = surface === "embedded" ? panel : await openSidePanel(browserContext, page);
+    await root.getByRole("button", { name: "设置", exact: true }).first().click();
+    const prefix = surface === "embedded" ? "settings" : "setting";
+    const select = root.locator(`#${prefix}-asr-provider`);
+    const dropdown = root.locator(`#${prefix}-asr-provider + .custom-select-container`);
+    await expect(dropdown.locator(".custom-option").last()).toContainText("自定义 ASR");
+    await select.selectOption("custom_asr", { force: true });
+    const url = root.locator(`#${prefix}-custom-asr-base-url`);
+    const model = root.locator(`#${prefix}-custom-asr-model`);
+    const key = root.locator(`#${prefix}-custom-asr-key`);
+    await expect(url).toBeVisible();
+    const bounds = await Promise.all([url, key, model, root.locator('[data-action$="authorize-custom-asr-origin"]'), dropdown.locator(".custom-select-trigger")].map(field => field.boundingBox()));
+    expect(bounds[0].y).toBeLessThan(bounds[1].y);
+    expect(bounds[1].y).toBeLessThan(bounds[2].y);
+    for (const box of bounds) {
+      expect(Math.abs(box.width - bounds[0].width)).toBeLessThan(2);
+      expect(Math.abs(box.x - bounds[0].x)).toBeLessThan(2);
+    }
+    await url.fill("http://localhost:8000/v1");
+    await model.fill("local-whisper");
+    await key.fill("test-asr-only");
+    await key.blur();
+    const saved = () => worker.evaluate(async () => {
+      const { settings: s } = await chrome.storage.local.get("settings");
+      return [s.asrProvider, s.customAsrBaseUrl, s.customAsrModel, s.customAsrApiKey, s.groqApiKey];
+    });
+    await expect.poll(saved).toEqual(["custom_asr", "http://localhost:8000/v1", "local-whisper", "test-asr-only", "keep-groq"]);
+    if (surface === "sidepanel") {
+      await root.evaluate(() => {
+        chrome.permissions.request = async ({ origins }) => {
+          window.asrGrant = { origins, active: navigator.userActivation.isActive };
+          return true;
+        };
+      });
+      await root.locator('[data-action="authorize-custom-asr-origin"]').click();
+      expect(await root.evaluate(() => window.asrGrant)).toEqual({ origins: ["http://localhost:8000/*"], active: true });
+    }
+    await url.fill("https://other.example/v1");
+    await url.blur();
+    await expect(key).toHaveValue("");
+    await expect.poll(saved).toEqual(["custom_asr", "https://other.example/v1", "local-whisper", "", "keep-groq"]);
+  });
+}
+
+test("keeps a custom text model across side panel autosaves", async ({ browserContext }) => {
+  const { page } = await openVideo(browserContext);
+  const panel = await openSidePanel(browserContext, page);
+  const worker = browserContext.serviceWorkers()[0];
+  await panel.locator('[data-nav="settings"]').first().click();
+  await panel.locator("#setting-model-select").selectOption("custom", { force: true });
+  const input = panel.locator("#setting-model");
+  await input.fill("user-");
+  await worker.evaluate(() => chrome.storage.local.set({
+    summaryDraft_bv1z23456789: { bvid: "BV1z23456789", cid: 9900, text: "其他视频", updatedAt: Date.now() }
+  }));
+  const saved = () => worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings.providerModels?.openai);
+  await expect.poll(saved).toBe("user-");
+  await input.pressSequentially("chosen-model", { delay: 100 });
+  await expect(input).toHaveValue("user-chosen-model");
+  await input.blur();
+  await expect.poll(saved).toBe("user-chosen-model");
+  await panel.reload();
+  await panel.locator('[data-nav="settings"]').first().click();
+  await expect(panel.locator("#setting-model")).toHaveValue("user-chosen-model");
 });
 
 test("requests custom origin directly from the side panel click and allows retry", async ({ browserContext }) => {
@@ -737,13 +980,15 @@ test("keeps settings navigation visible and synced with the current section", as
   await expect(nav.getByRole("button", { name: "更多" })).toHaveAttribute("aria-current", "location");
 });
 
-test("keeps the embedded prompt and its selection when settings refresh during editing", async ({ browserContext }) => {
-  const { panel } = await openVideo(browserContext);
+for (const surface of ["embedded", "sidepanel"]) test(`keeps the ${surface} prompt and its selection when settings refresh during editing`, async ({ browserContext }) => {
+  const { page, panel: embedded } = await openVideo(browserContext);
+  const panel = surface === "embedded" ? embedded : await openSidePanel(browserContext, page);
+  const prefix = surface === "embedded" ? "settings" : "setting";
   await panel.getByRole("button", { name: "设置", exact: true }).click();
-  const promptMode = panel.locator('[data-target-select="settings-prompt-mode"]');
+  const promptMode = panel.locator(`[data-target-select="${prefix}-prompt-mode"]`);
   await promptMode.locator(".custom-select-trigger").click();
   await promptMode.locator('[data-value="custom"]').click();
-  const prompt = panel.locator("#settings-prompt-summary");
+  const prompt = panel.locator(`#${prefix}-prompt-summary`);
   await prompt.fill("保留这段还在编辑的提示词");
   await prompt.evaluate((textarea) => textarea.setSelectionRange(2, 5));
   const editor = await prompt.elementHandle();
@@ -770,6 +1015,41 @@ test("keeps the embedded prompt and its selection when settings refresh during e
   }))).toEqual({ focused: true, selection: [2, 5], value: "保留这段还在编辑的提示词" });
   await prompt.blur();
   await expect.poll(() => worker.evaluate(async () => (await chrome.storage.sync.get("promptSettings")).promptSettings.custom.summary)).toBe("保留这段还在编辑的提示词");
+});
+
+for (const surface of ["embedded", "sidepanel"]) test(`transcribes through a local custom ASR without Groq credentials or a models probe (${surface})`, async ({ browserContext }) => {
+  const worker = browserContext.serviceWorkers()[0];
+  await worker.evaluate(async () => {
+    const { settings } = await chrome.storage.local.get("settings");
+    await chrome.storage.local.set({ settings: { ...settings, asrProvider: "custom_asr",
+      customAsrBaseUrl: "http://localhost:8000/v1", customAsrModel: "asr-test", customAsrApiKey: "" } });
+    const contains = chrome.permissions.contains.bind(chrome.permissions);
+    chrome.permissions.contains = async arg => arg.origins?.includes("http://localhost:8000/*") || contains(arg);
+    globalThis.asrCalls = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("e2e.bilivideo.com")) {
+        return new Response(new Uint8Array(65536), { headers: { "Content-Type": "audio/mp4" } });
+      }
+      if (/localhost:8000|api\.groq\.com/.test(String(url))) {
+        globalThis.asrCalls.push([String(url), init?.body?.get("model"), new Headers(init?.headers).has("authorization")]);
+        return Response.json({ text: "独立转录服务测试成功。" });
+      }
+      return original(url, init);
+    };
+  });
+  const { page, panel: embedded } = await openVideo(browserContext, { beforeSubtitle: () => ({ json: { body: [] } }) });
+  const panel = surface === "embedded" ? embedded : await openSidePanel(browserContext, page);
+  await panel.getByRole("button", { name: "字幕", exact: true }).click();
+  const start = panel.getByRole("button", { name: "开始在线转录", exact: true });
+  await expect(start).toBeEnabled({ timeout: 12000 });
+  await page.evaluate(() => window.postMessage({ type: "BILI_PLAYINFO_DATA",
+    info: { _bvid: "BV1a23456789", _cid: 120011, _p: "1", _partCount: 2,
+      audio: [{ url: "https://e2e.bilivideo.com/audio.m4s" }] } }, "*"));
+  await start.click();
+  await expect.poll(() => worker.evaluate(() => globalThis.asrCalls), { timeout: 15000 })
+    .toEqual([["http://localhost:8000/v1/audio/transcriptions", "asr-test", false]]);
+  await expect(panel.getByText("独立转录服务测试成功。", { exact: true }).first()).toBeVisible({ timeout: 12000 });
 });
 
 test("an explicitly requested transcription starts even when the current part already has subtitles", async ({ browserContext }) => {
@@ -804,6 +1084,62 @@ test("an explicitly requested transcription starts even when the current part al
   await worker.evaluate(() => globalThis.manualAsrResult);
   expect(await worker.evaluate(() => globalThis.asrRequests)).toEqual(["GET_AUDIO_URL"]);
 });
+
+for (const surface of ["embedded", "sidepanel"]) {
+  test(`maps Groq audio quota errors in ${surface} and clears them on part change`, async ({ browserContext }) => {
+    const worker = browserContext.serviceWorkers()[0];
+    await worker.evaluate(async () => {
+      const { settings } = await chrome.storage.local.get("settings");
+      await chrome.storage.local.set({ settings: { ...settings, asrProvider: "groq", groqApiKey: "e2e-placeholder" } });
+    });
+    const { page, panel } = await openVideo(browserContext, {
+      beforeSubtitle: part => part === 1 ? { json: { body: [] } } : undefined
+    });
+    await worker.evaluate(async url => {
+      const [tab] = await chrome.tabs.query({ url });
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+          let attempts = 0;
+          chrome.runtime.sendMessage = async (...args) => {
+            if (args[0]?.action !== "GET_AUDIO_URL") return send(...args);
+            document.body.dataset.asrAttempts = String(++attempts);
+            return {
+              ok: false, code: "ASR_CHUNK_TRANSCRIBE_FAILED", retryAfterSec: 3,
+              error: "Groq 转录失败（429）：Rate limit reached on seconds of audio per hour"
+            };
+          };
+        }
+      });
+    }, videoUrl);
+    const target = surface === "embedded" ? panel : await openSidePanel(browserContext, page);
+    await target.getByRole("button", { name: "字幕", exact: true }).click();
+    const start = target.getByRole("button", { name: "开始在线转录", exact: true });
+    await expect(start).toBeEnabled({ timeout: 12000 });
+    await page.evaluate(() => {
+      window.postMessage({
+        type: "BILI_PLAYINFO_DATA",
+        info: { _bvid: "BV1a23456789", _cid: 120011, _p: "1", _partCount: 2,
+          audio: [{ url: "https://e2e.bilivideo.com/audio.m4s" }] }
+      }, "*");
+    });
+    await start.click();
+    const quota = target.getByText("Groq 本小时音频额度已用尽", { exact: true });
+    await expect(quota).toBeVisible({ timeout: 12000 });
+    await expect(target.getByText(/Rate limit reached|ASR_CHUNK_TRANSCRIBE_FAILED/)).toHaveCount(0);
+    await expect(target.getByRole("button", { name: /请等待 \d+ 秒/ })).toBeDisabled();
+    await expect(target.getByRole("button", { name: "重试转录", exact: true })).toBeEnabled({ timeout: 8000 });
+    await target.getByRole("button", { name: "重试转录", exact: true }).click();
+    await expect(page.locator("body")).toHaveAttribute("data-asr-attempts", "2");
+    await expect(quota).toBeVisible();
+    await target.getByRole("button", { name: "转录设置", exact: true }).click();
+    await expect(target.locator('[data-settings-section="asr"]')).toBeVisible();
+    await page.getByRole("button", { name: "切到第 2 P" }).click();
+    await readSubtitle(target, 2);
+    await expect(quota).toHaveCount(0);
+  });
+}
 
 for (const scenario of ["late player info", "failed refresh", "part switched"]) {
   test(`recovers video identity without starting transcription on the wrong part (${scenario})`, async ({ browserContext }) => {
@@ -901,10 +1237,10 @@ async function copyFeedbackScreenshot(page) {
   });
 }
 
-test("submits a single feedback description with an automatic title and a pasted screenshot", async ({ browserContext }) => {
+for (const surface of ["embedded", "sidepanel"]) test(`submits a single feedback description with an automatic title and a pasted screenshot (${surface})`, async ({ browserContext }) => {
   let submitted;
   const uploads = [];
-  const { page, panel } = await openVideo(browserContext, {
+  const { page, panel: embedded } = await openVideo(browserContext, {
     async configureRoutes() {
       await browserContext.route((url) => url.pathname === "/rest/v1/feedback", (route) => {
         if (route.request().method() === "POST") submitted = route.request().postDataJSON();
@@ -919,25 +1255,106 @@ test("submits a single feedback description with an automatic title and a pasted
       });
     }
   });
-  await browserContext.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(videoUrl).origin });
+  const panel = surface === "embedded" ? embedded : await openSidePanel(browserContext, page);
+  if (surface === "embedded") await browserContext.grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(videoUrl).origin });
   await panel.getByRole("button", { name: "设置", exact: true }).click();
   const description = panel.getByRole("textbox", { name: "问题描述" });
   await expect(panel.locator("#feedback-title")).toHaveCount(0);
+  const nickname = panel.getByRole("textbox", { name: "花名（选填）" });
+  await expect(nickname).toHaveAttribute("maxlength", "24");
+  await expect(panel.locator("#feedback-credit-hint")).toHaveText("填写有机会出现在每次发版的鸣谢中哦～");
+  await nickname.fill('  小鸟 & "星星"  ');
+  await panel.locator("#feedback-include-logs").uncheck();
   const content = "播放时官方字幕偶尔消失，刷新后又重新出现，重复切换分集可以复现\n第二行是完整的复现步骤。";
-  await page.evaluate((value) => navigator.clipboard.writeText(value), content);
-  await description.press("Control+V");
-  await expect(description).toHaveValue(content);
-  await copyFeedbackScreenshot(page);
-  await description.press("Control+V");
+  if (surface === "embedded") {
+    await page.evaluate((value) => navigator.clipboard.writeText(value), content);
+    await description.press("Control+V");
+    await expect(description).toHaveValue(content);
+    await copyFeedbackScreenshot(page);
+    await description.press("Control+V");
+  } else {
+    await description.fill(content);
+    await description.evaluate(async input => {
+      const canvas = document.createElement("canvas");
+      canvas.getContext("2d").fillText("Side panel", 10, 20);
+      const image = await new Promise(resolve => canvas.toBlob(resolve));
+      const clipboardData = new DataTransfer();
+      clipboardData.items.add(new File([image], "screenshot.png", { type: "image/png" }));
+      input.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+    });
+  }
   await expect(panel.getByRole("img", { name: "待发送截图 1" })).toBeVisible();
   await expect(description).toHaveValue(content);
   expect(uploads).toHaveLength(0);
   await panel.getByRole("button", { name: "提交反馈" }).click();
   await expect.poll(() => uploads.length).toBe(1);
   expect(submitted.content).toBe(content);
+  expect(submitted.metadata.credit_nickname).toBe('小鸟 & "星星"');
+  expect(submitted.logs).toBeNull();
+  await expect(nickname).toHaveValue("");
   expect(submitted.title).toBe(Array.from(content.split("\n")[0]).slice(0, 27).join("") + "…");
   expect(uploads[0].feedbackId).toBe(submitted.id);
   expect(uploads[0].images).toHaveLength(1);
+});
+
+for (const surface of ["embedded", "sidepanel"]) test(`omits blank feedback credit nicknames (${surface})`, async ({ browserContext }) => {
+  let submitted;
+  const { page, panel: embedded } = await openVideo(browserContext, {
+    async configureRoutes() {
+      await browserContext.route(url => url.pathname === "/rest/v1/feedback", route => {
+        if (route.request().method() === "POST") submitted = route.request().postDataJSON();
+        return route.fulfill({ json: [] });
+      });
+    }
+  });
+  const panel = surface === "embedded" ? embedded : await openSidePanel(browserContext, page);
+  await panel.getByRole("button", { name: "设置", exact: true }).click();
+  await panel.locator("#feedback-nickname").fill("   ");
+  await panel.locator("#feedback-content").fill("不署名的反馈");
+  await panel.getByRole("button", { name: "提交反馈" }).click();
+  await expect.poll(() => submitted?.content).toBe("不署名的反馈");
+  expect(submitted.metadata).not.toHaveProperty("credit_nickname");
+});
+
+test("isolates embedded typing from player shortcuts and restores them outside the panel", async ({ browserContext }) => {
+  const { page, panel, prompts } = await openVideo(browserContext);
+  await readSubtitle(panel, 1);
+  await page.evaluate(() => {
+    window.playerKeys = [];
+    for (const type of ["keydown", "keypress", "keyup"]) {
+      document.addEventListener(type, event => {
+        if (event.target !== document) window.playerKeys.push([type, event.key]);
+      }, true);
+    }
+  });
+  await panel.getByRole("button", { name: "设置", exact: true }).click();
+  const nickname = panel.locator("#feedback-nickname");
+  await nickname.pressSequentially("td");
+  await expect(nickname).toHaveValue("td");
+  const description = panel.locator("#feedback-content");
+  await description.pressSequentially("test");
+  await description.press("ArrowLeft");
+  await description.press("Space");
+  await expect(description).toHaveValue("tes t");
+  await description.press("Control+a");
+  await page.keyboard.insertText("中文反馈");
+  await description.press("Enter");
+  await expect(description).toHaveValue("中文反馈\n");
+  const key = panel.locator('input[type="password"]:visible').first();
+  await key.press("End");
+  await key.pressSequentially("f");
+  await expect(key).toHaveValue(/f$/);
+  await panel.getByRole("button", { name: "聊天", exact: true }).click();
+  const chat = panel.locator("#chat-input");
+  await chat.pressSequentially("test f");
+  await chat.dispatchEvent("keydown", { key: "Enter", isComposing: true, composed: true, bubbles: true });
+  await expect(chat).toHaveValue("test f");
+  await chat.press("Enter");
+  await expect.poll(() => prompts.filter(prompt => prompt.includes("test f")).length).toBe(1);
+  expect(await page.evaluate(() => window.playerKeys)).toEqual([]);
+  await page.getByRole("button", { name: "播放", exact: true }).click();
+  await page.keyboard.press("f");
+  expect(await page.evaluate(() => window.playerKeys)).toEqual([["keydown", "f"], ["keypress", "f"], ["keyup", "f"]]);
 });
 
 test("keeps the video controls usable and can reopen a feedback thread while its first read is pending", async ({ browserContext }) => {
@@ -984,8 +1401,15 @@ test("keeps the video controls usable and can reopen a feedback thread while its
     const editor = dialog.getByRole("textbox", { name: "跟进内容" });
     await editor.click({ timeout: 3000 });
     await expect(editor).toBeFocused();
+    await page.evaluate(() => {
+      window.replyKeys = [];
+      document.addEventListener("keydown", event => {
+        if (event.target !== document) window.replyKeys.push(event.key);
+      }, true);
+    });
     await page.keyboard.type("Audio still missing");
     await expect(editor).toHaveValue("Audio still missing");
+    expect(await page.evaluate(() => window.replyKeys)).toEqual([]);
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
   } finally {
@@ -1207,6 +1631,24 @@ for (const fallback of [false, true]) test(`shows the current chapter above the 
   }
 });
 
+test("uses the native wide player gap once and restores embedded position on exit", async ({ browserContext }) => {
+  const { page } = await openVideo(browserContext);
+  const root = page.locator("#__bili_ai_plugin_root__");
+  await root.evaluate(host => {
+    const box = document.createElement("div");
+    box.id = "danmukuBox";
+    host.after(box);
+  });
+  for (const margin of [675, 806, 841, 0]) {
+    await page.evaluate(value => {
+      document.querySelector("#danmukuBox").style.marginTop = value + "px";
+      window.dispatchEvent(new Event("resize"));
+    }, margin);
+    await expect.poll(() => root.evaluate(host => parseFloat(host.style.top) || 0)).toBe(margin);
+    await expect(page.locator("#danmukuBox")).toHaveCSS("margin-top", margin + "px");
+  }
+});
+
 test("hides the wide button in web fullscreen and restores it on exit", async ({ browserContext }) => {
   const { page } = await openVideo(browserContext);
   const button = page.locator("#__bili_ai_wide_side_panel_button__");
@@ -1378,14 +1820,15 @@ test("automatically reads the new part when its official subtitle track appears 
   await expect(panel.getByText(subtitles[1], { exact: true })).toHaveCount(0);
 });
 
-test("keeps C's subtitle and summary after A → B → C when B returns late", async ({ browserContext }) => {
+for (const surface of ["embedded", "sidepanel"]) test(`keeps C's subtitle and summary after A → B → C when B returns late (${surface})`, async ({ browserContext }) => {
   const bRequested = Promise.withResolvers();
   const bResponse = Promise.withResolvers();
-  const { page, panel, prompts } = await openVideo(browserContext, { beforeSubtitle: (part) => {
+  const { page, panel: embedded, prompts } = await openVideo(browserContext, { beforeSubtitle: (part) => {
     if (part !== 2) return;
     bRequested.resolve();
     return bResponse.promise;
   } });
+  const panel = surface === "embedded" ? embedded : await openSidePanel(browserContext, page);
   await readSubtitle(panel, 1);
 
   await page.getByRole("button", { name: "合集 B", exact: true }).click();
@@ -1482,11 +1925,40 @@ test("uses the new part's subtitles after a previous subtitle response arrives l
   expect(prompts[0]).not.toContain(subtitles[1].normalize("NFKC"));
 });
 
-test("exits chat loading and retries the original question after the background port disconnects", async ({ browserContext }) => {
-  const question = "帮我翻译成英文稿";
-  const { panel, prompts } = await openVideo(browserContext);
+test("sidepanel regression: restores an unsent question after disconnect and sends it once on retry", async ({ browserContext }) => {
+  const { page, panel, prompts } = await openVideo(browserContext);
   await readSubtitle(panel, 1);
-  const worker = browserContext.serviceWorkers()[0];
+  const side = await openSidePanel(browserContext, page);
+  await side.getByRole("button", { name: "聊天", exact: true }).click();
+  await browserContext.serviceWorkers()[0].evaluate(() => {
+    chrome.runtime.onConnect.addListener(port => {
+      if (port.name === "unavailable-chat") port.onMessage.addListener(() => port.disconnect());
+    });
+  });
+  await side.evaluate(() => {
+    const connect = chrome.runtime.connect.bind(chrome.runtime);
+    chrome.runtime.connect = options => {
+      if (options.name !== "chat-stream") return connect(options);
+      chrome.runtime.connect = connect;
+      return connect({ name: "unavailable-chat" });
+    };
+  });
+  const question = "这段视频讲的是哪种水果？";
+  const input = side.locator("#chat-input");
+  const send = side.getByRole("button", { name: "发送", exact: true });
+  await input.fill(question);
+  await send.click();
+  await expect(input).toHaveValue(question);
+  await expect(send).toBeEnabled();
+  expect(prompts).toHaveLength(0);
+  await send.click();
+  await expect(side.locator(".chat-item.assistant")).toHaveText(summaries[1]);
+  await expect(input).toHaveValue("");
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain(question.normalize("NFKC"));
+});
+
+async function disconnectFirstChatPort(worker) {
   await worker.evaluate(() => {
     function disconnectFirstChat(port) {
       if (port.name !== "chat-stream") return;
@@ -1497,6 +1969,42 @@ test("exits chat loading and retries the original question after the background 
     }
     chrome.runtime.onConnect.addListener(disconnectFirstChat);
   });
+}
+
+for (const edited of [false, true]) test(`sidepanel regression: late answer after disconnect ${edited ? "preserves new input" : "clears the restored question"}`, async ({ browserContext }) => {
+  const answer = Promise.withResolvers();
+  const { page, panel, prompts } = await openVideo(browserContext, {
+    configureRoutes: () => browserContext.route("https://api.openai.com/v1/chat/completions", async route => {
+      await answer.promise;
+      await route.fallback();
+    })
+  });
+  await readSubtitle(panel, 1);
+  const side = await openSidePanel(browserContext, page);
+  await disconnectFirstChatPort(browserContext.serviceWorkers()[0]);
+  await side.getByRole("button", { name: "聊天", exact: true }).click();
+  const input = side.locator("#chat-input");
+  const question = "帮我翻译成英文稿";
+  const next = "下一条尚未发送的问题";
+  try {
+    await side.getByRole("button", { name: question, exact: true }).click();
+    await expect(input).toHaveValue(question);
+    if (edited) await input.fill(next);
+  } finally {
+    answer.resolve();
+  }
+  await expect(side.locator(".chat-item.assistant")).toHaveText(summaries[1]);
+  await expect(input).toHaveValue(edited ? next : "");
+  await side.evaluate(() => refreshState());
+  await expect(input).toHaveValue(edited ? next : "");
+  expect(prompts).toHaveLength(1);
+});
+
+test("exits chat loading and retries the original question after the background port disconnects (embedded)", async ({ browserContext }) => {
+  const question = "帮我翻译成英文稿";
+  const { panel, prompts } = await openVideo(browserContext);
+  await readSubtitle(panel, 1);
+  await disconnectFirstChatPort(browserContext.serviceWorkers()[0]);
 
   await panel.getByRole("button", { name: "聊天", exact: true }).click();
   await panel.getByRole("button", { name: question, exact: true }).click();

@@ -4,6 +4,63 @@
   const STORAGE_KEY = "bilitato_last_seen_version";
 
   const RELEASE_NOTES = {
+    "1.6.9": {
+      title: "Bilitato 已更新至 v1.6.9",
+      displayVersion: "v1.6.9",
+      subtitle: "新增自定义语音识别和数学公式显示，进一步改善字幕转录与侧边栏体验。",
+      groups: [
+        {
+          tag: "新增",
+          items: [
+            {
+              title: "支持自定义语音识别（ASR）",
+              desc: "现在可以接入自己喜欢的语音识别服务，也支持本地部署的兼容接口。",
+              highlight: true,
+            },
+            {
+              title: "支持自定义请求头",
+              desc: "满足更多第三方模型服务的接入需求，支持自动生成会话 ID。",
+            },
+            {
+              title: "数学公式也能正确显示了",
+              desc: "优化 Markdown 排版，让公式、表格和代码块更清晰易读。",
+            },
+            {
+              title: "反馈可以留下花名啦",
+              desc: "填写有机会出现在每次发版的鸣谢中哦～",
+            },
+          ],
+        },
+        {
+          tag: "优化",
+          items: [
+            {
+              title: "多分 P 视频识别更准确",
+              desc: "加强视频与音轨匹配，减少切换分 P 后转录失败的问题。",
+            },
+            {
+              title: "侧边栏使用更方便",
+              desc: "无需打开 B 站也能配置模型，切换视频和标签页时更加稳定。",
+            },
+            {
+              title: "错误提示更清楚",
+              desc: "转录失败时提供更具体的原因和解决建议，方便快速排查。",
+            },
+          ],
+        },
+        {
+          tag: "修复",
+          items: [
+            { title: "修复打字时误触 B 站收藏、全屏等快捷键的问题。", desc: "" },
+            { title: "修复部分自定义模型无法授权域名的问题。", desc: "" },
+            { title: "修复部分缓存转录字幕无法翻译的问题。", desc: "" },
+            { title: "修复侧边栏聊天断线后重复保留问题的情况。", desc: "" },
+            { title: "改善字幕读取、总结及下载的稳定性。", desc: "" },
+          ],
+        },
+      ],
+      privacy: "",
+    },
     "1.6.8": {
       title: "Bilitato 已更新至 v1.6.8",
       displayVersion: "v1.6.8",

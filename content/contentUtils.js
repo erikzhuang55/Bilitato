@@ -39,10 +39,6 @@
         return "CC";
     }
 
-    function shouldIsolateChatInputKey(value) {
-        return value === "ArrowLeft" || value === "ArrowRight";
-    }
-
     function getBvidFromUrl(url) {
         const raw = String(url || "");
         const video = raw.match(/\/video\/(BV[0-9A-Za-z]+)/i);
@@ -118,7 +114,6 @@
         normalizeBvidCase,
         resolveDefaultOpenPage,
         serializeTimelineDetail,
-        shouldIsolateChatInputKey,
         sleep,
         toNumberOrNaN,
         toSrtTime

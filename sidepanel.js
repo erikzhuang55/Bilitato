@@ -36,6 +36,7 @@ const state = {
     errorCode: "",
     search: "",
     chatDraft: "",
+    restoredChatId: "",
     settingsScrollTop: 0,
     renderSignature: "",
     hiddenEmbeddedTabId: 0,
@@ -47,7 +48,7 @@ const state = {
     chatPort: null,
     chatGuideHidden: false,
     settingsSaveTimer: null,
-    feedbackDraft: { type: "bug", content: "", includeLogs: true },
+    feedbackDraft: { type: "bug", nickname: "", content: "", includeLogs: true },
     cloudCachePrefs: { all: false, current: false },
     releaseChecked: false,
     versionState: null,
@@ -59,7 +60,7 @@ const state = {
     activeBvid: "",
     activePartKey: "",
     switchingToEmbedded: false,
-    openedDuringWideMode: false,
+    openedDuringWideMode: 0,
     summaryStreamDraft: null,
     summaryDraftExpiryTimer: null,
     summaryDraftExpiryAt: 0,
@@ -110,6 +111,10 @@ function getActivePartKey() {
     const bvid = getBvid().toLowerCase();
     const cid = getActiveCid();
     return bvid && cid > 0 ? `${bvid}::${cid}` : "";
+}
+
+function getDownloadRouteKey() {
+    return state.tabState?.subtitleNavigationId || getActivePartKey() || getBvid();
 }
 
 const partScopeDiagnosticSignatures = new Map();
@@ -179,7 +184,8 @@ function normalizeCloudCachePrefs(value = {}) {
 
 function getAsrApiKeyRequirement(settings = {}) {
     const requested = String(settings.asrProvider || "groq").toLowerCase();
-    const provider = ["groq", "siliconflow", "mimo"].includes(requested) ? requested : "groq";
+    const provider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requested) ? requested : "groq";
+    if (provider === "custom_asr") return { provider, providerName: "自定义转录服务", missing: !settings.customAsrModel || !settings.customAsrBaseUrl, hint: "请先在音频识别设置中填写自定义转录地址和模型名称" };
     const providerName = provider === "siliconflow" ? "硅基流动" : (provider === "mimo" ? "Mimo" : "Groq");
     const apiKey = provider === "siliconflow"
         ? settings.siliconFlowApiKey
@@ -294,7 +300,55 @@ async function getActiveTab() {
     return tabs.find(isBiliTab) || null;
 }
 
-async function refreshState({ quiet = false, hydrate = false, refreshFeedback = false } = {}) {
+let refreshInFlight = null;
+let pendingRefresh = null;
+
+function refreshState({ quiet = false, hydrate = false, refreshFeedback = false } = {}) {
+    if (refreshInFlight) {
+        pendingRefresh = {
+            quiet: quiet && (pendingRefresh?.quiet ?? true),
+            hydrate: hydrate || !!pendingRefresh?.hydrate,
+            refreshFeedback: refreshFeedback || !!pendingRefresh?.refreshFeedback
+        };
+        return refreshInFlight;
+    }
+    refreshInFlight = refreshPanelState({ quiet, hydrate, refreshFeedback }).finally(() => {
+        refreshInFlight = null;
+        const next = pendingRefresh;
+        pendingRefresh = null;
+        if (next) return refreshState(next);
+    });
+    return refreshInFlight;
+}
+
+function clearPanelPart() {
+    const port = state.chatPort;
+    const chat = state.chatStreaming;
+    state.chatStreaming = null;
+    state.chatPort = null;
+    if (port && chat) {
+        try {
+            port.postMessage({ action: "ABORT_CHAT_STREAM", tabId: chat.tabId, messageId: chat.messageId });
+        } catch (_) {}
+        port.disconnect();
+    }
+    state.chatDraft = "";
+    state.restoredChatId = "";
+    state.chatGuideHidden = false;
+    state.subtitleOptions = [];
+    state.translationKey = "";
+    state.translatedRows = null;
+    state.translationStatus = "";
+    state.failedLanguage = "";
+    state.activeSubtitleId = "";
+    state.summaryStreamDraft = null;
+    state.activeBvid = "";
+    state.activePartKey = "";
+    state.tabState = null;
+    state.cache = null;
+}
+
+async function refreshPanelState({ quiet, hydrate, refreshFeedback }) {
     const refreshId = ++stateRefreshId;
     try {
         const tab = await getActiveTab();
@@ -304,9 +358,8 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
             await restoreHiddenEmbedded();
             if (refreshId !== stateRefreshId) return;
             state.tabId = 0;
-            state.tabState = null;
-            state.cache = null;
-            state.openedDuringWideMode = false;
+            clearPanelPart();
+            state.openedDuringWideMode = 0;
             state.error = "";
             state.errorCode = "";
             state.cloudCachePrefs = { all: false, current: false };
@@ -335,7 +388,12 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
             }
             return;
         }
-        state.tabId = tab.id;
+        if (state.tabId !== tab.id) {
+            clearPanelPart();
+            state.openedDuringWideMode = 0;
+            state.tabId = tab.id;
+            if (state.initialized) render();
+        }
         if (!state.switchingToEmbedded) {
             await hideEmbeddedForActiveTab(tab.id);
         }
@@ -343,11 +401,12 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
             action: "SIDE_PANEL_CONTENT_ACTION",
             command: "get-player-layout"
         }).catch(() => null);
-        const isWideMode = playerLayout?.ok && playerLayout.wide === true;
-        if (isWideMode) {
-            state.openedDuringWideMode = true;
-        } else if (state.openedDuringWideMode) {
-            state.openedDuringWideMode = false;
+        if (refreshId !== stateRefreshId) return;
+        if (playerLayout?.ok && playerLayout.wide === true) {
+            state.openedDuringWideMode = playerLayout.autoOpened ? tab.id : 0;
+        } else if (playerLayout?.ok && playerLayout.wide === false && !playerLayout.fullscreen
+            && state.openedDuringWideMode === tab.id) {
+            state.openedDuringWideMode = 0;
             state.switchingToEmbedded = true;
             await setEmbeddedVisibleForTab(tab.id, true);
             state.hiddenEmbeddedTabId = 0;
@@ -396,26 +455,9 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
                 console.log("[PART_SCOPE_DIAG]", { ...diagnostic, ts: Date.now() });
             }
         }
-        if (state.activePartKey && nextPartKey && state.activePartKey !== nextPartKey) {
-            if (state.chatStreaming && state.chatPort) {
-                state.chatPort.postMessage({
-                    action: "ABORT_CHAT_STREAM",
-                    tabId: state.tabId,
-                    messageId: state.chatStreaming.messageId
-                });
-                state.chatPort.disconnect();
-            }
-            state.chatStreaming = null;
-            state.chatPort = null;
-            state.chatDraft = "";
-            state.chatGuideHidden = false;
-            state.subtitleOptions = [];
-            state.translationKey = "";
-            state.translatedRows = null;
-            state.translationStatus = "";
-            state.failedLanguage = "";
-            state.activeSubtitleId = "";
-            state.summaryStreamDraft = null;
+        if ((state.activePartKey && state.activePartKey !== nextPartKey)
+            || (state.activeBvid && state.activeBvid.toLowerCase() !== nextBvid.toLowerCase())) {
+            clearPanelPart();
         }
         state.activeBvid = nextBvid;
         state.activePartKey = nextPartKey;
@@ -424,6 +466,11 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
         state.cache = nextCid > 0 && isCacheForActiveVideo(state.cache, state.tabState)
             ? globalThis.BilitatoPartCache.preserveSubtitle(nextCache, state.cache)
             : nextCache;
+        if (state.restoredChatId && hasChatAnswer(state.restoredChatId)) {
+            state.chatDraft = "";
+            state.restoredChatId = "";
+            state.renderSignature = "";
+        }
         state.settings = result.settings || {};
         logPartScopeDiagnostic("bootstrap_cache_applied", {
             selected: !!state.cache,
@@ -453,7 +500,7 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
         state.identityTask = subtitleOptionState?.identityTask;
         state.subtitleRetryAvailable = subtitleOptionState?.subtitleRetryAvailable === true;
         state.readingSubtitleAfterSwitch = subtitleOptionState?.readingSubtitleAfterSwitch === true;
-        state.asrIdentityError = subtitleOptionState?.asrIdentityError || null;
+        state.asrError = subtitleOptionState?.asrError || subtitleOptionState?.asrIdentityError || null;
         state.activeSubtitleId = String(subtitleOptionState?.activeId || state.cache?.subtitleLanguage || "");
         state.feedback = result.feedback || null;
         if (state.errorCode !== "VIDEO_IDENTITY_RECOVERY_FAILED" || state.errorNavigationId !== state.tabState?.subtitleNavigationId) {
@@ -474,7 +521,7 @@ async function refreshState({ quiet = false, hydrate = false, refreshFeedback = 
             asrIdentityChecking: state.asrIdentityChecking,
             subtitleRetryAvailable: state.subtitleRetryAvailable,
             readingSubtitleAfterSwitch: state.readingSubtitleAfterSwitch,
-            asrIdentityError: state.asrIdentityError,
+            asrError: state.asrError,
             activeSubtitleId: state.activeSubtitleId,
             feedback: state.feedback,
             error: state.error
@@ -555,13 +602,13 @@ async function restoreHiddenEmbedded() {
     if (id) await setEmbeddedVisibleForTab(id, true);
 }
 
-function showToast(text) {
+function showToast(text, durationMs = 1800) {
     document.querySelector(".toast")?.remove();
     const node = document.createElement("div");
     node.className = "toast";
     node.textContent = text;
     document.body.appendChild(node);
-    setTimeout(() => node.remove(), 1800);
+    setTimeout(() => node.remove(), durationMs);
 }
 
 function navButton(id, file, label) {
@@ -616,7 +663,7 @@ function settingOptionNote(selectId, value) {
         if (state.settingsUiOptions.freeQuotaProviders?.includes(value)) return "免费额度";
         return String(state.providers?.[value]?.note || "");
     }
-    if (selectId === "setting-asr-provider") return value === "siliconflow" || value === "mimo" ? "无字幕时间戳" : "需科学上网";
+    if (selectId === "setting-asr-provider") return value === "custom_asr" ? "OpenAI 兼容" : value === "siliconflow" || value === "mimo" ? "无字幕时间戳" : "需科学上网";
     if (selectId === "setting-pref-mode") return value === "quality" ? "速度更快 · 2次调用" : "更省次数 · 1次调用";
     return "";
 }
@@ -952,15 +999,15 @@ function renderCC() {
         : (state.translationStatus || (subtitleCacheSource === "cloud" ? "云端缓存" : (isAsrSubtitle ? "ASR转录生成" : "官方AI字幕")));
     const progress = Number(state.tabState?.transcriptionProgress || 0);
     const running = checking || (progress > 0 && progress < 100);
-    const identityNotice = !running && state.asrIdentityError
-        ? globalThis.BilitatoContentErrorMessages?.renderErrorPanel(state.asrIdentityError, "transcribe") || ""
+    const identityNotice = !running && state.asrError
+        ? globalThis.BilitatoContentErrorMessages?.renderErrorPanel(state.asrError, rows.length && isAsrSubtitle ? "retranscribe" : "transcribe") || ""
         : "";
     const asrKeyRequirement = getAsrApiKeyRequirement(state.settings || {});
     const retrySubtitle = !running && state.subtitleRetryAvailable;
     const action = retrySubtitle ? "retry-subtitle-load" : asrKeyRequirement.missing && !running ? "go-asr-settings" : "transcribe";
     const statusText = checking || state.readingSubtitleAfterSwitch ? sourceText : running ? "正在转录音轨..."
         : retrySubtitle ? "字幕加载失败，可以重新读取。" : asrKeyRequirement.missing
-            ? `请先填写${asrKeyRequirement.providerName}的API Key，再开始转录` : "未检测到字幕，可开启在线转录";
+            ? asrKeyRequirement.hint || `请先填写${asrKeyRequirement.providerName}的API Key，再开始转录` : "未检测到字幕，可开启在线转录";
     const actionText = checking ? "正在重新识别当前视频…" : running ? `转录中 ${progress}%`
         : retrySubtitle ? "重新读取字幕" : asrKeyRequirement.missing ? "去设置" : "开始在线转录";
     const canSwitchLanguage = rows.length > 0 && !running;
@@ -1003,13 +1050,29 @@ function renderCC() {
     </section>`;
 }
 
+function matchesSummaryPart(draft) {
+    if (!draft?.bvid || !state.activeBvid || draft.bvid.toLowerCase() !== state.activeBvid.toLowerCase()) return false;
+    if (getActiveCid() > 0) return Number(draft.cid) === getActiveCid();
+    const tid = state.tabState?.activeTid;
+    return !!tid && String(draft.tid) === String(tid);
+}
+
+function updateSummaryDraft(identity, draft) {
+    if (!matchesSummaryPart(identity)) return;
+    const current = state.summaryStreamDraft;
+    if (!draft && (!current || (identity.taskId && current.taskId && identity.taskId !== current.taskId))) return;
+    if (draft && (!matchesSummaryPart(draft) || Number(draft.updatedAt) < Number(current?.updatedAt || 0))) return;
+    state.summaryStreamDraft = draft || null;
+    if (state.activePage === "summary") render();
+}
+
 function renderSummary() {
     if (state.asrIdentityChecking && ["summary", "segments"].includes(state.identityTask)) {
         return '<section class="page summary-page"><div class="page-header"><h2>总结</h2></div><div class="empty" role="status">正在重新识别当前视频…</div></section>';
     }
     const streamDraft = state.summaryStreamDraft;
     const streamDraftIsFresh = taskStatus("summary") === "processing"
-        && streamDraft && typeof streamDraft === "object"
+        && matchesSummaryPart(streamDraft)
         && String(streamDraft.text || "").trim()
         && Date.now() - Number(streamDraft.updatedAt || 0) < SUMMARY_DRAFT_TTL_MS;
     const summaryDraft = streamDraftIsFresh ? streamDraft : state.cache?.summaryDraft;
@@ -1040,7 +1103,7 @@ function renderSummary() {
         const end = Number(item?.end ?? item?.end_sec ?? start);
         const title = item?.label || item?.title || item?.topic || "视频片段";
         const isAd = String(item?.type || "").toLowerCase() === "ad";
-        const noTimestamp = !!(item?.no_timestamp || ["siliconflow", "funasr", "mimo"].includes(String(state.cache?.subtitleSource || "").toLowerCase()));
+        const noTimestamp = !!(item?.no_timestamp || ["siliconflow", "funasr", "mimo", "custom_asr"].includes(String(state.cache?.subtitleSource || "").toLowerCase()));
         return `<button class="segment-card ${isAd ? "ad" : ""} ${noTimestamp ? "no-timestamp" : ""}" ${noTimestamp ? "disabled" : `data-action="seek" data-time="${start}"`}>
             <span class="seg-time">${noTimestamp ? "无时间轴" : `${formatTime(start)}-${formatTime(end)}`}</span>
             <span class="seg-label">${globalThis.MarkdownRenderer?.renderMathText?.(title) || escapeHtml(title)}</span>
@@ -1175,7 +1238,7 @@ function renderReal() {
     const list = claims.map((item) => {
         const [label, cls] = verdictMeta(item?.verdict || item?.status);
         const time = Number(item?.timestamp_sec ?? item?.start ?? 0);
-        const noTimestamp = !!(item?.no_timestamp || ["siliconflow", "funasr", "mimo"].includes(String(state.cache?.subtitleSource || "").toLowerCase()));
+        const noTimestamp = !!(item?.no_timestamp || ["siliconflow", "funasr", "mimo", "custom_asr"].includes(String(state.cache?.subtitleSource || "").toLowerCase()));
         const tooltip = {
             fake: "信息与事实严重不符，或属于明显的误导或谣言。",
             doubt: "证据不足或存在逻辑矛盾，需要用户进一步甄别。",
@@ -1261,7 +1324,7 @@ function renderSettings() {
     const customProviderVisible = settings.provider === "custom" ? "" : "settings-hidden";
     const customDraft = globalThis.BilitatoContentSettings.getCustomProviderDraft(settings);
     const requestedAsrProvider = String(settings.asrProvider || "groq").toLowerCase();
-    const asrProvider = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
+    const asrProvider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
     const mimoTokenPlanRegion = normalizeMimoTokenPlanRegionInput(settings.mimoTokenPlanRegion);
     const mimoTokenPlanRegionMode = normalizeMimoTokenPlanRegionModeInput(settings.mimoTokenPlanRegionMode);
     const mimoTokenPlanRegionSelection = mimoTokenPlanRegionMode === "auto" ? "auto" : mimoTokenPlanRegion;
@@ -1274,7 +1337,7 @@ function renderSettings() {
     const currentCloudDisabledAttr = getBvid() && !allCloudDisabledOn ? "" : "disabled";
     const currentCloudLabel = allCloudDisabledOn ? "本视频不拉取云端缓存（已由所有视频设置覆盖）" : "本视频不拉取云端缓存";
     const secretField = (id, value, placeholder = "") => `<div class="settings-secret-field"><input id="${id}" type="password" value="${escapeHtml(value || "")}" placeholder="${escapeHtml(placeholder)}" autocomplete="off"><button type="button" class="settings-secret-toggle" data-action="toggle-secret" data-target="${id}">显示</button></div><div class="field-error" id="${id}-error"></div>`;
-    const asrRegisterUrl = asrProvider === "siliconflow"
+    const asrRegisterUrl = asrProvider === "custom_asr" ? "" : asrProvider === "siliconflow"
         ? "https://cloud.siliconflow.cn/account/ak"
         : (asrProvider === "mimo" ? "https://platform.xiaomimimo.com/" : "https://console.groq.com/keys");
     return `<section class="page settings-page-shell">
@@ -1289,11 +1352,11 @@ function renderSettings() {
                 <div class="field"><label class="settings-label-with-info">Model${modelLabelInfo}</label>${providerModels.length ? `<select id="setting-model-select">${modelOptions}<option value="custom" ${modelIsPreset ? "" : "selected"}>自定义</option></select>` : ""}<input id="setting-model" class="${providerModels.length && modelIsPreset ? "settings-hidden" : ""}" value="${escapeHtml(currentModel)}" placeholder="请输入模型名"></div>
                 <div id="setting-custom-provider-fields" class="${customProviderVisible}">
                     <div class="field"><label>自定义地址协议</label><select id="setting-custom-protocol"><option value="openai" ${settings.customProtocol !== "claude" ? "selected" : ""}>OpenAI 协议</option><option value="claude" ${settings.customProtocol === "claude" ? "selected" : ""}>Claude 协议</option></select></div>
+                    <div class="field"><label for="setting-base-url">Base URL</label><input id="setting-base-url" value="${escapeHtml(customDraft.baseUrl)}" placeholder="示例：https://api.example.com/v1"></div>
+                    <button type="button" class="panel-btn ghost" data-action="authorize-custom-origin">授权当前域名</button>
                     <details id="setting-custom-advanced" class="custom-provider-advanced" ${customDraft.open ? "open" : ""}>
-                        <summary>高级设置（Base URL、请求头）</summary>
+                        <summary>高级设置（自定义请求头）</summary>
                         <div class="custom-provider-advanced-fields">
-                            <div class="field"><label for="setting-base-url">Base URL</label><input id="setting-base-url" value="${escapeHtml(customDraft.baseUrl)}" placeholder="示例：https://api.example.com/v1"></div>
-                            <button type="button" class="panel-btn ghost" data-action="authorize-custom-origin">授权当前域名</button>
                             ${globalThis.BilitatoContentSettings.renderCustomHeadersEditor()}
                         </div>
                     </details>
@@ -1302,7 +1365,10 @@ function renderSettings() {
             </div>
             <div class="settings-group">
                 <div class="settings-group-title" id="setting-asr-section" data-settings-section="asr" tabindex="-1">ASR 音频识别</div>
-                <div class="field"><label>Provider</label><div class="settings-provider-row"><select id="setting-asr-provider"><option value="groq" ${asrProvider === "groq" ? "selected" : ""}>Groq</option><option value="siliconflow" ${asrProvider === "siliconflow" ? "selected" : ""}>硅基流动</option><option value="mimo" ${asrProvider === "mimo" ? "selected" : ""}>小米 MiMo</option></select><button id="setting-asr-register" type="button" class="panel-btn ghost" data-action="open-register" data-url="${asrRegisterUrl}" ${asrRegisterUrl ? "" : "disabled"}>注册</button></div></div>
+                <div class="field"><label>Provider</label><div class="settings-provider-row"><select id="setting-asr-provider"><option value="groq" ${asrProvider === "groq" ? "selected" : ""}>Groq</option><option value="siliconflow" ${asrProvider === "siliconflow" ? "selected" : ""}>硅基流动</option><option value="mimo" ${asrProvider === "mimo" ? "selected" : ""}>小米 MiMo</option><option value="custom_asr" ${asrProvider === "custom_asr" ? "selected" : ""}>自定义 ASR</option></select><button id="setting-asr-register" ${asrProvider === "custom_asr" ? "hidden" : ""} type="button" class="panel-btn ghost" data-action="open-register" data-url="${asrRegisterUrl}" ${asrRegisterUrl ? "" : "disabled"}>注册</button></div></div>
+                <div id="setting-asr-custom-fields" class="${asrProvider === "custom_asr" ? "" : "settings-hidden"}">
+                    ${globalThis.BilitatoContentSettings.renderCustomAsr("setting", settings, escapeHtml, secretField)}
+                </div>
                 <div id="setting-asr-groq-fields" class="${asrProvider === "groq" ? "" : "settings-hidden"}">
                     <div class="field"><label>Base URL</label><div class="settings-asr-base-url-row"><input id="setting-groq-base-url" data-manual-save="true" value="${escapeHtml(settings.groqBaseUrl || DEFAULT_GROQ_ASR_BASE_URL)}" readonly><button type="button" class="panel-btn ghost" data-action="edit-groq-base-url">修改</button><button type="button" class="panel-btn ghost" data-action="reset-groq-base-url">重置</button></div></div>
                     <div class="field"><label>Groq API Key</label>${secretField("setting-groq-key", settings.groqApiKey, "示例：gsk_xxxxx")}</div>
@@ -1375,6 +1441,9 @@ function renderSettings() {
                         <option value="suggestion" ${feedbackDraft.type === "suggestion" ? "selected" : ""}>功能建议</option>
                         <option value="question" ${feedbackDraft.type === "question" ? "selected" : ""}>使用咨询</option>
                     </select>
+                    <label class="feedback-description-label" for="feedback-nickname">花名（选填）</label>
+                    <input id="feedback-nickname" type="text" maxlength="24" autocomplete="off" placeholder="想被怎样称呼？" aria-describedby="feedback-credit-hint" value="${escapeHtml(feedbackDraft.nickname)}">
+                    <div class="feedback-subtitle" id="feedback-credit-hint">填写有机会出现在每次发版的鸣谢中哦～</div>
                     <label class="feedback-description-label" for="feedback-content">问题描述</label>
                     <textarea id="feedback-content" maxlength="3000" placeholder="你遇到了什么问题？可以贴一张截图。">${escapeHtml(feedbackDraft.content)}</textarea>
                     <div data-feedback-new-picker>${feedbackThreadUi.markup()}</div>
@@ -1434,7 +1503,7 @@ function renderExport() {
 }
 
 function render() {
-    if (state.activePage === "settings" && document.activeElement?.matches('textarea[id^="setting-prompt-"], #setting-base-url, [data-custom-header-name], [data-custom-header-value]')) {
+    if (state.activePage === "settings" && (state.settingsSaveTimer || document.activeElement?.matches('textarea[id^="setting-prompt-"], #setting-base-url, #setting-model, input[id^="setting-custom-asr-"], [data-custom-header-name], [data-custom-header-value]'))) {
         state.renderSignature = "";
         return;
     }
@@ -1642,13 +1711,19 @@ async function runTask(tasks, label) {
     }
 }
 
+function hasChatAnswer(messageId) {
+    return state.cache?.history?.some(item => item.id === "a_" + messageId
+        && item.role === "assistant" && String(item.content || "").trim());
+}
+
 function startChatStream(text) {
     if (state.chatStreaming) return;
     const messageId = `side_${Date.now().toString(36)}`;
     const requestPartKey = getActivePartKey();
     state.chatDraft = "";
+    state.restoredChatId = "";
     state.chatGuideHidden = true;
-    state.chatStreaming = { messageId, question: text, answer: "", partKey: requestPartKey };
+    state.chatStreaming = { messageId, tabId: state.tabId, question: text, answer: "", partKey: requestPartKey };
     state.error = "";
     render();
     const port = chrome.runtime.connect({ name: "chat-stream" });
@@ -1738,9 +1813,13 @@ function startChatStream(text) {
         state.chatPort = null;
         const interrupted = state.chatStreaming;
         if (interrupted?.messageId !== messageId) return;
-        if (!state.chatDraft) state.chatDraft = interrupted.question;
+        const answered = hasChatAnswer(messageId);
+        if (!answered && !state.chatDraft) {
+            state.chatDraft = interrupted.question;
+            state.restoredChatId = messageId;
+        }
         state.chatStreaming = null;
-        state.error = "聊天连接已断开，原问题已保留，可以重新发送。";
+        state.error = answered ? "" : "聊天连接已断开，请先查看是否已有回答，再决定是否重试。";
         render();
     });
     port.postMessage({
@@ -1774,7 +1853,7 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
     const model = modelSelectValue && modelSelectValue !== "custom"
         ? modelSelectValue
         : document.getElementById("setting-model")?.value.trim() || "";
-    const invalidKey = [apiKey, document.getElementById("setting-groq-key")?.value || "", document.getElementById("setting-siliconflow-key")?.value || "", document.getElementById("setting-mimo-key")?.value || ""]
+    const invalidKey = [apiKey, document.getElementById("setting-custom-asr-key")?.value || "", document.getElementById("setting-groq-key")?.value || "", document.getElementById("setting-siliconflow-key")?.value || "", document.getElementById("setting-mimo-key")?.value || ""]
         .find((value) => /[\u3400-\u9fff]|\s/.test(String(value || "").trim()));
     if (invalidKey) throw new Error("API Key 不能包含中文或空格");
     const toneValue = Number(document.getElementById("setting-prompt-tone")?.value ?? 1);
@@ -1793,7 +1872,7 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
         : { customHeaders: current.customHeaders || [], customHeadersOrigin: current.customHeadersOrigin || "" };
     if (provider === "custom" && customBaseUrlInput && customBaseUrl) customBaseUrlInput.value = customBaseUrl;
     const requestedAsrProvider = String(document.getElementById("setting-asr-provider")?.value || "groq").toLowerCase();
-    const asrProvider = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
+    const asrProvider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
     const mimoTokenPlanRegionSelection = String(document.getElementById("setting-mimo-token-plan-region")?.value || "auto").toLowerCase();
     const payload = {
         ...current,
@@ -1806,6 +1885,7 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
         ...customHeaderSettings,
         customProtocol: document.getElementById("setting-custom-protocol")?.value || "openai",
         asrProvider,
+        ...globalThis.BilitatoContentSettings.readCustomAsr(document, "setting", normalizeCustomBaseUrlInput),
         groqApiKey: document.getElementById("setting-groq-key")?.value.trim() || "",
         groqModel: document.getElementById("setting-groq-model")?.value.trim() || "whisper-large-v3-turbo",
         groqBaseUrl,
@@ -1841,7 +1921,7 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
             }
         }
     };
-    if (groqBaseUrl !== DEFAULT_GROQ_ASR_BASE_URL) {
+    if (asrProvider === "groq" && groqBaseUrl !== DEFAULT_GROQ_ASR_BASE_URL) {
         const granted = requestGroqPermission
             ? await requestPanelOrigin(groqBaseUrl)
             : await chrome.permissions.contains({ origins: [`${new URL(groqBaseUrl).origin}/*`] });
@@ -1873,6 +1953,33 @@ function scheduleSettingsSave() {
         state.settingsSaveTimer = null;
         saveSettings({ silent: true }).catch((error) => showToast(error?.message || "保存失败"));
     }, 500);
+}
+
+async function showPanelHelp(announcements) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "panel-help";
+    dialog.innerHTML = `<form method="dialog"><button class="panel-btn">关闭</button></form>
+        <h2>${announcements ? "插件公告" : "使用引导"}</h2>
+        <div>${announcements ? "正在读取公告…" : `<ol>
+            <li>在「主模型配置」中选择服务商，点击「注册」获取 API Key。</li>
+            <li>填入 API Key 并选择模型。使用自定义服务时，还需填写 Base URL 并授权域名。设置会自动保存。</li>
+            <li>打开 B 站视频，在「字幕」中读取字幕。没有字幕时，先配置「ASR 音频识别」，再点击「开始在线转录」。</li>
+            <li>字幕就绪后，可以生成总结、查看分段或向 AI 提问。</li>
+        </ol>`}</div>`;
+    document.body.append(dialog);
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    dialog.showModal();
+    if (!announcements) return;
+    const result = await runtimeMessage({ action: "GET_ANNOUNCEMENTS", force: true }).catch(() => null);
+    if (!dialog.open) return;
+    const rows = result?.announcements?.rows || [];
+    const items = [...rows, ...globalThis.BilitatoContentSettings.BUILTIN_ANNOUNCEMENTS.filter(item =>
+        !rows.some(row => row.key === item.key))];
+    dialog.querySelector("div").innerHTML = (!result || result.announcements?.errorText ? "<p>暂时无法更新，以下为已有公告。</p>" : "")
+        + items.map(item => `<h3>${escapeHtml(item.title)}</h3><p>${escapeHtml(item.content)}</p>
+            ${/^https:\/\//i.test(item.linkUrl) ? `<a href="${escapeHtml(item.linkUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.linkLabel || "查看详情")}</a>` : ""}`).join("");
+    if (rows.length) await chrome.storage.local.set(Object.fromEntries(rows.map(item => [getAnnouncementDismissedStorageKey(item.key), true])));
+    state.announcementsUnread = false;
 }
 
 async function handleAction(actionNode) {
@@ -1933,7 +2040,7 @@ async function handleAction(actionNode) {
     if (action === "transcribe") return contentAction("transcribe");
     if (action === "retry-subtitle-load") return contentAction("retry-subtitle-load");
     if (action === "refresh-page" && state.tabId) return chrome.tabs.reload(state.tabId);
-    if (action === "go-asr-settings") {
+    if (action === "go-asr-settings" || action === "asr-open-settings") {
         state.activePage = "settings";
         render();
         requestAnimationFrame(() => {
@@ -2005,15 +2112,18 @@ async function handleAction(actionNode) {
         return;
     }
     if (action === "download-stream") {
+        const tabId = state.tabId;
+        const routeKey = getDownloadRouteKey();
         const kind = actionNode.dataset.kind;
         const groupIndex = Number(actionNode.dataset.group || 0);
         const streamIndex = Number(actionNode.dataset.stream || 0);
         const prepared = await contentAction("prepare-download", { kind, groupIndex, streamIndex });
+        if (tabId !== state.tabId || routeKey !== getDownloadRouteKey()) return;
+        showToast("正在准备下载，请选择保存位置");
         await runtimeMessage({
             action: "DOWNLOAD_STREAM",
-            payload: { url: prepared.url, filename: prepared.filename }
+            payload: { url: prepared.url, filename: prepared.filename, routeKey }
         });
-        showToast("已开始下载");
         return;
     }
     if (action === "send-chat") {
@@ -2026,7 +2136,7 @@ async function handleAction(actionNode) {
     if (action === "stop-chat") {
         const streaming = state.chatStreaming;
         if (streaming && state.chatPort) {
-            state.chatPort.postMessage({ action: "ABORT_CHAT_STREAM", tabId: state.tabId, messageId: streaming.messageId });
+            state.chatPort.postMessage({ action: "ABORT_CHAT_STREAM", tabId: streaming.tabId, messageId: streaming.messageId });
         }
         return;
     }
@@ -2057,11 +2167,13 @@ async function handleAction(actionNode) {
         return;
     }
     if (action === "open-setup-guide") {
+        if (!state.tabId) return showPanelHelp(false);
         await contentAction("open-setup-guide");
         window.close();
         return;
     }
     if (action === "open-announcements") {
+        if (!state.tabId) return showPanelHelp(true);
         await contentAction("open-announcements");
         state.announcementsUnread = false;
         window.close();
@@ -2093,9 +2205,10 @@ async function handleAction(actionNode) {
         if (!url) throw new Error("当前服务商没有注册链接");
         return chrome.tabs.create({ url });
     }
-    if (action === "authorize-custom-origin") {
-        const input = document.getElementById("setting-base-url");
-        const baseUrl = normalizeCustomBaseUrlInput(input?.value);
+    if (action === "authorize-custom-origin" || action === "authorize-custom-asr-origin") {
+        const asr = action === "authorize-custom-asr-origin";
+        const input = document.getElementById(asr ? "setting-custom-asr-base-url" : "setting-base-url");
+        const baseUrl = asr ? globalThis.BilitatoContentSettings.readCustomAsr(document, "setting", normalizeCustomBaseUrlInput).customAsrBaseUrl : normalizeCustomBaseUrlInput(input?.value);
         if (!baseUrl) throw new Error("请先填写 Base URL");
         if (input) input.value = baseUrl;
         const granted = await requestPanelOrigin(baseUrl);
@@ -2142,6 +2255,7 @@ async function handleAction(actionNode) {
     if (action === "submit-feedback") {
         if (feedbackThreadUi.busy() || state.feedbackSubmitting) return;
         const content = document.getElementById("feedback-content")?.value.trim() || "";
+        const nickname = document.getElementById("feedback-nickname")?.value.trim() || "";
         const type = document.getElementById("feedback-type")?.value || "bug";
         const includeLogs = document.getElementById("feedback-include-logs")?.checked !== false;
         if (!isMeaningfulFeedbackText(content)) throw new Error("内容不能为空哦");
@@ -2153,6 +2267,7 @@ async function handleAction(actionNode) {
             const result = await runtimeMessage({
                 action: "SUBMIT_FEEDBACK",
                 type,
+                nickname,
                 content,
                 bvid: getBvid(),
                 includeLogs,
@@ -2160,7 +2275,7 @@ async function handleAction(actionNode) {
                 images
             });
             state.feedback = result.feedback || state.feedback;
-            state.feedbackDraft = { type: "bug", content: "", includeLogs: true };
+            state.feedbackDraft = { type: "bug", nickname: "", content: "", includeLogs: true };
             feedbackThreadUi.clear();
             render();
             if (result.feedback?.statusText) showToast(result.feedback.statusText);
@@ -2275,6 +2390,7 @@ app.addEventListener("focusout", (event) => {
 });
 
 app.addEventListener("input", (event) => {
+    if (event.target.id === "setting-custom-asr-base-url") document.getElementById("setting-custom-asr-key").value = "";
     const liveSettingFieldByInputId = {
         "setting-api-key": "apiKey",
         "setting-groq-key": "groqApiKey",
@@ -2289,6 +2405,7 @@ app.addEventListener("input", (event) => {
         };
     }
     if (event.target.id === "chat-input") {
+        state.restoredChatId = "";
         state.chatDraft = event.target.value;
         if (state.chatDraft.trim()) {
             state.chatGuideHidden = true;
@@ -2316,6 +2433,7 @@ app.addEventListener("input", (event) => {
         scheduleSettingsSave();
         return;
     }
+    if (event.target.id === "feedback-nickname") state.feedbackDraft.nickname = event.target.value;
     if (event.target.id === "feedback-content") {
         state.feedbackDraft.content = event.target.value;
     }
@@ -2395,8 +2513,10 @@ app.addEventListener("change", (event) => {
                 ? "https://cloud.siliconflow.cn/account/ak"
                 : (event.target.value === "mimo" ? "https://platform.xiaomimimo.com/" : "https://console.groq.com/keys");
             button.disabled = !button.dataset.url;
+            button.hidden = event.target.value === "custom_asr";
         }
         document.getElementById("setting-asr-groq-fields")?.classList.toggle("settings-hidden", event.target.value !== "groq");
+        document.getElementById("setting-asr-custom-fields")?.classList.toggle("settings-hidden", event.target.value !== "custom_asr");
         document.getElementById("setting-asr-siliconflow-fields")?.classList.toggle("settings-hidden", event.target.value !== "siliconflow");
         document.getElementById("setting-asr-mimo-fields")?.classList.toggle("settings-hidden", event.target.value !== "mimo");
         updateMimoRegionPlacement();
@@ -2453,17 +2573,11 @@ chrome.storage.onChanged.addListener((changes) => {
         state.summaryGenerationMode = changes.summaryGenerationMode.newValue || "combined";
         if (state.activePage === "summary") render();
     }
-    const summaryDraftKeys = Object.keys(changes || {}).filter((key) => key.startsWith(SUMMARY_DRAFT_STORAGE_PREFIX));
-    summaryDraftKeys.forEach((key) => {
-        const draft = changes[key]?.newValue;
-        const draftBvid = String(draft?.bvid || key.slice(SUMMARY_DRAFT_STORAGE_PREFIX.length)).trim().toLowerCase();
-        if (draft && draftBvid && draftBvid === String(state.activeBvid || "").trim().toLowerCase()) {
-            state.summaryStreamDraft = draft;
-        } else if (!draft && (!state.summaryStreamDraft?.bvid || draftBvid === String(state.summaryStreamDraft.bvid).toLowerCase())) {
-            state.summaryStreamDraft = null;
+    for (const [key, change] of Object.entries(changes || {})) {
+        if (key.startsWith(SUMMARY_DRAFT_STORAGE_PREFIX)) {
+            updateSummaryDraft(change.newValue || change.oldValue, change.newValue);
         }
-    });
-    if (summaryDraftKeys.length) render();
+    }
     if (Object.keys(changes || {}).some((key) => key.startsWith("topAnnouncementDismissed:"))) {
         refreshAnnouncementUnreadState().catch(() => {});
     }
@@ -2479,24 +2593,25 @@ chrome.storage.onChanged.addListener((changes) => {
 
 chrome.runtime.onMessage.addListener((message) => {
     const action = String(message?.action || "");
-    const messageBvid = String(message?.bvid || message?.draft?.bvid || "").trim().toLowerCase();
-    const currentBvid = String(state.activeBvid || "").trim().toLowerCase();
-    if (!messageBvid || !currentBvid || messageBvid !== currentBvid) return false;
+    if (action === "DOWNLOAD_INTERRUPTED") {
+        if (message.tabId === state.tabId && message.routeKey === getDownloadRouteKey()) showToast(message.text, 6000);
+        return false;
+    }
     if (action === "SUMMARY_STREAM_UPDATE" && message?.draft) {
-        if (Number(message.draft.updatedAt || 0) >= Number(state.summaryStreamDraft?.updatedAt || 0)) {
-            state.summaryStreamDraft = message.draft;
-            render();
-        }
+        updateSummaryDraft(message.draft, message.draft);
     } else if (action === "SUMMARY_STREAM_CLEAR") {
-        state.summaryStreamDraft = null;
-        render();
+        updateSummaryDraft(message, null);
     }
     return false;
 });
 
-chrome.tabs.onActivated.addListener(() => refreshState({ quiet: true }));
+chrome.tabs.onActivated.addListener(() => {
+    stateRefreshId++;
+    refreshState({ quiet: true });
+});
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (tabId === state.tabId && (changeInfo.url || changeInfo.status === "complete")) {
+        if (changeInfo.url) stateRefreshId++;
         refreshState({ quiet: true });
     }
 });
@@ -2517,7 +2632,7 @@ setInterval(() => {
     const isEditingSettings = state.activePage === "settings"
         && (activeElement?.id?.startsWith("setting-") || activeElement?.matches("[data-custom-header-name], [data-custom-header-value]"))
         && ["INPUT", "TEXTAREA"].includes(activeElement.tagName);
-    if (isEditingSettings) return;
+    if (isEditingSettings || refreshInFlight) return;
     refreshState({ quiet: true });
 }, 1500);
 setInterval(async () => {

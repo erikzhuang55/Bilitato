@@ -1,4 +1,5 @@
 import { FFmpeg } from "./node_modules/@ffmpeg/ffmpeg/dist/esm/index.js";
+import { requestAsrResponse } from "./utils/appError.js";
 import {
   DEFAULT_ASR_CHUNK_OVERLAP_SECONDS,
   DEFAULT_ASR_CHUNK_SECONDS,
@@ -10,13 +11,13 @@ import {
 } from "./utils/asrChunking.js";
 import {
   buildGroqTranscriptionPrompt,
-  isSiliconFlowAsrModelUnavailable,
   parseGroqQuotaHeaders
 } from "./utils/asrTranscription.js";
 import {
   DEFAULT_GROQ_BASE_URL,
   buildAsrEndpoint,
-  normalizeAsrBaseUrl
+  normalizeAsrBaseUrl,
+  requestCustomAsr
 } from "./utils/asrEndpoints.js";
 import {
   MIMO_ASR_CHUNK_SECONDS,
@@ -52,6 +53,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       error: error?.message || "音轨切片失败",
       code: error?.code || "ASR_CHUNKING_FAILED",
       status: error?.status,
+      retryAfterSec: error?.retryAfterSec,
       diagnostics: error?.diagnostics || null
     }));
   return true;
@@ -249,29 +251,29 @@ function mapTranscriptionToRows(data, options = {}) {
 async function transcribePreparedChunks(payload = {}) {
   const sessionId = String(payload?.sessionId || "").trim();
   const requestedProvider = String(payload?.provider || "groq").toLowerCase();
-  const provider = ["groq", "siliconflow", "mimo"].includes(requestedProvider) ? requestedProvider : "groq";
-  const apiKey = String(payload?.apiKey || payload?.groqApiKey || "").trim();
+  const provider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedProvider) ? requestedProvider : "groq";
+  const apiKey = String(payload?.apiKey || (provider === "custom_asr" ? "" : payload?.groqApiKey) || "").trim();
   let mimoTokenPlanRegion = normalizeMimoTokenPlanRegion(payload?.mimoTokenPlanRegion);
   let mimoTokenPlanRegionMode = normalizeMimoTokenPlanRegionMode(payload?.mimoTokenPlanRegionMode);
   const model = String(payload?.model || payload?.groqModel || "").trim()
     || (provider === "siliconflow" ? "FunAudioLLM/SenseVoiceSmall" : (provider === "mimo" ? MIMO_ASR_MODEL : "whisper-large-v3-turbo"));
   const videoTitle = String(payload?.videoTitle || "").trim();
-  const baseUrl = normalizeAsrBaseUrl(payload?.baseUrl, DEFAULT_GROQ_BASE_URL);
+  const baseUrl = provider === "custom_asr" ? payload.baseUrl : normalizeAsrBaseUrl(payload?.baseUrl, DEFAULT_GROQ_BASE_URL);
   const tabId = Number(payload?.tabId || 0);
   const bvid = String(payload?.bvid || "").trim();
   const session = chunkSessions.get(sessionId);
   if (!session) {
     throw createOffscreenError("ASR_CHUNKING_SESSION_MISSING", "切片会话不存在，请重新开始转录");
   }
-  if (!apiKey) {
+  if (!apiKey && provider !== "custom_asr") {
     const providerLabel = provider === "siliconflow" ? "硅基流动" : (provider === "mimo" ? "小米 MiMo" : "Groq");
-    throw createOffscreenError("ASR_CHUNKING_FAILED", `缺少${providerLabel} API Key，无法分片转录`);
+    throw createOffscreenError("MISSING_API_KEY", `缺少${providerLabel} API Key，无法分片转录`);
   }
   const chunks = Array.isArray(session.chunks) ? session.chunks : [];
   const mergedRows = [];
   let quota = null;
   const boundaries = [];
-  const noTimestamp = provider === "siliconflow" || provider === "mimo";
+  const noTimestamp = provider === "custom_asr" || provider === "siliconflow" || provider === "mimo";
   for (let index = 0; index < chunks.length; index += 1) {
     const chunk = chunks[index];
     if (!chunk) {
@@ -294,7 +296,9 @@ async function transcribePreparedChunks(payload = {}) {
       }).catch(() => {});
     }
     const file = new File([chunk.audioBytes], chunk.fileName, { type: chunk.mimeType || "audio/mp4" });
-    const result = provider === "siliconflow"
+    const result = provider === "custom_asr"
+      ? await requestCustomAsr(file, apiKey, model, baseUrl)
+      : provider === "siliconflow"
       ? await requestSiliconFlowChunkTranscription(file, apiKey, model)
       : provider === "mimo"
         ? await requestMimoChunkTranscription(file, apiKey, model, mimoTokenPlanRegion, mimoTokenPlanRegionMode)
@@ -305,6 +309,9 @@ async function transcribePreparedChunks(payload = {}) {
     }
     quota = result.quota || quota;
     const chunkRows = mapTranscriptionToRows(result.data, { noTimestamp });
+    if (provider === "custom_asr" && !chunkRows.length) {
+      throw createOffscreenError("ASR_CHUNK_TRANSCRIBE_EMPTY", "自定义转录服务返回了空分片");
+    }
     const beforeTail = mergedRows.length ? mergedRows.slice(-2).map((row) => serializeBoundaryRow(row, noTimestamp)) : [];
     const chunkHead = chunkRows.slice(0, 2).map((row) => serializeBoundaryRow(row, noTimestamp));
     const nextRows = noTimestamp
@@ -499,17 +506,12 @@ async function requestGroqChunkTranscription(audioFile, groqApiKey, groqModel, v
   formData.append("response_format", "verbose_json");
   formData.append("prompt", buildGroqTranscriptionPrompt(videoTitle));
   formData.append("timestamp_granularities[]", "segment");
-  const response = await fetch(buildAsrEndpoint(baseUrl, "audio/transcriptions", DEFAULT_GROQ_BASE_URL), {
+  const { data, headers } = await requestAsrResponse(buildAsrEndpoint(baseUrl, "audio/transcriptions", DEFAULT_GROQ_BASE_URL), {
     method: "POST",
     headers: { Authorization: `Bearer ${groqApiKey}` },
     body: formData
-  });
-  const quota = parseGroqQuotaHeaders(response.headers);
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw createOffscreenError("ASR_CHUNK_TRANSCRIBE_FAILED", `Groq 转录失败（${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
-  }
-  const data = await response.json().catch(() => null);
+  }, { provider: "groq" });
+  const quota = parseGroqQuotaHeaders(headers);
   return { data, quota };
 }
 
@@ -517,24 +519,11 @@ async function requestSiliconFlowChunkTranscription(audioFile, apiKey, model) {
   const formData = new FormData();
   formData.append("file", audioFile);
   formData.append("model", model || "FunAudioLLM/SenseVoiceSmall");
-  const response = await fetch(SILICONFLOW_AUDIO_TRANSCRIBE_URL, {
+  const { data } = await requestAsrResponse(SILICONFLOW_AUDIO_TRANSCRIBE_URL, {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}` },
     body: formData
-  });
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    if (response.status === 429) {
-      throw createOffscreenError("ASR_RATE_LIMIT", "硅基流动限流，请稍后重试");
-    }
-    if (isSiliconFlowAsrModelUnavailable(response.status, detail)) {
-      const error = createOffscreenError("ASR_SILICONFLOW_MODEL_UNAVAILABLE", "硅基流动转录模型不可用");
-      error.status = response.status;
-      throw error;
-    }
-    throw createOffscreenError("ASR_CHUNK_TRANSCRIBE_FAILED", `硅基流动转录失败（${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
-  }
-  const data = await response.json().catch(() => null);
+  }, { provider: "siliconflow" });
   return { data, quota: null };
 }
 
@@ -543,24 +532,19 @@ async function requestMimoChunkTranscription(audioFile, apiKey, model, tokenPlan
   const regions = getMimoTokenPlanRegionCandidates(apiKey, tokenPlanRegion, tokenPlanRegionMode);
   for (let index = 0; index < regions.length; index += 1) {
     const region = regions[index];
-    const response = await fetch(resolveMimoChatCompletionsUrl(apiKey, region), {
+    const response = await requestAsrResponse(resolveMimoChatCompletionsUrl(apiKey, region), {
       method: "POST",
       headers: {
         ...buildMimoAsrAuthHeaders(apiKey),
         "Content-Type": "application/json"
       },
       body: JSON.stringify(buildMimoAsrRequestBody(audioDataUrl, model))
+    }, {
+      provider: "mimo",
+      tryNextRegion: (status, detail) => index < regions.length - 1 && shouldTryNextMimoTokenPlanRegion(status, detail)
     });
-    if (!response.ok) {
-      const detail = await response.text().catch(() => "");
-      const hasNext = index < regions.length - 1;
-      if (hasNext && shouldTryNextMimoTokenPlanRegion(response.status, detail)) continue;
-      if (response.status === 429) {
-        throw createOffscreenError("ASR_RATE_LIMIT", "小米 MiMo 限流，请稍后重试");
-      }
-      throw createOffscreenError("ASR_CHUNK_TRANSCRIBE_FAILED", `小米 MiMo 转录失败（${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
-    }
-    const responseData = await response.json().catch(() => null);
+    if (!response) continue;
+    const responseData = response.data;
     const finishReason = String(responseData?.choices?.[0]?.finish_reason || "").trim();
     const text = extractMimoAsrText(responseData);
     if (finishReason && finishReason !== "stop") {
@@ -575,7 +559,7 @@ async function requestMimoChunkTranscription(audioFile, apiKey, model, tokenPlan
       mimoTokenPlanRegion: region
     };
   }
-  throw createOffscreenError("ASR_CHUNK_TRANSCRIBE_FAILED", "小米 MiMo Token Plan 区域识别失败");
+  throw createOffscreenError("ASR_MIMO_REGION_FAILED", "小米 MiMo Token Plan 区域识别失败");
 }
 
 function createOffscreenError(code, message) {

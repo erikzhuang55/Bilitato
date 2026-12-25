@@ -1,3 +1,6 @@
+import { isSiliconFlowAsrModelUnavailable, parseRetryAfterSeconds } from "./asrTranscription.js";
+import { resolveProviderRetryAfterMs } from "./provider429Retry.js";
+
 export function normalizeHttpErrorCode(status) {
   const value = Number(status || 0);
   if (value >= 500) return "HTTP_5XX";
@@ -30,6 +33,76 @@ export function serializeAppError(error) {
     retryAfterSec: Number(error?.retryAfterSec || 0) || undefined,
     stack: String(error?.stack || "")
   };
+}
+
+export function createAsrHttpError(provider, status, detail = "", retryHeader = "") {
+  const meta = { status };
+  if (status === 401) return createAppError("HTTP_401", "转录服务 API Key 无效，请检查转录设置。", meta);
+  if (status === 402 || /insufficient[_\s-]*(?:account\s+)?balance|credit_balance_exhausted|余额不足/i.test(detail)) {
+    const code = status === 429 ? "HTTP_429_CREDIT_EXHAUSTED" : "HTTP_402_INSUFFICIENT_BALANCE";
+    return createAppError(code, "转录账户余额不足，请检查余额或切换服务。", meta);
+  }
+  if (status === 403) return createAppError("ASR_FORBIDDEN", "转录服务拒绝访问，请检查账号权限与网络。", meta);
+  if (status === 429) {
+    const seconds = parseRetryAfterSeconds(retryHeader, detail)
+      || Math.ceil(resolveProviderRetryAfterMs({ message: detail, responseHeaders: new Headers({ "retry-after": retryHeader || "" }) }) / 1000);
+    if (seconds > 0) meta.retryAfterSec = seconds;
+    if (provider === "groq" && /seconds of audio per hour|audio seconds per hour|\bASPH\b/i.test(detail)) {
+      return createAppError("ASR_GROQ_AUDIO_QUOTA", "Groq 本小时音频额度已用尽，请等待额度恢复或切换转录服务。", meta);
+    }
+    if (/insufficient_quota|quota exceeded|exceeded your current quota|配额已用尽/i.test(detail)) {
+      return createAppError("HTTP_429_INSUFFICIENT_QUOTA", "转录服务额度已用尽，请检查账户配额。", meta);
+    }
+    if (/queue_exceeded|queue.*(?:full|overload)|队列已满/i.test(detail)) {
+      return createAppError("HTTP_429_QUEUE_EXCEEDED", "转录服务排队人数过多，请稍后重试。", meta);
+    }
+    return createAppError("ASR_RATE_LIMIT", "转录服务限流，请稍后重试。", meta);
+  }
+  if (status === 408 || status === 504) return createAppError("ASR_REQUEST_TIMEOUT", "转录请求超时，请稍后重试。", meta);
+  if (status === 413) return createAppError("ASR_FILE_TOO_LARGE", "音频超过转录服务的大小限制。", meta);
+  if (provider === "siliconflow" && isSiliconFlowAsrModelUnavailable(status, detail)) {
+    return createAppError("ASR_SILICONFLOW_MODEL_UNAVAILABLE", "硅基流动转录模型不可用", meta);
+  }
+  return createAppError("ASR_PROVIDER_FAILED", `转录服务请求失败（HTTP ${status}），请检查转录设置后重试。`, meta);
+}
+
+export async function requestAsrResponse(url, init, { provider, signal, timeoutMs = 120000, tryNextRegion, onHeaders } = {}) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort("cancelled");
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+  try {
+    if (controller.signal.aborted) throw createAppError("ABORTED", "已停止转录");
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      if (tryNextRegion?.(response.status, detail)) return null;
+      const error = createAsrHttpError(provider, response.status, detail, response.headers.get("retry-after"));
+      await onHeaders?.(response, error.retryAfterSec);
+      throw error;
+    }
+    await onHeaders?.(response);
+    const data = await response.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw createAppError("ASR_PROVIDER_INVALID_RESPONSE", "转录服务返回的数据格式异常");
+    }
+    return { data, headers: response.headers, status: response.status };
+  } catch (error) {
+    if (controller.signal.reason === "timeout") {
+      throw createAppError("ASR_REQUEST_TIMEOUT", "转录请求超时，请稍后重试", { timeoutMs });
+    }
+    if (signal?.aborted) throw createAppError("ABORTED", "已停止转录");
+    if (error?.name === "AbortError" || Number(error?.code) === 20 || /BodyStreamBuffer was aborted/i.test(error?.message)) {
+      throw createAppError("ASR_STREAM_INTERRUPTED", "音频数据传输中断，请检查网络后重试");
+    }
+    if (error instanceof SyntaxError) throw createAppError("ASR_PROVIDER_INVALID_RESPONSE", "转录服务返回的数据格式异常");
+    if (error?.code) throw error;
+    throw createAppError("ASR_PROVIDER_NETWORK_ERROR", "提交转录请求时连接失败，请检查网络后重试");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
 }
 
 export function inferErrorCode(error) {

@@ -211,7 +211,7 @@
     function renderCustomHeadersEditor() {
         return `<div class="custom-headers-editor" data-custom-header-editor>
             <label>自定义请求头</label>
-            <small class="custom-headers-hint">仅发送至当前域名。可用 {{sessionId}} 生成会话 ID。</small>
+            <small class="custom-headers-hint">仅在服务商要求时填写，保存后仅对当前域名生效。值填 {{sessionId}} 可自动生成会话 ID。</small>
             <div data-custom-header-rows></div>
             <button type="button" class="panel-btn ghost" data-custom-header-add>＋ 添加请求头</button>
             <small role="status" data-custom-header-status></small>
@@ -422,7 +422,47 @@
         ]
     };
 
+    function readCustomAsr(root, prefix, normalize) {
+        const value = field => root.querySelector(`#${prefix}-custom-asr-${field}`)?.value.trim() || "";
+        const customAsrBaseUrl = normalize(value("base-url"));
+        if (customAsrBaseUrl) {
+            const url = new URL(customAsrBaseUrl);
+            if (url.username || url.password || url.search || url.hash || /\/(?:models|audio\/transcriptions)\/*$/i.test(url.pathname)) {
+                throw new Error("转录 Base URL 只填基础地址，不要包含凭据、参数或接口路径");
+            }
+        }
+        return { customAsrBaseUrl, customAsrModel: value("model"), customAsrApiKey: value("key") };
+    }
+
+    function renderCustomAsr(prefix, settings, escapeHtml, secretField) {
+        const id = prefix + "-custom-asr";
+        const action = prefix === "setting" ? "authorize-custom-asr-origin" : "settings-authorize-custom-asr-origin";
+        return `<div class="field"><label for="${id}-base-url">Base URL</label>
+            <input id="${id}-base-url" type="text" value="${escapeHtml(settings.customAsrBaseUrl || "")}" placeholder="http://localhost:8000/v1"></div>
+            <button type="button" class="panel-btn ghost" data-action="${action}">授权当前域名</button>
+            <div class="field"><label>API Key（可选）</label>
+            ${secretField(id + "-key", settings.customAsrApiKey || "", "本地免密服务可留空")}</div>
+            <div class="field"><label for="${id}-model">ASR 模型</label>
+            <input id="${id}-model" type="text" value="${escapeHtml(settings.customAsrModel || "")}" placeholder="例如 whisper-1"></div>
+            <small>音频将发送到此地址的 /audio/transcriptions。使用 JSON 文本结果，无时间戳。更改地址会清空密钥。</small>`;
+    }
+
+    const BUILTIN_ANNOUNCEMENTS = Object.freeze([Object.freeze({
+        key: "modelscope_magicube_2026_08",
+        title: "ModelScope 免费额度机制更新",
+        summary: "ModelScope 免费额度机制更新，点击查看",
+        content: "modelscope目前更新了调用机制，取消了每天自动刷新的调用额度，而是改为魔粒兑换免费额度，每日登录赠送200魔粒（约等于200次调用），如您频繁出现额度不足的提示，请登录 ModelScope 个人中心即可刷新每日免费调用额度，祝调用愉快！",
+        linkUrl: "https://modelscope.cn/my/overview",
+        linkLabel: "前往 ModelScope",
+        showBanner: true,
+        publishedAt: "2026-08-08T00:00:00+08:00",
+        updatedAt: "2026-08-08T00:00:00+08:00"
+    })]);
+
     globalThis.BilitatoContentSettings = {
+        BUILTIN_ANNOUNCEMENTS,
+        readCustomAsr,
+        renderCustomAsr,
         providerModelPresets,
         DEFAULT_PROMPT_SETTINGS,
         TASK_PROMPTS_DEFAULT,

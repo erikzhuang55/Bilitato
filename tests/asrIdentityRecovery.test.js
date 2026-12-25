@@ -78,6 +78,57 @@ describe("initial ASR audio selection", () => {
     });
 });
 
+describe("ASR preparation", () => {
+    function prepare(asrProvider = "groq") {
+        const audio = Promise.withResolvers();
+        const check = Promise.withResolvers();
+        const operationController = new AbortController();
+        const provider = {
+            extractAudioSourceFromTab: vi.fn(() => audio.promise),
+            ensureGroqConnectivity: vi.fn(() => check.promise)
+        };
+        const context = {
+            asrProvider, operationController, scope, bvid: scope.bvid, cid: scope.cid,
+            tabId: 1, payload: scope, asrApiKey: "test", asrBaseUrl: "https://example.com",
+            normalizeBvid: value => value, createUserAbortedError: () => new Error("cancelled")
+        };
+        const block = source.slice(source.indexOf("const selectAudio = async () =>"),
+            source.indexOf("const activeIdentity = await getTabState(tabId)", source.indexOf("const selectAudio = async () =>")));
+        const run = Function(...Object.keys(context), `return (async () => { let media; ${block} return media; })();`);
+        const result = run.call(provider, ...Object.values(context));
+        return { audio, check, provider, result, signal: operationController.signal };
+    }
+
+    it("starts both Groq checks immediately and waits for authorization", async () => {
+        const { audio, check, provider, result } = prepare();
+        expect(provider.extractAudioSourceFromTab).toHaveBeenCalledOnce();
+        expect(provider.ensureGroqConnectivity).toHaveBeenCalledOnce();
+        audio.resolve({ url: "test", cid: scope.cid });
+        const ready = vi.fn();
+        result.then(ready);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(ready).not.toHaveBeenCalled();
+        check.resolve(200);
+        await expect(result).resolves.toMatchObject({ cid: scope.cid });
+    });
+
+    it.each(["audio", "check"])("cancels the sibling and keeps the original %s failure", async failed => {
+        const task = prepare();
+        const error = new Error(failed);
+        task[failed].reject(error);
+        await expect(task.result).rejects.toBe(error);
+        expect(task.signal.aborted).toBe(true);
+        task[failed === "check" ? "audio" : "check"].resolve();
+    });
+
+    it.each(["mimo", "siliconflow"])("skips Groq checks for %s", async providerName => {
+        const { provider, result, audio } = prepare(providerName);
+        audio.resolve({ url: "test", cid: scope.cid });
+        await expect(result).resolves.toMatchObject({ cid: scope.cid });
+        expect(provider.ensureGroqConnectivity).not.toHaveBeenCalled();
+    });
+});
+
 describe("ASR audio identity recovery", () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());

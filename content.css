@@ -3904,6 +3904,16 @@ input[type="range"]:active::-webkit-slider-thumb {
     padding: 8px 10px;
 }
 
+.settings-provider-row:has([data-register-kind="asr"][hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+#settings-asr-custom-wrap > .field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+}
+
 .settings-asr-provider-fields {
     display: grid;
     grid-template-columns: 1fr;

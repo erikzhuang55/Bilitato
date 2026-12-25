@@ -21,6 +21,26 @@ afterEach(() => {
 });
 
 describe("supabaseClient", () => {
+  it("retries a malformed PostgREST query once with the original filters", async () => {
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('{"code":"PGRST100"}', { status: 400 }))
+      .mockResolvedValueOnce(new Response('[{"id":1}]'));
+    const rows = await supabaseSelect(settings, "feedback", { client_id: "eq.example", limit: 20 });
+    expect(rows).toEqual([{ id: 1 }]);
+    const [[original], [retry, init]] = globalThis.fetch.mock.calls;
+    expect(retry).toBe(original);
+    expect(retry).toContain("client_id=eq.example&limit=20");
+    expect(init).toMatchObject({ method: "GET", cache: "no-store", redirect: "error" });
+  });
+
+  it.each([["PGRST100", 2], ["PGRST102", 1]])("bounds retries for %s", async (code, calls) => {
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify({ code }), { status: 400 }));
+    await expect(supabaseSelect(settings, "extension_versions")).rejects.toMatchObject({ status: 400 });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(calls);
+    await expect(supabaseWrite(settings, "feedback", {})).rejects.toMatchObject({ status: 400 });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(calls + 1);
+  });
+
   it("uses a two second default request timeout", () => {
     expect(DEFAULT_SUPABASE_REQUEST_TIMEOUT_MS).toBe(2000);
   });

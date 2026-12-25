@@ -27,7 +27,7 @@
     "fflate": "^0.8.2",
     "husky": "^9.1.7",
     "supabase": "^2.113.0",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.11"
   },
   "dependencies": {
     "@ffmpeg/core": "^0.12.10",

@@ -23,15 +23,13 @@ def website_views(db, records) -> dict:
         """, [version, version])
         db.execute("""
           CREATE OR REPLACE TEMP TABLE site_active AS
-          SELECT stat_date AS day,user_key FROM site_activity
-          UNION SELECT day,user_key FROM events,period
-            WHERE day BETWEEN least(start_day,end_day-29) AND end_day AND (?='' OR extension_version=?)
-          UNION SELECT stat_date,user_key FROM usage_daily_unique_users,period
-            WHERE stat_date BETWEEN least(start_day,end_day-29) AND end_day AND (?='' OR extension_version=?)
-        """, [version, version, version, version])
+          SELECT DISTINCT day,user_key FROM activity_by_version,period
+          WHERE day BETWEEN least(start_day,end_day-29) AND end_day
+            AND user_key IS NOT NULL AND (?='' OR extension_version=?)
+        """, [version, version])
         db.execute("""
           CREATE OR REPLACE TEMP TABLE site_terminal AS
-          SELECT *, coalesce(task_id,id) AS task_key, CASE
+          SELECT *, CASE
             WHEN event_name='task_success' THEN 'success'
             WHEN event_name='task_partial' THEN 'partial_success'
             WHEN event_name='task_cancelled' OR status='cancelled' OR upper(error_code) IN ('ABORTED','USER_CANCELLED') THEN 'cancelled'
@@ -41,11 +39,8 @@ def website_views(db, records) -> dict:
               THEN 'provider_service_failed'
             WHEN failure_class IN ('plugin_logic_failed','provider_service_failed','user_config_failed','cancelled','partial_success') THEN failure_class
             ELSE 'plugin_logic_failed' END AS result
-          FROM site_events WHERE event_name IN ('task_success','task_partial','task_failed','task_cancelled','task_blocked')
-          QUALIFY row_number() OVER (PARTITION BY user_key,feature_name,coalesce(task_id,id) ORDER BY created_at DESC,id DESC)=1;
-          CREATE OR REPLACE TEMP TABLE site_starts AS
-          SELECT DISTINCT user_key,feature_name,task_id AS task_key FROM site_events
-          WHERE event_name='task_started' AND task_id IS NOT NULL;
+          FROM final_tasks('site_events');
+          CREATE OR REPLACE TEMP TABLE site_starts AS SELECT * FROM first_starts('site_events');
           CREATE OR REPLACE TEMP TABLE site_recovery AS
           SELECT user_key,feature_name,task_id AS task_key,coalesce(nullif(strategy,''),'unknown') AS strategy,
             status,duration_ms,token_count FROM site_events WHERE event_name='task_recovery_finished' AND task_id IS NOT NULL;
@@ -99,7 +94,7 @@ def website_views(db, records) -> dict:
             count(*) FILTER(WHERE result='user_config_failed') AS user_config_failed,
             count(*) FILTER(WHERE result='cancelled') AS cancelled FROM site_terminal GROUP BY feature_name),
           starts AS (SELECT feature_name,count(*) AS started FROM site_starts GROUP BY feature_name)
-          SELECT coalesce(c.feature_name,s.feature_name) AS feature,coalesce(s.started,c.total,0) AS started,
+          SELECT coalesce(c.feature_name,s.feature_name) AS feature,coalesce(s.started,0) AS started,
             coalesce(c.success,0) AS success,coalesce(c.partial_success,0) AS partial_success,
             coalesce(c.plugin_logic_failed,0) AS plugin_logic_failed,coalesce(c.provider_service_failed,0) AS provider_service_failed,
             coalesce(c.user_config_failed,0) AS user_config_failed,coalesce(c.cancelled,0) AS cancelled,
@@ -129,14 +124,13 @@ def website_views(db, records) -> dict:
             round(100.0*successes/nullif(attempts,0),1) AS success_rate_percent FROM grouped ORDER BY attempts DESC,strategy
         """)
         trend = records(db, """
-          WITH daily AS (SELECT stat_date,count(DISTINCT user_key) AS dau,
-            coalesce(sum(event_count) FILTER(WHERE event_name='task_started'),0) AS task_volume,
-            round(100.0*coalesce(sum(event_count) FILTER(WHERE event_name='task_success'),0)/nullif(sum(event_count)
-              FILTER(WHERE event_name IN ('task_success','task_partial','task_failed','task_cancelled','task_blocked')),0),1) AS task_success_rate_percent
-            FROM site_activity GROUP BY stat_date)
+          WITH daily AS (SELECT day,count(*) AS dau FROM site_active GROUP BY day),
+          volumes AS (SELECT day,count(*) AS task_volume FROM site_starts GROUP BY day),
+          rates AS (SELECT day,round(100.0*count(*) FILTER(WHERE result='success')/count(*),1)
+            AS task_success_rate_percent FROM site_terminal GROUP BY day)
           SELECT calendar.day::date AS date,coalesce(dau,0) AS dau,coalesce(task_volume,0) AS task_volume,task_success_rate_percent
           FROM period,LATERAL generate_series(start_day,end_day,INTERVAL 1 DAY) calendar(day)
-          LEFT JOIN daily ON daily.stat_date=calendar.day ORDER BY date
+          LEFT JOIN daily USING(day) LEFT JOIN volumes USING(day) LEFT JOIN rates USING(day) ORDER BY date
         """)
         model_rows = records(db, """
           WITH requests AS (SELECT user_key,feature_name,task_id AS task_key,provider,model,duration_ms,token_count,

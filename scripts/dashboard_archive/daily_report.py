@@ -3,7 +3,7 @@
 from datetime import date, datetime, timedelta, timezone
 import json
 
-from snapshot import records
+from snapshot import prepare_metrics, records
 from source import SOURCES
 
 KEY = "v1/reports/daily-report.json"
@@ -12,14 +12,13 @@ KEY = "v1/reports/daily-report.json"
 def build(db, day: date, days: int) -> dict:
     if days not in (30, 90):
         raise ValueError("Unexpected reporting window")
+    prepare_metrics(db)
     db.execute("CREATE OR REPLACE TEMP TABLE clock AS SELECT ?::date AS d", [day])
     db.execute("""
         CREATE OR REPLACE TEMP VIEW report_events AS
-          SELECT *, timezone('Asia/Shanghai', created_at)::date AS day FROM usage_events;
+          SELECT events.* FROM events,clock WHERE day<=d;
         CREATE OR REPLACE TEMP TABLE activity AS
-          SELECT stat_date AS day, user_key FROM usage_activity_daily
-          UNION SELECT day, user_key FROM report_events
-          UNION SELECT stat_date, user_key FROM usage_daily_unique_users;
+          SELECT active_days.* FROM active_days,clock WHERE day<=d;
         CREATE OR REPLACE TEMP TABLE registry AS
           SELECT user_key,min(first_day) first_day,min(install_day) install_day FROM (
             SELECT user_key,first_day,install_day FROM users
@@ -27,10 +26,7 @@ def build(db, day: date, days: int) -> dict:
             UNION ALL SELECT user_key,day,day FROM report_events WHERE event_name='extension_installed'
           ) GROUP BY user_key;
         CREATE OR REPLACE TEMP TABLE outcomes AS
-          SELECT * FROM report_events WHERE task_id IS NOT NULL AND event_name IN
-          ('task_success','task_failed','task_partial','task_cancelled','task_blocked')
-          QUALIFY row_number() OVER (PARTITION BY day,user_key,feature_name,task_id
-                                    ORDER BY created_at DESC,id DESC)=1;
+          SELECT * FROM final_tasks('report_events');
     """)
     daily = records(db, """
       WITH a AS (
@@ -78,9 +74,8 @@ def build(db, day: date, days: int) -> dict:
       FROM outcomes,clock WHERE day=d GROUP BY feature_name ORDER BY terminals DESC
     """)
     usage = records(db, """
-      SELECT feature_name,count(DISTINCT user_key) started_uv,count(DISTINCT (user_key, task_id))
-        FILTER(WHERE task_id IS NOT NULL) started_tasks FROM report_events,clock
-      WHERE day=d AND event_name='task_started' GROUP BY feature_name
+      SELECT feature_name,count(DISTINCT user_key) started_uv,count(*) started_tasks
+      FROM first_starts('report_events'),clock WHERE day=d GROUP BY feature_name
     """)
     models = records(db, """
       SELECT provider,model,extension_version,count(*) terminals FROM outcomes,clock
@@ -112,25 +107,19 @@ def build(db, day: date, days: int) -> dict:
         if any((day-d).days<n for d in missing):
             stats[key] = None
     return dict(schema_version=1,through_date=day,generated_at=datetime.now(timezone.utc).isoformat(),
-                timezone="Asia/Shanghai",archive_through=day-timedelta(days=1),
+                timezone="Asia/Shanghai",archive_through=day,
                 missing_days=sorted(missing),windows=windows,retention=cohorts,stats=stats,
                 daily=[r for r in daily if r['day'] not in missing and (day-r['day']).days<days],
                 features=tasks,starts=usage,models_top30=models)
 
 
 def publish(db, storage, dsn, work, day, days, api):
-    # The previous snapshot loaded through T-2. Never register the provisional day.
     counts = {}
-    with api.db_connect(dsn) as connection:
-        for source in SOURCES:
-            path = work / f"report-{source.table}.jsonl"
-            count = api.extract(connection, storage.budget, source, day, path)
-            counts[source.table] = count
-            if count:
-                types = {name: kind for name, kind, _ in source.columns}
-                db.execute(f"INSERT INTO {source.table} SELECT * FROM read_json(?, columns=?)",
-                           [str(path), types])
-            path.unlink()
+    for source in SOURCES:
+        clock = "timezone('Asia/Shanghai',created_at)::date" if source.table == "usage_events" else "stat_date"
+        counts[source.table] = db.execute(
+            f"SELECT count(*) FROM {source.table} WHERE {clock}=?", [day]
+        ).fetchone()[0]
     if not counts['usage_events'] or not counts['usage_activity_daily']:
         raise api.ArchiveError("Daily report lacks current event or activity rows")
     report = build(db, day, days)

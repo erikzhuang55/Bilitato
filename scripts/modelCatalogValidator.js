@@ -12,6 +12,11 @@ const BEIJING_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai'
 const MAX_ATTEMPTS = 3;
 const MAX_RETRY_WAIT_MS = 30_000;
 const EXCLUDED_MODEL_IDS = new Set([
+  'Qwen/Qwen3.5-122B-A10B',
+  'Qwen/Qwen3.5-27B',
+  'Qwen/Qwen3.5-35B-A3B',
+  'Qwen/Qwen3.5-397B-A17B',
+  'deepseek-ai/DeepSeek-V4-Pro-0813',
   'ZhipuAI/GLM-4.7-Flash',
   'deepseek-ai/DeepSeek-V4-Flash-0731',
   'deepseek-ai/DeepSeek-V4-Pro',

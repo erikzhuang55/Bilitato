@@ -32,14 +32,12 @@ describe('model catalog validator', () => {
 
   it('discovers text models outside the original publishers and skips specialist models', () => {
     expect(isTargetTextModel('deepseek-ai/DeepSeek-V4.1-Flash-1017')).toBe(true);
-    expect(isTargetTextModel('deepseek-ai/DeepSeek-V4-Pro-0813')).toBe(true);
     expect(isTargetTextModel('meituan-longcat/LongCat-Flash-Chat')).toBe(true);
     expect(isTargetTextModel('MiniMax/MiniMax-M3.1-Flash')).toBe(true);
     expect(isTargetTextModel('mistralai/Mistral-Large-Instruct-2407')).toBe(true);
     expect(isTargetTextModel('ZhipuAI/GLM-5.2')).toBe(true);
     expect(isTargetTextModel('ZhipuAI/GLM-4.7-Flash')).toBe(false);
     expect(isTargetTextModel('Qwen/Qwen3.8-Flash-Next')).toBe(true);
-    expect(isTargetTextModel('Qwen/Qwen3.5-397B-A17B')).toBe(true);
     expect(isTargetTextModel('Qwen/Qwen-Image-Edit')).toBe(false);
     expect(isTargetTextModel('MusePublic/Qwen-Image-Edit')).toBe(false);
     expect(isTargetTextModel('XingChen-AGI/Xing4.1-Preview')).toBe(true);
@@ -48,6 +46,11 @@ describe('model catalog validator', () => {
   });
 
   it.each([
+    'Qwen/Qwen3.5-122B-A10B',
+    'Qwen/Qwen3.5-27B',
+    'Qwen/Qwen3.5-35B-A3B',
+    'Qwen/Qwen3.5-397B-A17B',
+    'deepseek-ai/DeepSeek-V4-Pro-0813',
     'deepseek-ai/DeepSeek-V4-Flash-0731',
     'deepseek-ai/DeepSeek-V4-Pro',
     'deepseek-ai/DeepSeek-V4.1-Flash',
@@ -163,7 +166,7 @@ describe('model catalog validator', () => {
 
   it.each([[401, false], [401, true], [403, false]])('handles HTTP %i without stopping healthy runs (global=%s)', async (httpStatus, globalFailure) => {
     const affected = 'Qwen/Qwen3.8-Flash-Next';
-    const reference = 'deepseek-ai/DeepSeek-V4-Pro-0813';
+    const reference = 'deepseek-ai/DeepSeek-V4.1-Flash-1017';
     const candidate = 'AnotherVendor/GeneralChat';
     const unavailable = 'AnotherVendor/UnavailableChat';
     const requests = [];

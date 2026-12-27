@@ -86,7 +86,7 @@ export function parseJsonContent(content) {
 
 export function classifyProbeResults(results) {
   if (results.every((result) => result.status === 'ok')) return 'available';
-  const priority = ['auth_error', 'quota_exhausted', 'rate_limited', 'unavailable', 'degraded', 'incompatible'];
+  const priority = ['auth_error', 'quota_exhausted', 'forbidden', 'rate_limited', 'unavailable', 'degraded', 'incompatible'];
   return priority.find((status) => results.some((result) => result.status === status)) || 'incompatible';
 }
 
@@ -108,9 +108,10 @@ function sanitizeError(value) {
 }
 
 function classifyHttpFailure(status, body) {
-  if ([400, 402, 403, 429].includes(status)
+  if (status === 403) return 'forbidden';
+  if ([400, 402, 429].includes(status)
     && /insufficient[_ -]?(?:quota|balance)|(?:quota|balance|magicubes?).{0,30}(?:exhausted|exceeded|insufficient|used up)|余额不足|额度不足|额度已用完|魔粒不足/i.test(body)) return 'quota_exhausted';
-  if (status === 401 || status === 403) return 'auth_error';
+  if (status === 401) return 'auth_error';
   if (status === 429) return 'rate_limited';
   if (status >= 500) return 'degraded';
   if (status === 404 || /no provider supported|model.{0,30}(not found|does not exist|不存在)/i.test(body)) return 'unavailable';
@@ -355,11 +356,12 @@ export async function runValidator({ dryRun = false } = {}) {
   if (!catalog.length) throw new Error('ModelScope 推理目录为空，本次跳过模型状态变更');
 
   const state = await readStateFile(statePath);
-  const discovered = catalog.filter(isTargetTextModel);
-  const trackedCandidates = state.candidates.filter((row) => isTargetTextModel(row.model_id));
+  const ignored = new Set(state.candidates.filter(row => row.last_error_code === 'http_403').map(row => row.model_id));
+  const discovered = catalog.filter(id => isTargetTextModel(id) && !ignored.has(id));
+  const trackedCandidates = state.candidates.filter(row => isTargetTextModel(row.model_id) && !ignored.has(row.model_id));
   const candidateById = new Map(trackedCandidates.map((row) => [row.model_id, row]));
   const catalogDiff = diffCatalog(catalog, state.catalog ?? []);
-  const presets = new Set(PROVIDERS.modelscope.models.filter(isTargetTextModel));
+  const presets = new Set(PROVIDERS.modelscope.models.filter(id => isTargetTextModel(id) && !ignored.has(id)));
   const eligible = discovered.filter((id) => {
     const days = candidateById.get(id)?.days;
     return !presets.has(id) && (days?.lastOutcome !== 'failure' || days.count < 3);
@@ -378,32 +380,52 @@ export async function runValidator({ dryRun = false } = {}) {
     return true;
   }
 
-  let accountBlocked = false;
+  let accountBlocker = null;
+  const successfulModels = new Set();
+  const previousAvailable = trackedCandidates.filter(row => row.status === 'available').map(row => row.model_id);
   async function validateTarget(model) {
-    if (accountBlocked) return null;
+    if (accountBlocker || ignored.has(model)) return null;
     const result = await validateModel({ baseUrl, apiKey, model, timeoutMs, takeRetry });
-    if (['auth_error', 'quota_exhausted'].includes(result.status)) accountBlocked = true;
+    if (result.status === 'forbidden') {
+      ignored.add(model);
+      return null;
+    }
+    if (result.status === 'available') successfulModels.add(model);
+    if (result.status === 'quota_exhausted') accountBlocker = 'quota_exhausted';
+    if (result.status === 'auth_error' && !accountBlocker) {
+      const references = [...new Set([...successfulModels, ...previousAvailable, ...presets])]
+        .filter(id => id !== model && !ignored.has(id));
+      const reference = references.find(id => id.split('/')[0] !== model.split('/')[0]) || references[0];
+      if (reference) {
+        const check = await retryProbe({ baseUrl, apiKey, model: reference, kind: 'text', timeoutMs, takeRetry });
+        if (check.status === 'forbidden') ignored.add(reference);
+        result.authCheck = { model: reference, status: check.status, errorCode: check.errorCode || null };
+        if (check.status === 'auth_error' || check.status === 'quota_exhausted') accountBlocker = check.status;
+      }
+    }
     return { model, ...result };
   }
 
-  const validations = [];
+  const results = [];
   if (targets.length) {
-    validations.push(await validateTarget(targets[0]));
-    if (!accountBlocked) {
+    const first = await validateTarget(targets[0]);
+    if (first) results.push(first);
+    if (!accountBlocker) {
       const remaining = await mapWithConcurrency(targets.slice(1), concurrency, validateTarget);
-      validations.push(...remaining.filter(Boolean));
+      results.push(...remaining.filter(Boolean));
     }
   }
 
-  const authFailed = validations.some((item) => item.status === 'auth_error');
-  const quotaExhausted = validations.some((item) => item.status === 'quota_exhausted');
+  const validations = results.filter(item => !ignored.has(item.model));
   const systemicFailure = hasSystemicFailure(validations);
-  const runBlocker = authFailed ? 'auth_error' : quotaExhausted ? 'quota_exhausted' : systemicFailure ? 'provider_outage' : null;
+  const runBlocker = accountBlocker || (systemicFailure ? 'provider_outage' : null);
   const rows = [];
   for (const validation of validations) {
     const previous = candidateById.get(validation.model);
     const deferred = validation.probes.some((probe) => probe.retryDeferred);
-    const outcome = runBlocker || deferred ? 'skip' : validation.status === 'available' ? 'success' : 'failure';
+    const skipCount = deferred || ['rate_limited', 'auth_error', 'quota_exhausted'].includes(validation.status)
+      || (runBlocker && validation.status === 'degraded');
+    const outcome = skipCount ? 'skip' : validation.status === 'available' ? 'success' : 'failure';
     const days = updateModelDays(previous?.days, day, outcome);
     rows.push({
       provider: PROVIDER,
@@ -418,7 +440,7 @@ export async function runValidator({ dryRun = false } = {}) {
       latency_ms: validation.latencyMs,
       last_error_code: validation.errorCode,
       last_error_message: validation.errorMessage,
-      last_check: { probes: validation.probes },
+      last_check: { probes: validation.probes, ...(validation.authCheck ? { authCheck: validation.authCheck } : {}) },
     });
   }
 
@@ -434,7 +456,8 @@ export async function runValidator({ dryRun = false } = {}) {
   const nextStateById = new Map(trackedCandidates.map((row) => [row.model_id, row]));
   for (const row of rows) nextStateById.set(row.model_id, row);
 
-  const stateCandidates = [...nextStateById.values()];
+  const stateCandidates = [...nextStateById.values()].filter(row => !ignored.has(row.model_id));
+  for (const model_id of ignored) stateCandidates.push({ model_id, last_error_code: 'http_403' });
   const readyForReview = stateCandidates.filter(({ model_id: id, status, days }) =>
     !presets.has(id) && discovered.includes(id) && status === 'available' && days?.lastOutcome === 'success' && days.count >= 2
   ).map((row) => row.model_id);
@@ -458,7 +481,7 @@ export async function runValidator({ dryRun = false } = {}) {
       unavailable: unavailable.length,
     },
     discovered,
-    added: state.catalog ? catalogDiff.added : [],
+    added: state.catalog ? catalogDiff.added.filter(id => !ignored.has(id)) : [],
     missing: catalogDiff.missing,
     readyForReview,
     suggestedRemovals,

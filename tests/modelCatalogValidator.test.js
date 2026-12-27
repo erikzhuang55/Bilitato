@@ -160,4 +160,67 @@ describe('model catalog validator', () => {
     expect(() => validateModelScopeApiKey('复制到剪贴板')).toThrow('请只复制 ModelScope 访问令牌本身');
     expect(() => validateModelScopeApiKey('token with spaces')).toThrow('请只复制 ModelScope 访问令牌本身');
   });
+
+  it.each([[401, false], [401, true], [403, false]])('handles HTTP %i without stopping healthy runs (global=%s)', async (httpStatus, globalFailure) => {
+    const affected = 'Qwen/Qwen3.8-Flash-Next';
+    const reference = 'deepseek-ai/DeepSeek-V4-Pro-0813';
+    const candidate = 'AnotherVendor/GeneralChat';
+    const unavailable = 'AnotherVendor/UnavailableChat';
+    const requests = [];
+    const directory = await mkdtemp(join(tmpdir(), 'model-auth-'));
+    const statePath = join(directory, 'state.json');
+    const server = createServer(async (request, response) => {
+      if (request.url === '/models') {
+        response.end(JSON.stringify({ data: [affected, reference, candidate, unavailable].map(id => ({ id })) }));
+        return;
+      }
+      let raw = '';
+      for await (const part of request) raw += part;
+      const body = JSON.parse(raw);
+      requests.push(body.model);
+      if (globalFailure || body.model === affected) {
+        response.writeHead(httpStatus).end('{"msg":"access denied"}');
+      } else if (body.model === unavailable) {
+        response.writeHead(404).end('{}');
+      } else if (body.stream) {
+        response.end('data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n');
+      } else {
+        const content = body.messages[0].content.includes('JSON') ? '{"ok":true,"items":[{"id":1}]}' : 'OK';
+        response.end(JSON.stringify({ choices: [{ message: { content } }] }));
+      }
+    });
+    try {
+      await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
+      await writeFile(statePath, JSON.stringify({ catalog: [affected, reference], candidates: [
+        { model_id: reference, status: 'available', last_checked_at: '2026-01-02T00:00:00Z' },
+      ] }));
+      const script = fileURLToPath(new URL('../scripts/modelCatalogValidator.js', import.meta.url));
+      await promisify(execFile)(process.execPath, [script], { cwd: directory, env: {
+        ...process.env, MODELSCOPE_BASE_URL: 'http://127.0.0.1:' + server.address().port,
+        MODELSCOPE_API_KEY: 'fixture', MODEL_VALIDATOR_STATE_PATH: statePath, MODEL_VALIDATOR_MAX_VALIDATIONS: '20',
+      } });
+      const report = JSON.parse(await readFile(join(directory, 'model-catalog-report.json'), 'utf8'));
+      expect(report.runBlocker).toBe(globalFailure ? 'auth_error' : null);
+      expect(requests.includes(candidate)).toBe(!globalFailure);
+      const rejected = report.validations.find(item => item.errorCode === `http_${httpStatus}`);
+      if (httpStatus === 403) {
+        expect(rejected).toBeUndefined();
+        expect(report.stateCandidates.find(item => item.model_id === affected)).toEqual({ model_id: affected, last_error_code: 'http_403' });
+        await writeFile(statePath, JSON.stringify({ catalog: report.catalog, candidates: report.stateCandidates }));
+        requests.length = 0;
+        await promisify(execFile)(process.execPath, [script], { cwd: directory, env: {
+          ...process.env, MODELSCOPE_BASE_URL: 'http://127.0.0.1:' + server.address().port,
+          MODELSCOPE_API_KEY: 'fixture', MODEL_VALIDATOR_STATE_PATH: statePath,
+        } });
+        expect(requests).not.toContain(affected);
+      } else {
+        expect(rejected.authCheck.status).toBe(globalFailure ? 'auth_error' : 'ok');
+        expect(report.stateCandidates.find(item => item.model_id === rejected.model).consecutive_failures).toBe(0);
+      }
+      if (!globalFailure) expect(report.stateCandidates.find(item => item.model_id === unavailable).consecutive_failures).toBe(1);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });

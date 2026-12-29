@@ -145,6 +145,11 @@ function buildRelease(target) {
 
   files.forEach((file) => copyRequiredFile(file, releaseDir));
   directories.forEach((directory) => copyRequiredDirectory(directory, releaseDir));
+  const hierarchyDir = "node_modules/d3-hierarchy";
+  mkdirSync(join(releaseDir, hierarchyDir, "dist"), { recursive: true });
+  for (const path of ["LICENSE", "dist/d3-hierarchy.min.js"]) {
+    copyFileSync(join(rootDir, hierarchyDir, path), join(releaseDir, hierarchyDir, path));
+  }
   writeTargetManifest(target, releaseDir);
   writeStoreConfig(target, releaseDir);
 

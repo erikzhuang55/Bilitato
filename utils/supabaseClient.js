@@ -39,13 +39,20 @@ function appendSearchParams(url, params = {}) {
 export async function supabaseSelect(settings, tableName, params = {}, options = {}) {
   const table = encodeURIComponent(String(tableName || "").trim());
   const url = appendSearchParams(new URL(buildRestUrl(settings, table)), params);
-  const result = await requestJson(url.toString(), {
+  const request = {
     method: "GET",
     headers: buildSupabaseHeaders(settings, { Accept: "application/json", ...(options.headers || {}) }),
     requestName: options.requestName || `supabase_select:${tableName}`,
     errorMessage: options.errorMessage,
     timeoutMs: resolveRequestTimeoutMs(options)
-  });
+  };
+  let result;
+  try {
+    result = await requestJson(url.toString(), request);
+  } catch (error) {
+    if (error.status !== 400 || !/"code"\s*:\s*"PGRST100"/.test(error.responseText)) throw error;
+    result = await requestJson(url.toString(), { ...request, cache: "no-store", redirect: "error" });
+  }
   return Array.isArray(result.data) ? result.data : [];
 }
 

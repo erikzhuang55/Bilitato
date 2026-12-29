@@ -13,14 +13,33 @@ def records(db, sql: str) -> list[dict]:
     return [dict(zip(fields, row, strict=True)) for row in query.fetchall()]
 
 
+def prepare_metrics(db) -> None:
+    db.execute("""
+      CREATE OR REPLACE TEMP VIEW events AS SELECT *, coalesce(task_id,id) AS task_key, timezone('Asia/Shanghai', created_at)::date AS day
+      FROM usage_events WHERE user_key IS NOT NULL;
+      CREATE OR REPLACE TEMP VIEW activity_by_version AS
+        SELECT stat_date AS day,user_key,extension_version FROM usage_activity_daily
+        UNION ALL SELECT day,user_key,extension_version FROM events
+        UNION ALL SELECT stat_date,user_key,extension_version FROM usage_daily_unique_users;
+      CREATE OR REPLACE TEMP VIEW active_days AS
+        SELECT DISTINCT day,user_key FROM activity_by_version WHERE user_key IS NOT NULL;
+      CREATE OR REPLACE TEMP MACRO final_tasks(input_table) AS TABLE
+        SELECT * FROM query_table(input_table) WHERE event_name IN
+          ('task_success','task_partial','task_failed','task_cancelled','task_blocked')
+        QUALIFY row_number() OVER (PARTITION BY user_key,feature_name,task_key ORDER BY created_at DESC,id DESC)=1;
+      CREATE OR REPLACE TEMP MACRO first_starts(input_table) AS TABLE
+        SELECT user_key,feature_name,task_key,min(day) AS day FROM query_table(input_table)
+        WHERE event_name='task_started' GROUP BY user_key,feature_name,task_key;
+    """)
+
+
 def snapshot(db, end: date, window_days: int = 30) -> dict:
+    prepare_metrics(db)
     db.execute("""
       CREATE OR REPLACE TEMP TABLE period AS
       SELECT ?::date AS end_day, ?::date - ?::integer AS start_day
     """, [end, end, window_days - 1])
     db.execute("""
-      CREATE OR REPLACE TEMP VIEW events AS SELECT *, timezone('Asia/Shanghai', created_at)::date AS day
-      FROM usage_events;
       CREATE OR REPLACE TEMP VIEW recent AS
         SELECT events.* FROM events, period WHERE day BETWEEN start_day AND end_day;
       CREATE OR REPLACE TEMP VIEW legacy_days AS SELECT stat_date AS day, count(DISTINCT user_key) AS dau,
@@ -30,10 +49,6 @@ def snapshot(db, end: date, window_days: int = 30) -> dict:
             ('task_success','task_partial','task_failed','task_cancelled','task_blocked')),0),1)
           AS task_success_rate_percent
         FROM usage_activity_daily GROUP BY stat_date;
-      CREATE OR REPLACE TEMP VIEW active_days AS
-        SELECT stat_date AS day, user_key FROM usage_activity_daily
-        UNION SELECT day, user_key FROM events
-        UNION SELECT stat_date, user_key FROM usage_daily_unique_users;
       CREATE OR REPLACE TEMP VIEW terminal AS SELECT *, CASE
            WHEN event_name = 'task_success' THEN 'success'
            WHEN event_name = 'task_partial' THEN 'partial_success'
@@ -41,12 +56,9 @@ def snapshot(db, end: date, window_days: int = 30) -> dict:
            WHEN event_name = 'task_cancelled' OR upper(error_code) IN ('ABORTED','USER_CANCELLED')
              THEN 'cancelled'
            ELSE coalesce(failure_class, 'failed') END AS outcome
-        FROM recent WHERE event_name IN
-          ('task_success','task_partial','task_failed','task_cancelled','task_blocked')
-        AND task_id IS NOT NULL
-        QUALIFY row_number() OVER (PARTITION BY user_key, feature_name, task_id ORDER BY created_at DESC, id DESC)=1;
+        FROM final_tasks('recent');
     """)
-    return {
+    result = {
         "schema_version": 1, "window_days": window_days, "through_date": str(end), "timezone": "Asia/Shanghai",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "overview": records(db, """
@@ -78,7 +90,7 @@ def snapshot(db, end: date, window_days: int = 30) -> dict:
         "growth_daily": records(db, """
           SELECT day, count(*) AS active_users, count(*) FILTER (WHERE first_day=day) AS first_observed_users,
             count(*) FILTER (WHERE first_day<day) AS returning_users
-          FROM active_days JOIN users USING (user_key), period
+          FROM active_days LEFT JOIN users USING (user_key), period
           WHERE day BETWEEN start_day AND end_day GROUP BY day ORDER BY day
         """),
         "features": records(db, """
@@ -110,11 +122,10 @@ def snapshot(db, end: date, window_days: int = 30) -> dict:
           FROM terminal GROUP BY ALL ORDER BY ALL
         """),
         "task_lifecycle": records(db, """
-          WITH starts AS (SELECT DISTINCT user_key,feature_name,task_id FROM recent
-                        WHERE event_name='task_started' AND task_id IS NOT NULL)
-          SELECT feature_name, count(*) AS started_tasks, count(t.task_id) AS with_terminal,
+          WITH starts AS (SELECT * FROM first_starts('recent'))
+          SELECT feature_name, count(*) AS started_tasks, count(t.task_key) AS with_terminal,
             count(*) FILTER (WHERE outcome='success') AS succeeded
-          FROM starts s LEFT JOIN terminal t USING(user_key,feature_name,task_id)
+          FROM starts s LEFT JOIN terminal t USING(user_key,feature_name,task_key)
           GROUP BY feature_name ORDER BY feature_name
         """),
         "errors": records(db, """
@@ -151,6 +162,28 @@ def snapshot(db, end: date, window_days: int = 30) -> dict:
         """),
         "website": website_views(db, records),
     }
+    check_metrics(result)
+    return result
+
+
+def check_metrics(result: dict) -> None:
+    overall = result["website"]["views"][0]
+    daily = {row["day"]: row["active_users"] for row in result["growth_daily"]}
+    if any(point["dau"] != daily.get(point["date"], 0) for point in overall["trend"]):
+        raise ValueError("Trend DAU differs from daily growth")
+    if any(result["overview"][key] != overall["overview"][key] for key in ("dau", "wau", "mau")):
+        raise ValueError("Active users differ between dashboard and overview")
+    starts = sum(row["started_tasks"] for row in result["task_lifecycle"])
+    if starts != sum(point["task_volume"] for point in overall["trend"]):
+        raise ValueError("Daily task starts differ from task lifecycle")
+    quality = result["task_quality"]
+    expected = sum(row["observed_terminal_tasks"] for row in quality)
+    successes = sum(row["successes"] for row in quality)
+    health = overall["task_health"]
+    outcomes = ("success", "partial_success", "plugin_logic_failed", "provider_service_failed", "user_config_failed", "cancelled")
+    if (expected != sum(row[key] for row in health for key in outcomes)
+            or successes != sum(row["success"] for row in health)):
+        raise ValueError("Final task totals differ between dashboard and task quality")
 
 
 def reconcile(new: list[dict], old: list[dict]) -> dict:

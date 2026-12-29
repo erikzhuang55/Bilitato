@@ -24,7 +24,8 @@ def test_partition_roundtrip_preserves_duplicates_and_rejects_wrong_count(tmp_pa
 
 def test_priority_and_budget_fail_closed():
     plan = partition_plan(date(2026, 12, 13), {"2026-12-05": {}})
-    assert plan[:4] == [date(2026, 12, 6), date(2026, 11, 12), date(2026, 11, 13), date(2026, 12, 11)]
+    assert plan[:5] == [date(2026, 12, 12), date(2026, 12, 11), date(2026, 12, 6),
+                        date(2026, 11, 12), date(2026, 11, 13)]
     assert len(plan) == len(set(plan)) == 14
     budget = Budget(10, 2)
     budget.query(9)
@@ -35,11 +36,79 @@ def test_priority_and_budget_fail_closed():
 
 def test_backfill_prefers_90_day_window_before_older_history():
     today = date(2026, 12, 14)
-    end = today - timedelta(days=2)
+    end = today - timedelta(days=1)
     archived = {str(end - timedelta(days=offset)): {} for offset in range(31)}
     for offset in (90, 91):
         archived[str(today - timedelta(days=offset))] = {}
-    assert partition_plan(today, archived)[0] == end - timedelta(days=87)
+    assert partition_plan(today, archived)[0] == end - timedelta(days=88)
+
+
+@pytest.mark.parametrize("ready", [False, None, True])
+def test_rollup_checked_before_claim(monkeypatch, ready):
+    from unittest.mock import MagicMock
+
+    storage = MagicMock()
+    storage.budget = Budget()
+    storage.get.return_value = None
+    storage.put.return_value = 409
+    connection = MagicMock()
+    connection.execute.return_value.fetchone.return_value = (ready,)
+    monkeypatch.setenv("BILITATO_STORAGE_KEY", "test")
+    monkeypatch.setenv("BILITATO_ARCHIVE_DSN", "test")
+    monkeypatch.setattr(archive, "Storage", lambda *_: storage)
+    monkeypatch.setattr(archive, "db_connect", lambda _: connection)
+    connection.__enter__.return_value = connection
+    with pytest.raises(ArchiveError, match="Daily claim" if ready else "rollup not confirmed"):
+        archive.run_batch(date(2026, 12, 26), extra_backfill=False, target=None)
+    assert connection.execute.call_args.args[1] == (date(2026, 12, 25),)
+    assert storage.put.call_count == int(ready is True)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    storage.get.return_value = b"claimed"
+    assert archive.run_batch(date(2026, 12, 26), extra_backfill=False, target=None) is None
+    connection.execute.assert_called_once()
+
+
+def test_scheduled_duplicate_does_not_start_supplement(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setattr(archive, "run_batch", Mock(side_effect=[None, False]))
+    supplement = Mock()
+    monkeypatch.setattr("details.run", supplement)
+    archive.run()
+    supplement.assert_not_called()
+    archive.run()
+    supplement.assert_called_once()
+
+
+@pytest.mark.parametrize("passes", [True, False])
+def test_compare_old_formula_before_publishing_unified_trend(monkeypatch, passes):
+    from unittest.mock import MagicMock
+
+    day = date(2026, 12, 25)
+    old = [{"dau": 1}]
+    new = [{"dau": 2}]
+    result = {"legacy_activity_trend": old, "website": {"views": [{"trend": new}]}}
+    monkeypatch.setattr("snapshot.snapshot", lambda *_: result)
+    monkeypatch.setattr(archive, "db_connect", MagicMock())
+
+    def compare(_, item, budget):
+        assert item["legacy_activity_trend"] == old
+        return {"status": "pass" if passes else "fail"}
+
+    monkeypatch.setattr("snapshot.compare_legacy", compare)
+    storage = MagicMock()
+    manifest = {"days": {str(day): {}}, "stored_bytes": 0}
+    args = (None, storage, "", manifest, day, 7, [], "latest")
+    if passes:
+        archive.publish_window(*args)
+        key, body = storage.publish.call_args.args
+        assert key == "latest"
+        assert json.loads(body)["legacy_activity_trend"] == new
+    else:
+        with pytest.raises(ArchiveError, match="reconciliation failed"):
+            archive.publish_window(*args)
+        assert all(call.args[0] != "latest" for call in storage.publish.call_args_list)
 
 
 def test_extra_backfill_selects_only_the_next_14_missing_recent_days():
@@ -177,12 +246,15 @@ def test_standard_snapshots_publish_independently_of_90_day_report(
     monkeypatch.setattr(archive, "consume", lambda *_args: None)
     monkeypatch.setattr(archive, "local_file", lambda *_args: str(registry))
     monkeypatch.setattr(archive, "publish_window", record_window)
+    reports = []
+    monkeypatch.setattr("daily_report.publish", lambda *args: reports.append(args[4:6]))
     storage = SimpleNamespace(budget=Budget(remaining=budget_bytes))
     with duckdb.connect() as db:
         db.sql("SELECT 'fixture' AS user_key").write_parquet(str(registry))
         archive.publish_snapshots(db, storage, "unused", tmp_path, {"days": archived, "users": {}}, end)
     assert [days for days, _ in published] == expected
     assert published[0] == (30, "v1/shadow/latest.json")
+    assert reports == [(end, 90 if 90 in expected else 30)]
 
 
 def test_snapshot_uses_exact_cohorts_and_deduplicates_terminal_and_exposure():

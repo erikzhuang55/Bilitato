@@ -177,7 +177,7 @@
         }
 
         if (isPlayurlRequest(url)) {
-            this.addEventListener("load", () => {
+            this.addEventListener("load", async () => {
                 try {
                     const dashData = JSON.parse(this.responseText);
                     const playData = dashData?.data || dashData?.result || dashData;
@@ -185,21 +185,31 @@
                     if (dash) {
                         const requestBvid = String(this.__biliRequestMeta?.bvid || "").trim();
                         const requestP = Number(this.__biliRequestMeta?.p || 0);
-                        const routeBvid = window.location.href.match(/BV[a-zA-Z0-9]{10}/)?.[0] || "";
-                        if ((requestBvid && routeBvid && requestBvid.toLowerCase() !== routeBvid.toLowerCase())
-                            || (requestP > 0 && requestP !== Math.max(1, Number(getRouteTid() || 1)))) {
+                        const route = resolveCurrentVideoMeta();
+                        const routeBvid = route.bvid;
+                        const params = new URL(url, location.href).searchParams;
+                        const targetBvid = params.get("bvid");
+                        const targetAid = Number(params.get("avid") || params.get("aid"));
+                        const currentCid = Number(params.get("cid"));
+                        if (!requestBvid || requestBvid.toLowerCase() !== routeBvid.toLowerCase()
+                            || requestP !== route.p || this.__biliRequestMeta.routeGeneration !== route.routeGeneration
+                            || (targetBvid && targetBvid.toLowerCase() !== routeBvid.toLowerCase())
+                            || (targetAid && route.aid && targetAid !== route.aid)
+                            || !Number.isSafeInteger(currentCid) || currentCid <= 0) {
                             emitLog("playinfo_stale_skip", { request_bvid: requestBvid, route_bvid: routeBvid });
                             return;
                         }
-                        const currentBvid = requestBvid || routeBvid;
-                        let currentCid = 0;
-                        try {
-                            currentCid = Number(new URL(url, location.href).searchParams.get("cid") || 0);
-                        } catch (_) {}
+                        const currentBvid = routeBvid;
+                        const expectedCid = route.pageCid || await lookupPartCid(route);
+                        if (!expectedCid || !isCurrentPlaybackRoute(route)) return;
+                        if (currentCid !== expectedCid) {
+                            if (latestPlayinfo?._cid !== expectedCid) refreshDashPlayInfo(expectedCid);
+                            return;
+                        }
                         latestPlayinfo = {
                             ...playData,
                             _bvid: currentBvid,
-                            _cid: Number.isFinite(currentCid) && currentCid > 0 ? currentCid : 0,
+                            _cid: currentCid,
                             _p: requestP,
                             _ts: Date.now()
                         };
@@ -785,7 +795,7 @@
         const bvid = routeBvid || stateBvid;
         const p = Math.max(1, Number(url.searchParams.get("p") || 1));
         const currentPage = stateMatchesRoute
-            ? (pages.find((item) => Number(item?.page) === p) || pages[p - 1] || null)
+            ? (pages.find((item) => Number(item?.page) === p) || (pages[p - 1]?.page == null ? pages[p - 1] : null))
             : null;
         const video = document.querySelector("video");
         const duration = Number(currentPage?.duration) || Number(video?.duration) || 0;
@@ -814,6 +824,7 @@
             cid: Number.isFinite(cid) ? cid : 0,
             aid: Number.isFinite(currentAid) ? currentAid : 0,
             referenceCid: Number.isFinite(referenceCid) ? referenceCid : 0,
+            pageCid: Number(currentPage?.cid || 0),
             part: String(currentPage?.part || ""),
             duration: Number.isFinite(duration) ? duration : 0,
             partCount: stateMatchesRoute ? pages.length : 0
@@ -885,6 +896,22 @@
         });
     }
 
+    function isCurrentPlaybackRoute(meta) {
+        const current = resolveCurrentVideoMeta();
+        return current.routeGeneration === meta.routeGeneration && current.bvid === meta.bvid && current.p === meta.p;
+    }
+
+    async function lookupPartCid(meta) {
+        const query = new URLSearchParams({ bvid: meta.bvid, jsonp: "jsonp" });
+        const response = await originalFetch.call(window, `https://api.bilibili.com/x/player/pagelist?${query}`, {
+            credentials: "include", signal: AbortSignal.timeout(2000)
+        });
+        if (!response.ok) return 0;
+        const body = await response.json();
+        if (body?.code !== 0 || !Array.isArray(body.data)) return 0;
+        return Number(body.data.find(page => Number(page.page) === meta.p)?.cid || 0);
+    }
+
     function emitPlayInfo() {
         const info = resolvePlayInfo();
         if (info) {
@@ -894,11 +921,12 @@
         }
     }
 
-    async function refreshDashPlayInfo() {
+    async function refreshDashPlayInfo(confirmedCid = 0) {
         if (playinfoRefreshActive) return;
         playinfoRefreshActive = true;
         latestPlayinfo = null;
         const meta = resolveCurrentVideoMeta();
+        if (confirmedCid > 0) meta.cid = confirmedCid;
         if (!meta.bvid || !(meta.cid > 0)) {
             emitLog("playinfo_refresh_failed", { reason: "missing_bvid_or_cid", bvid: meta.bvid, cid: meta.cid });
             playinfoRefreshActive = false;
@@ -935,6 +963,10 @@
             if (Number(json?.code || 0) !== 0) throw new Error(String(json?.message || "playurl failed"));
             const playData = json?.data || json?.result || null;
             if (!playData?.dash) throw new Error("dash missing");
+            if (!isCurrentPlaybackRoute(meta)) {
+                playinfoRefreshActive = false;
+                return;
+            }
             latestPlayinfo = {
                 ...playData,
                 _bvid: meta.bvid,
@@ -1083,6 +1115,7 @@
                 audio,
                 _bvid: String(data._bvid || getBvidFromUrl(location.href) || "").trim(),
                 _cid: Number(data._cid || currentMeta.cid || 0),
+                _audioCid: Number(latestPlayinfo?._cid || 0),
                 _p: Number(data._p || currentMeta.p || 1),
                 _partCount: Number(currentMeta.partCount || 0),
                 _ts: Number(data._ts || 0),

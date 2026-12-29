@@ -1,3 +1,20 @@
+.panel-help {
+    width: min(92%, 460px);
+    max-height: 85vh;
+    border: 0;
+    border-radius: 12px;
+    padding: 18px;
+    line-height: 1.7;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+}
+.panel-help form { float: right; }
+.panel-help h2 { margin-top: 0; font-size: 17px; }
+.panel-help ol { padding-left: 20px; }
+.panel-help li + li { margin-top: 10px; }
+.panel-help p { white-space: pre-wrap; }
+.panel-help::backdrop { background: rgba(0, 0, 0, 0.35); }
+
 :root {
     color-scheme: light;
     font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
@@ -1507,6 +1524,16 @@ button {
 
 .settings-main-provider-row {
     grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.settings-provider-row:has(#setting-asr-register[hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+#setting-asr-custom-fields > button,
+#setting-custom-provider-fields > button {
+    width: 100%;
+    margin-bottom: 10px;
 }
 
 .settings-provider-url {

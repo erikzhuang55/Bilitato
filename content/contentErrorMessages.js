@@ -453,6 +453,114 @@
         }
     };
 
+    function mapAsrErrorToView(error, provider = "groq") {
+        const code = String(error?.code || "");
+        const message = String(error?.message || "");
+        if (["ABORTED", "USER_CANCELLED"].includes(code)) return null;
+        if (["PART_IDENTITY_MISMATCH", "VIDEO_IDENTITY_RECOVERY_FAILED", "ASR_AUDIO_SOURCE_BVID_MISMATCH", "ASR_VIDEO_STATE_CHANGED"].includes(code)) {
+            return { code, ...ERROR_VIEW_MAP[code] };
+        }
+        const service = { custom_asr: "自定义转录服务", groq: "Groq", mimo: "小米 MiMo", siliconflow: "硅基流动" }[provider] || "转录服务";
+        const retry = (title, text, action = "asr-open-settings") => ({
+            code, title, message: text, presentation: "panel",
+            action: "retry", actionText: "重试转录",
+            secondaryAction: action, secondaryActionText: action === "refresh-page" ? "刷新页面" : "转录设置"
+        });
+        const settings = (title, text) => ({
+            code, title, message: text, presentation: "panel", action: "asr-open-settings", actionText: "转录设置"
+        });
+        if (code === "ASR_CUSTOM_CONFIG") return settings("自定义转录配置不完整", "请检查基础地址和模型名称。远程服务需使用 HTTPS，本机可使用 HTTP。");
+        if (code === "ASR_CUSTOM_PERMISSION") return settings("自定义转录服务未授权", "请在音频识别设置中点击“授权当前域名”，再重试转录。");
+        if (["ASR_PAGE_AUDIO_TIMEOUT", "ASR_PAGE_AUDIO_FETCH_FAILED", "ASR_AUDIO_FETCH_FAILED", "ASR_EXTENSION_AUDIO_FETCH_FAILED",
+            "ASR_CHUNK_FETCH_FAILED", "ASR_PAGE_FETCH_UNAVAILABLE", "ASR_PAGE_AUDIO_EMPTY", "ASR_PAGE_AUDIO_EMPTY_CHUNK",
+            "ASR_PLAYURL_AUDIO_FETCH_FAILED", "DOWNLOAD_FAILED", "DOWNLOAD_PLAYINFO_MISSING", "DOWNLOAD_PLAYURL_API_FAILED"].includes(code)
+            || /未提取到音轨地址/.test(message)) {
+            const timeout = code === "ASR_PAGE_AUDIO_TIMEOUT" || /timeout|timed out|超时/i.test(message);
+            return retry(timeout ? "B 站音频下载超时" : "无法获取 B 站视频音频",
+                timeout ? "下载音轨用时过长。请检查网络，确认视频能播放后重试。" : "尚未提交转录。请确认当前视频可以正常播放，再刷新页面或重新获取音轨。", "refresh-page");
+        }
+        if (["20", "ASR_STREAM_INTERRUPTED"].includes(code) || /BodyStreamBuffer was aborted/i.test(message)) {
+            return retry("音频传输中断", "音频数据未传输完成。请检查网络连接后重试。", "refresh-page");
+        }
+        if (code === "ASR_CHUNK_TRANSCRIBE_EMPTY" || /返回了空分片/.test(message)) {
+            return retry("部分音频未能转录", `${service}没有返回部分片段的字幕。为避免字幕缺失，已停止本次转录。请重试或切换服务。`);
+        }
+        if (code === "ASR_EMPTY_RESPONSE" || /转录返回为空|未生成可用字幕/.test(message)) {
+            return retry("未识别到有效语音", `${service}未返回可用字幕。请确认视频中有清晰人声，或切换转录服务。`);
+        }
+        if (code === "ASR_SUBTITLE_SAVE_FAILED") {
+            return retry("转录字幕保存失败", "请检查浏览器可用存储空间，刷新页面后再试。", "refresh-page");
+        }
+        if (["ASR_CHUNKING_UNAVAILABLE", "ASR_CHUNKING_CHUNK_MISSING", "ASR_CHUNKING_SESSION_MISSING"].includes(code)) {
+            return retry("音频处理组件未就绪", "未能完成音频分片准备。请刷新视频页面再试。", "refresh-page");
+        }
+        if (code === "ASR_CHUNK_TRANSCRIBE_INCOMPLETE") {
+            return retry("转录结果不完整", "部分音频片段缺少对应字幕。请重新转录或切换服务。");
+        }
+        if (code === "ASR_PAGE_AUDIO_TOO_MANY_CHUNKS" || code === "ASR_FILE_TOO_LARGE" || error?.status === 413) {
+            return settings("音频超出处理上限", "请尝试较短的视频，或选择支持更长音频的转录服务。");
+        }
+        if (code === "ASR_IN_PROGRESS" || code === "ASR_ALREADY_RUNNING") {
+            return { code, title: "转录正在进行", message: "请等待本次转录完成。", presentation: "panel" };
+        }
+        if (code === "ASR_AUDIO_REUSED_ACROSS_BVID") {
+            return retry("音轨与当前视频不一致", "请确认已切换到目标视频，刷新页面后重新获取音轨。", "refresh-page");
+        }
+        const status = Number(error?.status || code.match(/^HTTP_(\d{3})/)?.[1]
+            || message.match(/(?:转录失败[（(]|HTTP\s+|API Error\s+)(\d{3})/i)?.[1]);
+        if (code === "ASR_SILICONFLOW_MODEL_UNAVAILABLE") return { code, ...ERROR_VIEW_MAP[code] };
+        if (status === 401 || code === "MISSING_API_KEY" || /Token is invalid|API Key 无效|invalid[_ ]api[_ ]key/i.test(message)) {
+            return settings(`${service} API Key 无效或未填写`, "请检查转录服务和密钥是否匹配，更新密钥后再试。");
+        }
+        if (code === "ASR_MIMO_REGION_FAILED") return settings("无法确定小米 MiMo 服务区域", "请检查 Token Plan 所属区域和 API Key，或切换转录服务。");
+        if (status === 402 || ["HTTP_429_CREDIT_EXHAUSTED", "HTTP_429_INSUFFICIENT_QUOTA", "HTTP_429_MODEL_QUOTA_EXHAUSTED"].includes(code)
+            || /insufficient[_ ](?:account )?(?:balance|quota)|余额不足/i.test(message)) {
+            return settings(`${service}余额或额度不足`, "请在服务商账户中检查余额和可用额度，或切换转录服务。");
+        }
+        if (code === "ASR_GROQ_ACCESS_BLOCKED") {
+            return retry("Groq 拒绝了当前网络请求", "请检查当前网络能否访问 Groq，或切换其他转录服务。");
+        }
+        if (code === "ASR_FORBIDDEN" || status === 403) {
+            return settings(`${service}拒绝了转录请求`, "请检查账号权限、模型访问权限和网络环境，或切换转录服务。");
+        }
+        if (code === "HTTP_429_QUEUE_EXCEEDED") return retry(`${service}转录队列已满`, "当前排队请求过多。请稍后重试或切换转录服务。");
+        const hourly = code === "ASR_GROQ_AUDIO_QUOTA" || /seconds of audio per hour/i.test(message);
+        if (hourly || code === "ASR_RATE_LIMIT" || status === 429 || /rate limit reached/i.test(message)) {
+            const view = hourly
+                ? retry("Groq 本小时音频额度已用尽", "当前账号已达到每小时可转录的音频时长上限。请等待额度恢复，或切换服务。")
+                : retry(`${service}暂时限制了转录请求`, "请稍后再试，或切换其他转录服务。");
+            const seconds = Math.ceil(Number(error?.retryAfterSec));
+            if (Number.isFinite(seconds) && seconds > 0) {
+                view.actionDisabled = true;
+                view.actionText = `请等待 ${seconds} 秒`;
+            }
+            return view;
+        }
+        if (code === "ASR_GROQ_UNREACHABLE") return retry("无法连接 Groq 服务器", "请检查网络能否访问 Groq，或切换转录服务。");
+        if (status === 408 || status === 504 || ["ASR_REQUEST_TIMEOUT", "NETWORK_REQUEST_TIMEOUT", "TIMEOUT"].includes(code) || /timeout|超时/i.test(message)) {
+            return retry(`${service}转录请求超时`, "转录请求未在规定时间内完成。请检查网络，稍后重试或切换服务。");
+        }
+        if (["NETWORK_ERROR", "ASR_PROVIDER_NETWORK_ERROR"].includes(code) || /failed to fetch|network error/i.test(message)) {
+            return retry(`连接${service}失败`, "提交转录请求时网络连接失败。请检查网络或代理设置，或切换服务。");
+        }
+        if (code === "ASR_PROVIDER_INVALID_RESPONSE") {
+            return retry(`${service}返回了无法解析的结果`, "请检查转录接口地址和模型设置，或切换服务。");
+        }
+        if (code === "ASR_START_FAILED" || /未找到视频标识/.test(message)) {
+            return retry("无法开始转录", "请确认视频已加载并能正常播放，刷新页面后再试。", "refresh-page");
+        }
+        if (code.startsWith("ASR_") && ERROR_VIEW_MAP[code]) {
+            const base = ERROR_VIEW_MAP[code];
+            return retry(base.title, base.message);
+        }
+        if (status === 400 || status === 422) return settings(`${service}不接受当前转录参数`, "请检查转录模型和接口设置，或切换服务。");
+        if (status === 404) return settings(`找不到${service}转录接口或模型`, "请检查转录接口地址和模型名称，或切换服务。");
+        if (status >= 500 || code === "HTTP_5XX") return retry(`${service}暂时不可用`, "服务端处理请求时出错。请稍后重试或切换服务。");
+        if (code === "ASR_CHUNK_TRANSCRIBE_FAILED") return retry("音频分片转录失败", `${service}没有完成分片转录。请稍后重试或切换服务。`);
+        if (code === "ASR_PROVIDER_FAILED" || code === "ASR_SILICONFLOW_FAILED") return retry(`${service}未完成转录`, "请检查转录模型和账号状态，或切换服务。");
+        return retry("无法完成音频转录", "暂时无法确定原因。请重试，若仍失败请通过反馈附上诊断日志。");
+    }
+
     function inferErrorCode(errorInput, provider = "") {
         const code = String(errorInput?.code || "").trim();
         const message = String(errorInput?.message || errorInput || "");
@@ -629,6 +737,7 @@
 
     globalThis.BilitatoContentErrorMessages = {
         ERROR_VIEW_MAP,
+        mapAsrErrorToView,
         inferErrorCode,
         mapErrorToView,
         renderErrorPanel,

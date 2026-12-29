@@ -2,8 +2,8 @@ name: Dashboard Parquet archive
 
 on:
   schedule:
-    # 00:13 Asia/Shanghai, before the 02:30 legacy prune.
-    - cron: '13 16 * * *'
+    # Shanghai 02:47 after rollup, then 07:47 if the first run never claimed its budget.
+    - cron: '47 18,23 * * *'
   workflow_dispatch:
     inputs:
       details:
@@ -81,7 +81,4 @@ jobs:
             python scripts/dashboard_archive/details.py
           else
             python scripts/dashboard_archive/archive.py
-            if [[ "${{ github.event_name }}" == schedule ]]; then
-              python scripts/dashboard_archive/details.py
-            fi
           fi

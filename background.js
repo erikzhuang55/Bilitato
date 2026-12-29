@@ -1,4 +1,6 @@
 import "./content/partCache.js";
+import "./utils/mapBridge.js";
+import { createMindMapService } from "./utils/mindMapService.js";
 import SubtitleProcessor from "./utils/subtitleProcessor.js";
 import { robustJSONParse } from "./utils/jsonParse.js";
 import { callAI, callAIStream, customSessionSettings, normalizeCustomHeaders, isDeepSeekV4Model, PROVIDERS, resolveMaxOutputTokens, resolveProviderScopedModel } from "./utils/providerAdapter.js";
@@ -27,13 +29,13 @@ import {
 import {
     buildGroqQuotaLine,
     buildGroqTranscriptionPrompt,
-    isSiliconFlowAsrModelUnavailable,
-    parseGroqQuotaHeaders,
-    parseRetryAfterSeconds
+    parseGroqQuotaHeaders
 } from "./utils/asrTranscription.js";
 import {
     DEFAULT_GROQ_BASE_URL,
     buildAsrEndpoint,
+    customAsrEndpoint,
+    requestCustomAsr,
     ensureHttpsUrlPrefix,
     normalizeAsrBaseUrl
 } from "./utils/asrEndpoints.js";
@@ -66,7 +68,7 @@ import {
 } from "./utils/promptBuilder.js";
 import { isValidRumorsResult, normalizeRumors as normalizeRumorsResult, normalizeSegments as normalizeSegmentsResult } from "./utils/resultNormalize.js";
 import { reportToSentry } from "./utils/sentryReporter.js";
-import { createAppError, createHttpError, serializeAppError } from "./utils/appError.js";
+import { createAppError, createAsrHttpError, requestAsrResponse, createHttpError, serializeAppError } from "./utils/appError.js";
 import { buildSupabaseHeaders, isSupabaseEnabled, supabaseRpc, supabaseSelect, supabaseWrite } from "./utils/supabaseClient.js";
 import { requestJson } from "./utils/httpClient.js";
 import { reportUsageEvent } from "./utils/usageEvents.js";
@@ -469,6 +471,11 @@ function isBenignAbortError(error) {
 
 async function getSentryRuntimeContext() {
     let platform = {};
+    let environment = chrome.runtime.id === "ipgfeppbadbhpbhlagdjmjlfecdenmed" ? "development" : "production";
+    try {
+        const self = await chrome.management?.getSelf?.();
+        if (self?.installType === "development") environment = "development";
+    } catch (_) {}
     try {
         if (chrome?.runtime?.getPlatformInfo) {
             platform = await chrome.runtime.getPlatformInfo();
@@ -480,6 +487,7 @@ async function getSentryRuntimeContext() {
         userId = await getOrCreateAnonymousUserId();
     } catch (_) {}
     return {
+        environment,
         extensionVersion: manifest.version || "",
         manifestVersion: manifest.manifest_version || 3,
         language: navigator.language || "",
@@ -1076,6 +1084,7 @@ async function submitFeedbackFromContent(msg, sender) {
     const manifest = chrome.runtime.getManifest();
     const type = ["bug", "suggestion", "question"].includes(String(msg.type || "bug")) ? String(msg.type || "bug") : "bug";
     const content = sanitizeFeedbackText(msg.content, 3000);
+    const nickname = sanitizeFeedbackText(msg.nickname, 24);
     if (!isMeaningfulFeedbackText(content)) throw new Error("内容不能为空哦");
     const firstLine = Array.from(content.split(/\r?\n/, 1)[0].trim());
     const title = sanitizeFeedbackText(msg.title, 120)
@@ -1107,6 +1116,7 @@ async function submitFeedbackFromContent(msg, sender) {
         content,
         logs,
         metadata: {
+            ...(nickname ? { credit_nickname: nickname } : {}),
             ...(asrSummaryDiagnostic ? { asr_summary_diagnostic: asrSummaryDiagnostic } : {}),
             ...(identityEvents?.length ? { video_identity_recovery: identityEvents } : {}),
             tab_id: tabId || 0,
@@ -1185,8 +1195,7 @@ const LEGACY_DOWNLOAD_HEADER_RULE_ID = 910001;
 const DOWNLOAD_HEADER_RULE_ID_START = 911001;
 const DOWNLOAD_HEADER_RULE_ID_END = 919999;
 const DOWNLOAD_HEADER_RULE_STORAGE_KEY = "activeDownloadHeaderRules";
-const ownedDownloadIds = new Set();
-const downloadHeaderRuleIds = new Map();
+const downloadBindings = new Map();
 let downloadHeaderRulesHydrated = false;
 let downloadHeaderRuleMutation = Promise.resolve();
 const BILI_PLAYURL_API = "https://api.bilibili.com/x/player/playurl";
@@ -1224,6 +1233,9 @@ const DEFAULT_SETTINGS = {
     customModel: "",
     customProtocol: "openai",
     asrProvider: "groq",
+    customAsrBaseUrl: "",
+    customAsrApiKey: "",
+    customAsrModel: "",
     groqApiKey: "",
     groqModel: "whisper-large-v3-turbo",
     groqBaseUrl: DEFAULT_GROQ_BASE_URL,
@@ -2105,6 +2117,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg?.action === "MAP_BRIDGE") return false;
     if (msg?.action === "OFFSCREEN_READY") {
         offscreenReady = true;
         sendResponse({ ok: true });
@@ -2182,37 +2195,47 @@ cleanupLegacyDownloadHeaderRule().catch((error) => {
     });
 });
 
+function downloadInterruptionMessage(reason) {
+    if (reason === "USER_CANCELED" || reason === "USER_CANCELLED") return "";
+    if (reason === "SERVER_FORBIDDEN" || reason === "SERVER_UNAUTHORIZED") {
+        return "下载被服务器拒绝，请确认登录和播放权限，刷新视频后重新下载或更换清晰度。";
+    }
+    if (reason === "FILE_NO_SPACE") return "下载中断，磁盘空间不足，请清理空间后重试。";
+    if (reason === "FILE_ACCESS_DENIED") return "下载中断，无法写入文件，请更换保存位置后重试。";
+    if (reason.startsWith("NETWORK_")) return "下载中断，请检查网络后在浏览器下载列表中重试。";
+    return "下载中断，请查看浏览器下载列表中的原因，刷新视频后重试。";
+}
+
 async function handleOwnedDownloadChanged(delta) {
-    const ruleId = await getDownloadHeaderRuleId(delta.id);
-    if (!ownedDownloadIds.has(delta.id) && !ruleId) return;
-    if (delta.state && delta.state.current) {
-        if (delta.state.current === "interrupted") {
-            logDownload.error("download_interrupted", {
-                task: "download",
-                code: "DOWNLOAD_INTERRUPTED",
-                detail: {
-                    download_id: delta.id,
-                    reason: delta.error?.current || "unknown"
-                }
-            });
-        } else if (delta.state.current === "complete") {
-            logDownload.info("download_complete", {
-                task: "download",
-                detail: { download_id: delta.id }
-            });
+    const state = delta.state?.current;
+    if (state !== "interrupted" && state !== "complete") return;
+    await hydrateDownloadHeaderRules();
+    const binding = downloadBindings.get(delta.id);
+    if (!binding) return;
+    const ruleId = binding.ruleId;
+    // Claim once, before awaiting any Chrome API. The startup check can race onChanged.
+    downloadBindings.delete(delta.id);
+    try {
+        if (state === "complete") {
+            logDownload.info("download_complete", { task: "download", detail: { download_id: delta.id } });
+            return;
+        }
+        const reason = delta.error?.current || (await chrome.downloads.search({ id: delta.id }).catch(() => []))[0]?.error || "unknown";
+        const text = downloadInterruptionMessage(reason);
+        if (!text) return;
+        logDownload.error("download_interrupted", {
+            task: "download", code: "DOWNLOAD_INTERRUPTED",
+            detail: { download_id: delta.id, reason }
+        });
+        if (!binding.tabId) return;
+        const message = { action: "DOWNLOAD_INTERRUPTED", tabId: binding.tabId, routeKey: binding.routeKey, text };
+        if (binding.sidePanel) {
+            await chrome.runtime.sendMessage(message).catch(() => {});
         } else {
-            logDownload.debug("download_state_changed", {
-                task: "download",
-                detail: {
-                    download_id: delta.id,
-                    state: delta.state.current
-                }
-            });
+            await chrome.tabs.sendMessage(binding.tabId, message).catch(() => {});
         }
-        if (["complete", "interrupted"].includes(delta.state.current)) {
-            ownedDownloadIds.delete(delta.id);
-            await releaseDownloadHeaderRule(delta.id, ruleId);
-        }
+    } finally {
+        await releaseDownloadHeaderRule(delta.id, ruleId);
     }
 }
 
@@ -2286,7 +2309,65 @@ function parseTranslatedLines(text, count) {
     return lines;
 }
 
+const mapService = createMindMapService({
+    storage: chrome.storage.local,
+    identity: payload => resolvePartContext(payload.bvid, payload),
+    source: async identity => {
+        const part = getPartCacheForContext(await getCache(identity.bvid), identity.bvid, identity);
+        const rows = getSubtitleRowsForDiagnostics(part || {});
+        const untimed = isNoTimestampSubtitleCache(part || {});
+        return { rows, untimed, fingerprint: await sha256Hex(JSON.stringify([untimed, rows])) };
+    },
+    verify: async (tabId, identity) => {
+        const page = await chrome.tabs.sendMessage(tabId, {
+            action: "SIDE_PANEL_CONTENT_ACTION", command: "get-video-identity"
+        }).catch(() => null);
+        if (!page?.ok || page.switching || normalizeBvid(page.bvid) !== identity.bvid
+            || String(page.tid || 1) !== String(identity.tid || 1) || Number(page.cid) !== identity.cid) {
+            throw new Error("视频或分 P 已切换，请回到原视频后重试。");
+        }
+        return page.rawBvid;
+    },
+    request: async (prompt, signal, tabId, identity, budget, progress) => {
+        const settings = await getResolvedSettings();
+        signal.throwIfAborted();
+        const timeout = isStrictModelScopeProvider(settings) ? 45000 : EFFICIENCY_TASK_TIMEOUT_MS;
+        const send = maxOutputTokens => callAIWithTimeout({ ...settings, maxOutputTokens },
+            [{ role: "user", content: prompt }], timeout, {
+                component: "mindmap", bvid: identity.bvid, tabId, mapSignal: signal, mapProgress: progress
+            });
+        const limit = Math.min(budget, Number(settings.maxOutputTokens) || budget);
+        let result;
+        try {
+            result = await send(limit);
+        } catch (error) {
+            signal.throwIfAborted();
+            if (limit <= 4096 || !/400|422/.test(String(error.code || error.status))
+                || !/max[_ ](?:completion[_ ]|output[_ ])?tokens|context length|output limit/i.test(error.message)) throw error;
+            progress("模型输出上限较低，正在调整请求");
+            result = await send(4096);
+        }
+        if (isOutputLengthFinishReason(result.responseMeta)) {
+            throw Object.assign(new Error("精简后导图仍超出输出上限，请切换支持更长输出的模型后重试。"), { code: "MAP_TRUNCATED" });
+        }
+        return result.text;
+    }
+});
+
+function scheduleAutomaticMap(tabId, identity) {
+    if (!identity.cid) return;
+    queueBackgroundOperation("mindmap_auto", async () => {
+        if ((await chrome.storage.local.get("bilitato_map_auto")).bilitato_map_auto === true) {
+            await mapService.handle(tabId, { ...identity, op: "auto" });
+        }
+    });
+}
+
 async function handleMessage(msg, sender) {
+    if (msg.action === "MIND_MAP") {
+        const tabId = sender.tab && !sender.url?.startsWith(chrome.runtime.getURL("")) ? sender.tab.id : msg.tabId;
+        return { state: await mapService.handle(tabId, msg.payload) };
+    }
     if (msg.action === "OPEN_SIDE_PANEL") {
         const tabId = Number(msg.tabId || sender?.tab?.id || 0);
         if (!tabId) throw new Error("无法确定当前标签页");
@@ -2317,7 +2398,8 @@ async function handleMessage(msg, sender) {
     }
     if (msg.action === "DOWNLOAD_STREAM") {
         const { url, filename } = msg.payload || {};
-        const tabId = msg.tabId || sender.tab?.id;
+        const sidePanel = sender.url === chrome.runtime.getURL("sidepanel.html");
+        const tabId = sidePanel ? msg.tabId : sender.tab?.id || msg.tabId;
         if (!url) throw new Error("URL is required");
         const settings = await getResolvedSettings();
         const startedAt = Date.now();
@@ -2373,16 +2455,26 @@ async function handleMessage(msg, sender) {
                 filename: requestedFilename,
                 conflictAction: "uniquify",
                 saveAs: true
+            }).catch((error) => {
+                if (/^user[ _]cancell?ed\.?$/i.test(error?.message || "")) return null;
+                throw error;
             });
+            if (downloadId === null) return { success: false, cancelled: true };
             if (!Number.isInteger(downloadId)) {
                 throw new Error(chrome.runtime.lastError?.message || "浏览器未返回下载任务 ID");
             }
-            ownedDownloadIds.add(downloadId);
-            if (headerRuleId) {
-                await rememberDownloadHeaderRule(downloadId, headerRuleId);
-                headerRuleBoundToDownload = true;
+            await rememberDownloadHeaderRule(downloadId, headerRuleId, {
+                tabId, sidePanel, routeKey: msg.payload?.routeKey || ""
+            });
+            headerRuleBoundToDownload = true;
+            // A small response or a 403 may finish before download() returns its ID.
+            const [item] = await chrome.downloads.search({ id: downloadId }).catch(() => []);
+            if (item && ["complete", "interrupted"].includes(item.state)) {
+                await handleOwnedDownloadChanged({
+                    id: downloadId, state: { current: item.state }, error: { current: item.error }
+                });
             }
-            logDownload.info("download_chrome_api_success", {
+            logDownload.info("download_chrome_api_accepted", {
                 task: "download",
                 source: "background",
                 detail: {
@@ -2603,12 +2695,14 @@ async function handleMessage(msg, sender) {
     if (msg.action === "DELETE_VIDEO_CACHE") {
         const bvid = normalizeBvid(msg.bvid);
         if (!bvid) return { deleted: 0 };
+        await mapService.clear(bvid);
         const current = await getCache(bvid);
         if (!current || !Object.keys(current).length) return { deleted: 0 };
         await mergeCacheByBvid(bvid, buildDerivedCacheClearPatch(current));
         return { deleted: 1 };
     }
     if (msg.action === "DELETE_ALL_VIDEO_CACHE") {
+        await mapService.clear();
         const data = await chrome.storage.local.get(null);
         const entries = Object.entries(data || {}).filter(([key, value]) => key.startsWith("cache_") && value && typeof value === "object");
         const seen = new Set();
@@ -3052,7 +3146,7 @@ function isAsrSubtitleSource(source) {
 
 function isNoTimestampSubtitleSource(source) {
     const value = String(source || "").toLowerCase();
-    return value === "siliconflow" || value === "funasr" || value === "mimo";
+    return value === "siliconflow" || value === "funasr" || value === "mimo" || value === "custom_asr";
 }
 
 function buildProcessedSubtitle(rawSubtitle, subtitleSource) {
@@ -3164,9 +3258,7 @@ async function getCurrentBiliVideoIdentity(tabId, fallback = {}) {
                 const params = new URLSearchParams(String(location?.search || ""));
                 const pageIndex = Math.max(1, Number(params.get("p") || state.p || fallbackData.page || 1) || 1);
                 const page = pages.find((item) => Number(item?.page || 0) === pageIndex)
-                    || pages[pageIndex - 1]
-                    || pages.find((item) => Number(item?.cid || 0) === Number(fallbackData.cid || 0))
-                    || pages[0]
+                    || (pages[pageIndex - 1]?.page == null ? pages[pageIndex - 1] : null)
                     || {};
                 const href = String(location?.href || "");
                 const routeBvid = href.match(/\/video\/(BV[0-9A-Za-z]+)/i)?.[1] || "";
@@ -3264,28 +3356,33 @@ async function fetchBiliPlayUrlForTab(tabId, identity, options = {}) {
     const results = await chrome.scripting.executeScript({
         target: { tabId },
         world: "MAIN",
-        func: (baseUrl, query, timeoutMs) => new Promise((resolve, reject) => {
+        func: (baseUrl, query, timeoutMs) => new Promise((resolve) => {
             const callbackName = `__bilitatoPlayurl_${Date.now()}_${Math.random().toString(36).slice(2)}`;
             const script = document.createElement("script");
-            const timeoutId = setTimeout(() => finish(new Error("B站播放接口请求超时")), timeoutMs);
-            const finish = (error, value) => {
+            const timeoutId = setTimeout(() => finish({ failure: "timeout" }), timeoutMs);
+            const finish = (result) => {
                 clearTimeout(timeoutId);
                 script.remove();
                 try { delete window[callbackName]; } catch (_) { window[callbackName] = undefined; }
-                if (error) reject(error);
-                else resolve(value);
+                resolve(result);
             };
-            window[callbackName] = (value) => finish(null, value);
-            script.onerror = () => finish(new Error("B站播放接口加载失败"));
+            window[callbackName] = (value) => finish({ value });
+            script.onerror = () => finish({ failure: "load" });
             const params = new URLSearchParams({ ...query, callback: callbackName, jsonp: "jsonp" });
             script.src = `${baseUrl}?${params.toString()}`;
             (document.head || document.documentElement).appendChild(script);
         }),
         args: [BILI_PLAYURL_API, params, Math.max(1, Number(options.timeoutMs) || 8000)]
     });
-    const json = results?.[0]?.result || {};
+    const response = results?.[0]?.result;
+    if (response?.failure === "timeout") throw createAppError("DOWNLOAD_PLAYURL_TIMEOUT", "B站播放接口请求超时");
+    if (response?.failure === "load") throw createAppError("DOWNLOAD_PLAYURL_LOAD_FAILED", "B站播放接口加载失败");
+    const json = response?.value;
+    if (!json) throw createAppError("DOWNLOAD_PLAYURL_EMPTY", "B站播放接口未返回数据");
     if (Number(json?.code || 0) !== 0) {
-        throw createAppError("DOWNLOAD_PLAYURL_API_FAILED", String(json?.message || "B站播放接口返回失败"));
+        throw createAppError("DOWNLOAD_PLAYURL_API_FAILED", String(json?.message || "B站播放接口返回失败"), {
+            biliCode: Number(json.code)
+        });
     }
     return json?.data || {};
 }
@@ -3509,10 +3606,13 @@ async function readStoredDownloadHeaderRules() {
 async function hydrateDownloadHeaderRules() {
     if (downloadHeaderRulesHydrated) return;
     const stored = await readStoredDownloadHeaderRules();
-    for (const [downloadId, ruleId] of Object.entries(stored)) {
+    if (downloadHeaderRulesHydrated) return;
+    for (const [downloadId, value] of Object.entries(stored)) {
         const id = Number(downloadId || 0);
-        const headerRuleId = Number(ruleId || 0);
-        if (id && headerRuleId) downloadHeaderRuleIds.set(id, headerRuleId);
+        const binding = typeof value === "number" ? { ruleId: value } : value;
+        if (id && binding && (binding.ruleId || binding.tabId)) {
+            downloadBindings.set(id, binding);
+        }
     }
     downloadHeaderRulesHydrated = true;
 }
@@ -3521,7 +3621,7 @@ async function persistDownloadHeaderRules() {
     if (!chrome.storage.session?.set) return;
     try {
         await mutateDownloadHeaderRules(() => chrome.storage.session.set({
-            [DOWNLOAD_HEADER_RULE_STORAGE_KEY]: Object.fromEntries(downloadHeaderRuleIds)
+            [DOWNLOAD_HEADER_RULE_STORAGE_KEY]: Object.fromEntries(downloadBindings)
         }));
     } catch (error) {
         logDownload.warn("download_header_rule_state_save_failed", {
@@ -3532,32 +3632,18 @@ async function persistDownloadHeaderRules() {
     }
 }
 
-async function rememberDownloadHeaderRule(downloadId, ruleId) {
-    const id = Number(downloadId || 0);
-    const headerRuleId = Number(ruleId || 0);
-    if (!id || !headerRuleId) return;
+async function rememberDownloadHeaderRule(downloadId, ruleId, source) {
     await hydrateDownloadHeaderRules();
-    downloadHeaderRuleIds.set(id, headerRuleId);
+    downloadBindings.set(downloadId, { ...source, ruleId });
     await persistDownloadHeaderRules();
 }
 
-async function getDownloadHeaderRuleId(downloadId) {
-    const id = Number(downloadId || 0);
-    if (!id) return null;
-    await hydrateDownloadHeaderRules();
-    const memoryRuleId = downloadHeaderRuleIds.get(id);
-    return memoryRuleId || null;
-}
-
-async function releaseDownloadHeaderRule(downloadId, knownRuleId = null) {
-    const id = Number(downloadId || 0);
-    await hydrateDownloadHeaderRules();
-    const ruleId = Number(knownRuleId || await getDownloadHeaderRuleId(id) || 0);
-    if (ruleId) {
-        await removeTemporaryMediaHeaderRule(ruleId, { reason: "download_finished" });
+async function releaseDownloadHeaderRule(downloadId, ruleId) {
+    try {
+        if (ruleId) await removeTemporaryMediaHeaderRule(ruleId, { reason: "download_finished", downloadId });
+    } finally {
+        await persistDownloadHeaderRules();
     }
-    downloadHeaderRuleIds.delete(id);
-    await persistDownloadHeaderRules();
 }
 
 async function probeDownloadContentType(url) {
@@ -3712,6 +3798,7 @@ async function recoverAsrAudioIdentity(tabId, scope, mismatch, signal, identityD
     let observedConflict = false;
 
     const boundedRead = async (read, limit = 7000) => {
+        if (signal?.aborted) return null;
         const remaining = Math.min(limit, deadline - Date.now());
         if (remaining <= 0) return null;
         let timer;
@@ -3768,7 +3855,7 @@ async function recoverAsrAudioIdentity(tabId, scope, mismatch, signal, identityD
             routeAgeMs: Number(route?.routeAgeMs || 0),
             navigationChanged: !!(route?.navigationId && route.navigationId !== scope.navigationId)
         };
-        await recordIdentityRecovery(tabId, detail);
+        if (!signal?.aborted) await recordIdentityRecovery(tabId, detail);
         return { result, media, detail };
     };
     for (const delay of [0, 300, 800, 1600, 3000]) {
@@ -3831,7 +3918,7 @@ class ContentProvider {
     static async transcribeFallback(tabId, payload) {
         const tabState = await getTabState(tabId);
         const bvid = normalizeBvid(payload?.bvid || tabState?.activeBvid);
-        if (!bvid) throw new Error("未找到视频标识，无法转录");
+        if (!bvid) throw createAppError("ASR_START_FAILED", "未找到视频标识，无法转录");
         const cid = Number(payload?.cid || tabState?.activeCid || 0);
         const tid = payload?.tid || tabState?.activeTid || null;
         const navigationId = payload?.navigationId || tabState?.subtitleNavigationId || "";
@@ -3841,27 +3928,35 @@ class ContentProvider {
         const title = String(payload?.title || "").trim();
         const normalizedSettings = await getResolvedSettings();
         const requestedAsrProvider = String(normalizedSettings.asrProvider || "groq").toLowerCase();
-        const asrProvider = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
-        const asrApiKey = asrProvider === "siliconflow"
+        const asrProvider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
+        const customAsr = asrProvider === "custom_asr";
+        const asrApiKey = customAsr ? normalizedSettings.customAsrApiKey : asrProvider === "siliconflow"
             ? String(normalizedSettings.siliconFlowApiKey || "").trim()
             : asrProvider === "mimo"
                 ? String(normalizedSettings.mimoApiKey || "").trim()
                 : String(normalizedSettings.groqApiKey || "").trim();
-        const asrModel = asrProvider === "siliconflow"
+        const asrModel = customAsr ? normalizedSettings.customAsrModel : asrProvider === "siliconflow"
             ? (String(normalizedSettings.siliconFlowAsrModel || "").trim() || "FunAudioLLM/SenseVoiceSmall")
             : asrProvider === "mimo"
                 ? MIMO_ASR_MODEL
                 : (String(normalizedSettings.groqModel || "").trim() || "whisper-large-v3-turbo");
-        const asrBaseUrl = normalizeAsrBaseUrl(normalizedSettings.groqBaseUrl, DEFAULT_GROQ_BASE_URL);
+        const asrBaseUrl = customAsr ? normalizedSettings.customAsrBaseUrl : normalizeAsrBaseUrl(normalizedSettings.groqBaseUrl, DEFAULT_GROQ_BASE_URL);
+        if (customAsr) {
+            if (!asrModel) throw createAppError("ASR_CUSTOM_CONFIG", "请填写自定义转录模型名称");
+            const origin = new URL(customAsrEndpoint(asrBaseUrl)).origin;
+            if (!await chrome.permissions.contains({ origins: [`${origin}/*`] })) {
+                throw createAppError("ASR_CUSTOM_PERMISSION", "请在音频识别设置中授权当前域名");
+            }
+        }
         const mimoTokenPlanRegion = normalizeMimoTokenPlanRegion(normalizedSettings.mimoTokenPlanRegion);
         const mimoTokenPlanRegionMode = normalizeMimoTokenPlanRegionMode(normalizedSettings.mimoTokenPlanRegionMode);
         const asrMaxAudioBytes = asrProvider === "siliconflow"
             ? SILICONFLOW_MAX_AUDIO_BYTES
             : (asrProvider === "mimo" ? MIMO_MAX_AUDIO_BYTES : GROQ_MAX_AUDIO_BYTES);
-        const asrDisplayName = asrProvider === "siliconflow" ? "硅基流动" : (asrProvider === "mimo" ? "小米 MiMo" : "Groq");
+        const asrDisplayName = customAsr ? "自定义转录服务" : asrProvider === "siliconflow" ? "硅基流动" : (asrProvider === "mimo" ? "小米 MiMo" : "Groq");
         const subtitleSource = asrProvider;
         const startedAt = Date.now();
-        if (!asrApiKey) {
+        if (!customAsr && !asrApiKey) {
             const asrPromptName = asrProvider === "siliconflow" ? "硅基流动" : (asrProvider === "mimo" ? "Mimo" : "Groq");
             const error = createAppError("MISSING_API_KEY", `请先填写${asrPromptName}的API Key，再开始转录`);
             await reportClientUsageEvent({
@@ -3899,7 +3994,7 @@ class ContentProvider {
         let media;
         const operationController = new AbortController();
         const unregisterAbort = registerTabAbortController(tabId, operationController);
-        let diagnosticPhase = "provider";
+        let diagnosticPhase = "source";
         try {
             logASR.info("asr_start", {
                 bvid,
@@ -3931,52 +4026,70 @@ class ContentProvider {
             if (asrProvider === "groq") {
                 await updateProgressState({ transcriptionProgress: 12, updatedAt: Date.now() });
                 await notifyProgress({ stage: "connectivity_check", level: "info", text: "正在检查 Groq 服务器连接...", progress: 12 });
-                await this.ensureGroqConnectivity(asrApiKey, tabId, bvid, operationController.signal, asrBaseUrl, scope);
             }
-            let selectionError = null;
-            try {
-                media = await this.extractAudioSourceFromTab(tabId, { ...payload, asrProvider });
-            } catch (error) {
-                if (error?.code !== "ASR_AUDIO_SOURCE_BVID_MISMATCH") throw error;
-                selectionError = error;
-            }
-            if (!media?.url && !selectionError) throw new Error("未提取到音轨地址，可能是付费视频、CDN 限制或页面未完成加载");
-            const matchesPart = (source) => {
-                const sourceBvid = normalizeBvid(source?.pageBvid || "");
-                const sourceCid = Number(source?.cid || source?.pageCid || cid || 0);
-                return source?.url && (!sourceBvid || sourceBvid === bvid) && (!(cid > 0) || sourceCid === cid);
-            };
-            if (!matchesPart(media)) {
-                const mismatch = {
-                    requested_cid: cid,
-                    audio_cid: Number(media?.cid || media?.pageCid || selectionError?.sentryContext?.audio_cid || 0),
-                    audio_bvid: normalizeBvid(media?.pageBvid || selectionError?.sentryContext?.audio_bvid),
-                    media_source: String(media?.source || selectionError?.sentryContext?.media_source || "")
+            const selectAudio = async () => {
+                let selected;
+                let selectionError = null;
+                try {
+                    selected = await this.extractAudioSourceFromTab(tabId, { ...payload, asrProvider }, { signal: operationController.signal });
+                } catch (error) {
+                    if (!["ASR_AUDIO_SOURCE_BVID_MISMATCH", "PART_IDENTITY_MISMATCH"].includes(error?.code)) throw error;
+                    selectionError = error;
+                }
+                if (operationController.signal.aborted) throw createUserAbortedError();
+                if (!selected?.url && !selectionError) throw createAppError("ASR_AUDIO_FETCH_FAILED", "未提取到音轨地址，可能是付费视频、CDN 限制或页面未完成加载");
+                const matchesPart = (source) => {
+                    const sourceBvid = normalizeBvid(source?.pageBvid || "");
+                    const sourceCid = Number(source?.cid || source?.pageCid || cid || 0);
+                    return source?.url && (!sourceBvid || sourceBvid === bvid) && (!(cid > 0) || sourceCid === cid);
                 };
-                logASR.warn("asr_audio_source_identity_mismatch", { bvid, task: "asr", detail: mismatch });
-                await notifyProgress({ stage: "identity_check", level: "info", text: "正在确认当前视频…", progress: 12 });
-                const recovery = await recoverAsrAudioIdentity(tabId, { ...scope, tid, entry: payload.entry }, mismatch, operationController.signal, payload?.identityDeadline);
-                if (diagnostic.id) await asrSummaryDiagnostics.record(tabId, diagnostic, "identity_recovery", recovery.detail);
-                if (["VIDEO_CHANGED", "PART_CHANGED", "NAVIGATION_CANCELLED"].includes(recovery.result)) {
-                    throw createAppError("ABORTED", "已取消旧分 P 的转录");
+                if (!matchesPart(selected)) {
+                    const mismatch = {
+                        requested_cid: cid,
+                        audio_cid: Number(selected?.cid || selected?.pageCid || selectionError?.sentryContext?.audio_cid || 0),
+                        audio_bvid: normalizeBvid(selected?.pageBvid || selectionError?.sentryContext?.audio_bvid),
+                        media_source: String(selected?.source || selectionError?.sentryContext?.media_source || "")
+                    };
+                    logASR.warn("asr_audio_source_identity_mismatch", { bvid, task: "asr", detail: mismatch });
+                    await notifyProgress({ stage: "identity_check", level: "info", text: "正在确认当前视频…", progress: 12 });
+                    const recovery = await recoverAsrAudioIdentity(tabId, { ...scope, tid, entry: payload.entry }, mismatch, operationController.signal, payload?.identityDeadline);
+                    if (operationController.signal.aborted) throw createUserAbortedError();
+                    if (diagnostic.id) await asrSummaryDiagnostics.record(tabId, diagnostic, "identity_recovery", recovery.detail);
+                    if (["VIDEO_CHANGED", "PART_CHANGED", "NAVIGATION_CANCELLED"].includes(recovery.result)) {
+                        throw createAppError("ABORTED", "已取消旧分 P 的转录");
+                    }
+                    selected = recovery.media;
+                    if (!matchesPart(selected)) {
+                        throw attachSentryContext(selectionError || createAppError("PART_IDENTITY_MISMATCH", "音轨与当前分 P 不一致，请重试"), {
+                            ...mismatch,
+                            current_cid: recovery.detail.pageCid,
+                            identity_recovery_result: recovery.result,
+                            identity_entry: payload.entry || "embedded",
+                            identity_retry_count: recovery.detail.attempts,
+                            identity_recovery_ms: recovery.detail.elapsedMs,
+                            identity_player_cid: recovery.detail.playerCid,
+                            identity_pagelist_cid: recovery.detail.pagelistCid,
+                            identity_current_part: recovery.detail.currentPart,
+                            identity_requested_part: recovery.detail.tid,
+                            identity_route_age_ms: recovery.detail.routeAgeMs,
+                            identity_navigation_changed: recovery.detail.navigationChanged
+                        });
+                    }
                 }
-                media = recovery.media;
-                if (!matchesPart(media)) {
-                    throw attachSentryContext(selectionError || createAppError("PART_IDENTITY_MISMATCH", "音轨与当前分 P 不一致，请重试"), {
-                        ...mismatch,
-                        current_cid: recovery.detail.pageCid,
-                        identity_recovery_result: recovery.result,
-                        identity_entry: payload.entry || "embedded",
-                        identity_retry_count: recovery.detail.attempts,
-                        identity_recovery_ms: recovery.detail.elapsedMs,
-                        identity_player_cid: recovery.detail.playerCid,
-                        identity_pagelist_cid: recovery.detail.pagelistCid,
-                        identity_current_part: recovery.detail.currentPart,
-                        identity_requested_part: recovery.detail.tid,
-                        identity_route_age_ms: recovery.detail.routeAgeMs,
-                        identity_navigation_changed: recovery.detail.navigationChanged
-                    });
+                return selected;
+            };
+            if (asrProvider === "groq") {
+                try {
+                    [media] = await Promise.all([
+                        selectAudio(),
+                        this.ensureGroqConnectivity(asrApiKey, tabId, bvid, operationController.signal, asrBaseUrl, scope)
+                    ]);
+                } catch (error) {
+                    operationController.abort();
+                    throw error;
                 }
+            } else {
+                media = await selectAudio();
             }
             const activeIdentity = await getTabState(tabId);
             if (operationController.signal.aborted || (navigationId && activeIdentity?.subtitleNavigationId !== navigationId)) {
@@ -4013,6 +4126,7 @@ class ContentProvider {
             await notifyProgress({ stage: "download", level: "info", text: "正在下载音轨...", progress: 20 });
             const audioFetchStartedAt = Date.now();
             const shouldAllowOversizeDownload = true;
+            diagnosticPhase = "audio_download";
             const audioFetchResult = await this.fetchAudioResourceWithFallback(
                 media,
                 tabId,
@@ -4048,6 +4162,7 @@ class ContentProvider {
                     audio_host_attempt: audioFetchResult.attempt
                 }
             });
+            diagnosticPhase = "provider";
             let transcription;
             const asrRequestStartedAt = Date.now();
             if (asrProvider === "mimo" || audioBlob.size >= asrMaxAudioBytes) {
@@ -4110,7 +4225,9 @@ class ContentProvider {
                 }, 2000);
 
                 try {
-                    transcription = asrProvider === "siliconflow"
+                    transcription = customAsr
+                        ? await requestCustomAsr(audioFile, asrApiKey, asrModel, asrBaseUrl, operationController.signal)
+                        : asrProvider === "siliconflow"
                         ? await this.requestSiliconFlowTranscription(audioFile, asrApiKey, asrModel, tabId, bvid, operationController.signal, scope)
                         : await this.requestGroqTranscription(audioFile, asrApiKey, asrModel, tabId, bvid, title || media.title || "", operationController.signal, asrBaseUrl, scope);
                 } finally {
@@ -4136,12 +4253,12 @@ class ContentProvider {
 
             await notifyProgress({ stage: "parse", level: "info", text: `${asrDisplayName} 正在解析中文字幕...`, progress: 90 });
             await updateProgressState({ transcriptionProgress: 90, updatedAt: Date.now() });
-            const rows = this.mapTranscriptionToRows(transcription.data, { noTimestamp: asrProvider === "siliconflow" || asrProvider === "mimo" });
+            const rows = this.mapTranscriptionToRows(transcription.data, { noTimestamp: customAsr || asrProvider === "siliconflow" || asrProvider === "mimo" });
             if (diagnostic.id) await asrSummaryDiagnostics.record(tabId, diagnostic, "asr_returned", {
                 rows: rows.length,
                 durationMs: Date.now() - asrRequestStartedAt
             });
-            if (!rows.length) throw new Error("转录返回为空，未生成可用字幕");
+            if (!rows.length) throw createAppError("ASR_EMPTY_RESPONSE", "转录返回为空，未生成可用字幕");
             diagnosticPhase = "cache_write";
             const stored = await handleSubtitleCaptured(tabId, {
                 bvid,
@@ -4219,8 +4336,14 @@ class ContentProvider {
             }, normalizedSettings);
             return { rows: rows.length, quota: transcription.quota };
         } catch (error) {
+            if (error?.name === "AbortError" || Number(error?.code) === 20 || /BodyStreamBuffer was aborted/i.test(error?.message)) {
+                error = operationController.signal.aborted ? createUserAbortedError()
+                    : createAppError("ASR_STREAM_INTERRUPTED", "音频传输中断，请检查网络后重试");
+            }
             const usageBlocked = isNonSoftwareTaskBlocker(error);
             attachSentryContext(error, {
+                asr_stage: diagnosticPhase,
+                ...(error?.timeoutMs ? { timeout_phase: "provider_transcription", timeout_ms: error.timeoutMs } : {}),
                 task: "transcribe",
                 task_id: taskId,
                 tabId,
@@ -4287,49 +4410,51 @@ class ContentProvider {
         }
     }
 
-    static async extractAudioSourceFromTab(tabId, payload, { playUrlOnly = false } = {}) {
+    static async extractAudioSourceFromTab(tabId, payload, { signal } = {}) {
+        const diagnostic = { audio_source_stage: "identity" };
         const requestedProvider = String(payload?.asrProvider || "").toLowerCase();
-        const provider = ["groq", "siliconflow", "mimo"].includes(requestedProvider) ? requestedProvider : "groq";
-        let identityMismatchError = null;
+        const provider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedProvider) ? requestedProvider : "groq";
         // 优先按当前 tab 的 aid/cid 主动请求 B 站 playurl，避免 SPA 页面缓存音频串线。
         try {
-            const result = await getCompatPlayUrlForTab(tabId, {
-                ...payload,
-                type: "audio"
-            });
+            const identity = await getCurrentBiliVideoIdentity(tabId, payload);
+            if (signal?.aborted) throw createUserAbortedError();
             const expectedBvid = normalizeBvid(payload?.bvid || "");
-            const identityBvid = normalizeBvid(result?.identity?.bvid || "");
-            const audio = Array.isArray(result?.streams) ? result.streams[0] : null;
-            if (audio?.url && (!expectedBvid || !identityBvid || expectedBvid === identityBvid)) {
-                return {
-                    url: audio.url,
-                    urls: audio.urls,
-                    title: String(result?.identity?.title || payload?.title || "").trim(),
-                    source: "playurl_api_audio",
-                    pageBvid: identityBvid || expectedBvid,
-                    cid: Number(result?.identity?.cid || payload?.cid || 0),
-                    page: Number(result?.identity?.page || payload?.tid || 0) || null,
-                    tid: result?.identity?.page ? String(result.identity.page) : (payload?.tid || null)
-                };
-            }
-            if (expectedBvid && identityBvid && expectedBvid !== identityBvid) {
-                logASR.warn("asr_playurl_identity_mismatch", {
-                    bvid: expectedBvid,
-                    task: "asr",
-                    provider,
-                    code: "ASR_PLAYURL_IDENTITY_MISMATCH",
-                    detail: {
-                        playurl_bvid: identityBvid,
-                        expected_bvid: expectedBvid
-                    }
-                });
-                identityMismatchError = attachSentryContext(createAppError("ASR_AUDIO_SOURCE_BVID_MISMATCH", "播放器信息还没同步，请重试"), {
+            const identityBvid = normalizeBvid(identity.bvid || "");
+            const wrongVideo = expectedBvid && identityBvid && expectedBvid !== identityBvid;
+            const wrongPart = Number(payload?.cid) > 0 && Number(identity.cid) > 0 && Number(payload.cid) !== Number(identity.cid);
+            if (wrongVideo || wrongPart) {
+                const error = wrongVideo
+                    ? createAppError("ASR_AUDIO_SOURCE_BVID_MISMATCH", "播放器信息还没同步，请重试")
+                    : createAppError("PART_IDENTITY_MISMATCH", "音轨与当前分 P 不一致，请重试");
+                throw attachSentryContext(error, {
                     audio_bvid: identityBvid,
-                    audio_cid: Number(result?.identity?.cid || 0),
+                    audio_cid: Number(identity.cid || 0),
                     media_source: "playurl_api_audio"
                 });
             }
+            diagnostic.audio_source_stage = "playback";
+            const data = await fetchBiliPlayUrlForTab(tabId, identity, { fnval: 16, qn: 0 });
+            diagnostic.audio_source_stage = "streams";
+            diagnostic.audio_stream_count = Array.isArray(data?.dash?.audio) ? data.dash.audio.length : 0;
+            diagnostic.audio_has_dash = !!data?.dash;
+            const audio = buildCompatAudioPayload(data, identity).streams[0];
+            if (audio?.url) {
+                return {
+                    url: audio.url,
+                    urls: audio.urls,
+                    title: String(identity.title || payload?.title || "").trim(),
+                    source: "playurl_api_audio",
+                    pageBvid: identityBvid || expectedBvid,
+                    cid: Number(identity.cid || payload?.cid || 0),
+                    page: Number(identity.page || payload?.tid || 0) || null,
+                    tid: identity.page ? String(identity.page) : (payload?.tid || null)
+                };
+            }
         } catch (error) {
+            if (signal?.aborted || ["ASR_AUDIO_SOURCE_BVID_MISMATCH", "PART_IDENTITY_MISMATCH"].includes(error?.code)) throw error;
+            diagnostic.audio_source_error = /^DOWNLOAD_[A-Z_]+$/.test(error?.code) ? error.code : "REQUEST_FAILED";
+            if (Number.isSafeInteger(error?.biliCode)) diagnostic.audio_bili_code = error.biliCode;
+            if (Number.isInteger(error?.status)) diagnostic.audio_http_status = error.status;
             logASR.warn("asr_playurl_audio_fetch_failed", {
                 bvid: normalizeBvid(payload?.bvid || ""),
                 task: "asr",
@@ -4341,11 +4466,10 @@ class ContentProvider {
             });
         }
 
-        if (playUrlOnly) return null;
-        if (identityMismatchError) throw identityMismatchError;
+        if (signal?.aborted) throw createUserAbortedError();
 
         // 降级使用 content.js 传来的音频地址。
-        if (payload?.audioUrl) {
+        if (payload?.audioUrl && payload.audioCid > 0 && payload.audioCid === payload.cid) {
             const title = String(payload.title || "").trim();
             return {
                 url: payload.audioUrl,
@@ -4357,40 +4481,8 @@ class ContentProvider {
                 tid: payload?.tid || null
             };
         }
-        // 降级：executeScript 读 __playinfo__（兜底，SPA 下可能是旧视频数据）
-        const results = await chrome.scripting.executeScript({
-            target: { tabId },
-            world: "MAIN",
-            func: (fallbackData) => {
-                const playinfo = globalThis.__playinfo__ || globalThis.window?.__playinfo__;
-                const state = globalThis.__INITIAL_STATE__ || {};
-                const videoData = state.videoData || state?.reduxAsyncConnect?.videoData || {};
-                const pages = Array.isArray(videoData.pages) ? videoData.pages : [];
-                const params = new URLSearchParams(String(location?.search || ""));
-                const pageIndex = Math.max(1, Number(params.get("p") || state.p || fallbackData.page || 1) || 1);
-                const page = pages.find((item) => Number(item?.page || 0) === pageIndex)
-                    || pages[pageIndex - 1]
-                    || pages.find((item) => Number(item?.cid || 0) === Number(fallbackData.cid || 0))
-                    || {};
-                const data = playinfo?.data || {};
-                const dash = data?.dash || {};
-                const audioList = Array.isArray(dash?.audio) ? dash.audio : [];
-                const first = audioList.find((item) => item?.baseUrl || item?.base_url) || audioList[0] || null;
-                const title = String(document?.title || "").replace(/_哔哩哔哩_bilibili\s*$/i, "").trim();
-                const match = String(location?.href || "").match(/\/video\/(BV[a-zA-Z0-9]+)/i);
-                return {
-                    url: first?.baseUrl || first?.base_url || "",
-                    title,
-                    source: "main_world_playinfo",
-                    pageBvid: match ? match[1] : "",
-                    cid: Number(page?.cid || fallbackData.cid || 0),
-                    page: pageIndex,
-                    tid: String(pageIndex)
-                };
-            },
-            args: [{ cid: Number(payload?.cid || 0), page: Number(payload?.tid || payload?.page || 1) || 1 }]
-        });
-        return results?.[0]?.result || null;
+        diagnostic.audio_fallback = !payload?.audioUrl ? "missing" : !payload.audioCid ? "unverified" : "cid_mismatch";
+        throw attachSentryContext(createAppError("ASR_AUDIO_FETCH_FAILED", "未提取到音轨地址，可能是付费视频、CDN 限制或页面未完成加载"), diagnostic);
     }
 
     static async fetchResourceToBlob(url, tabId, bvid = "", skipSizeCheck = false, maxBytes = GROQ_MAX_AUDIO_BYTES, signal = null) {
@@ -4527,7 +4619,7 @@ class ContentProvider {
             const result = results?.[0]?.result;
             if (!result?.ok) {
                 const error = createAppError(
-                    "ASR_PAGE_AUDIO_FETCH_FAILED",
+                    /timeout|超时/i.test(result?.reason || "") ? "ASR_PAGE_AUDIO_TIMEOUT" : "ASR_PAGE_AUDIO_FETCH_FAILED",
                     String(result?.reason || "页面分块下载音轨失败"),
                     { status: Number(result?.status || 0) || undefined }
                 );
@@ -4567,7 +4659,7 @@ class ContentProvider {
 
     static async fetchAudioResourceWithFallback(media, tabId, bvid = "", skipSizeCheck = false, maxBytes = GROQ_MAX_AUDIO_BYTES, signal = null, context = {}) {
         const candidateUrls = getAsrAudioCandidateUrls(media);
-        if (!candidateUrls.length) throw new Error("未找到可用音轨地址");
+        if (!candidateUrls.length) throw createAppError("ASR_AUDIO_FETCH_FAILED", "未找到可用音轨地址");
         let lastError = null;
         for (let index = 0; index < candidateUrls.length; index += 1) {
             const url = candidateUrls[index];
@@ -4637,7 +4729,8 @@ class ContentProvider {
                 }
             }
         }
-        throw lastError || new Error("所有音轨 CDN 均下载失败");
+        if (lastError?.code) throw lastError;
+        throw createAppError("ASR_AUDIO_FETCH_FAILED", lastError?.message || "所有音轨 CDN 均下载失败");
     }
 
     static async ensureGroqConnectivity(groqApiKey, tabId, bvid = "", externalSignal = null, baseUrl = DEFAULT_GROQ_BASE_URL, scope = {}) {
@@ -4658,20 +4751,14 @@ class ContentProvider {
             if (!response.ok) {
                 const responseText = await response.text().catch(() => "");
                 const detail = groqApiKey ? responseText.replaceAll(groqApiKey, "[Filtered]") : responseText;
-                if (response.status === 401) {
-                    throw createAppError("HTTP_401", "Groq API Key 无效，请检查设置中的 Groq API Key。", {
-                        status: response.status,
-                        providerErrorMessage: detail
-                    });
-                }
                 if (response.status === 403) {
                     throw createAppError(
                         "ASR_GROQ_ACCESS_BLOCKED",
                         "Groq 服务器拒绝了当前网络请求（Forbidden），请检查代理或设备是否能正常访问国际互联网后重试。",
-                        { status: response.status, detail: detail.slice(0, 180), providerErrorMessage: detail }
+                        { status: response.status }
                     );
                 }
-                throw createHttpError(response.status, `Groq 连接预检失败（HTTP ${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
+                throw createAsrHttpError("groq", response.status, detail, response.headers.get("retry-after"));
             }
             logASR.info("groq_connectivity_check_success", {
                 bvid,
@@ -4682,8 +4769,8 @@ class ContentProvider {
             });
             return response.status;
         } catch (error) {
-            if (error?.code && error.code !== "ASR_GROQ_UNREACHABLE") throw error;
             if (controller.signal.aborted && controller.signal.reason !== "timeout") throw createUserAbortedError();
+            if (typeof error?.code === "string" && error.code !== "ASR_GROQ_UNREACHABLE") throw error;
             const appError = createAppError(
                 "ASR_GROQ_UNREACHABLE",
                 "无法连接 Groq 服务器，请检查设备是否能正常访问国际互联网。"
@@ -4723,86 +4810,27 @@ class ContentProvider {
     }
 
     static async requestGroqTranscription(audioFile, groqApiKey, groqModel, tabId, bvid = "", videoTitle = "", externalSignal = null, baseUrl = DEFAULT_GROQ_BASE_URL, scope = {}) {
-        const providerLabel = "Groq";
         const formData = new FormData();
         formData.append("file", audioFile);
         formData.append("model", groqModel);
         formData.append("response_format", "verbose_json");
         formData.append("prompt", buildGroqTranscriptionPrompt(videoTitle));
         formData.append("timestamp_granularities[]", "segment");
-        const controller = new AbortController();
-        const forwardAbort = () => controller.abort(externalSignal?.reason || "aborted");
-        if (externalSignal) {
-            if (externalSignal.aborted) forwardAbort();
-            else externalSignal.addEventListener("abort", forwardAbort, { once: true });
-        }
-        const timeoutId = setTimeout(() => controller.abort("timeout"), ASR_TASK_TIMEOUT_MS);
-        let response;
-        try {
-            response = await fetch(buildAsrEndpoint(baseUrl, "audio/transcriptions", DEFAULT_GROQ_BASE_URL), {
-                method: "POST",
-                headers: { Authorization: `Bearer ${groqApiKey}` },
-                body: formData,
-                signal: controller.signal
-            });
-        } catch (error) {
-            if (controller.signal.aborted) {
-                if (controller.signal.reason === "timeout") {
-                    const timeoutError = createTaskTimeoutError("ASR_REQUEST_TIMEOUT", "转录请求超时，请稍后重试");
-                    attachSentryContext(timeoutError, {
-                        provider: "groq_asr",
-                        model: String(groqModel || ""),
-                        asr_stage: "provider_transcription",
-                        timeout_phase: "provider_transcription",
-                        timeout_ms: ASR_TASK_TIMEOUT_MS,
-                        request_stream: false,
-                        bypass_queue: true
-                    });
-                    throw timeoutError;
-                }
-                throw createUserAbortedError();
-            }
-            throw error;
-        } finally {
-            if (externalSignal) externalSignal.removeEventListener("abort", forwardAbort);
-            clearTimeout(timeoutId);
-        }
-        const quota = parseGroqQuotaHeaders(response.headers);
-        await updateTabState(tabId, {
-            quotaInfo: {
-                ...quota,
-                at: Date.now(),
-                status: response.status
-            },
-            updatedAt: Date.now()
-        }, scope.navigationId);
-        if (!response.ok) {
-            const detail = await response.text().catch(() => "");
-            if (response.status === 429) {
-                const retryAfterSec = parseRetryAfterSeconds(response.headers.get("retry-after"), detail);
+        let quota;
+        const { data } = await requestAsrResponse(buildAsrEndpoint(baseUrl, "audio/transcriptions", DEFAULT_GROQ_BASE_URL), {
+            method: "POST",
+            headers: { Authorization: `Bearer ${groqApiKey}` },
+            body: formData
+        }, {
+            provider: "groq", signal: externalSignal, timeoutMs: ASR_TASK_TIMEOUT_MS,
+            onHeaders: async (response, retryAfterSec) => {
+                quota = parseGroqQuotaHeaders(response.headers);
                 await updateTabState(tabId, {
-                    quotaInfo: {
-                        ...quota,
-                        retryAfterSec,
-                        at: Date.now(),
-                        status: response.status
-                    },
+                    quotaInfo: { ...quota, at: Date.now(), status: response.status, retryAfterSec },
                     updatedAt: Date.now()
                 }, scope.navigationId);
-                await notifyTranscribeStatus(tabId, {
-                    ...scope,
-                    stage: "error",
-                    level: "error",
-                    text: retryAfterSec > 0 ? `${providerLabel} 限流，请等待 ${retryAfterSec} 秒后重试` : `${providerLabel} 限流，请稍后重试`,
-                    progress: 0,
-                    retryAfterSec,
-                    quotaLine: buildGroqQuotaLine(quota),
-                    bvid
-                });
-                throw createAppError("ASR_RATE_LIMIT", retryAfterSec > 0 ? `${providerLabel} 限流，请等待 ${retryAfterSec} 秒后重试` : `${providerLabel} 限流，请稍后重试`, { status: response.status, retryAfterSec });
             }
-            throw createHttpError(response.status, `${providerLabel} 转录失败（${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
-        }
+        });
         await notifyTranscribeStatus(tabId, {
             ...scope,
             stage: "upload",
@@ -4812,7 +4840,6 @@ class ContentProvider {
             quotaLine: buildGroqQuotaLine(quota),
             bvid
         });
-        const data = await response.json().catch(() => null);
         return { data, quota };
     }
 
@@ -4822,7 +4849,7 @@ class ContentProvider {
         const videoTitle = String(options.videoTitle || "").trim();
         const groqApiKey = String(options.groqApiKey || "").trim();
         const groqModel = String(options.groqModel || "").trim() || "whisper-large-v3-turbo";
-        const provider = String(options.provider || "groq").toLowerCase() === "mimo" ? "mimo" : "groq";
+        const provider = ["custom_asr", "mimo"].includes(options.provider) ? options.provider : "groq";
         const maxAudioBytes = Number(options.maxAudioBytes || GROQ_MAX_AUDIO_BYTES);
         const signal = options.signal || null;
         if (signal?.aborted) throw createUserAbortedError();
@@ -4873,7 +4900,7 @@ class ContentProvider {
                 bvid,
                 apiKey: groqApiKey,
                 model: groqModel,
-                baseUrl: String(options.baseUrl || DEFAULT_GROQ_BASE_URL),
+                baseUrl: String(options.baseUrl || (provider === "custom_asr" ? "" : DEFAULT_GROQ_BASE_URL)),
                 mimoTokenPlanRegion: normalizeMimoTokenPlanRegion(options.mimoTokenPlanRegion),
                 mimoTokenPlanRegionMode: normalizeMimoTokenPlanRegionMode(options.mimoTokenPlanRegionMode),
                 videoTitle
@@ -5001,55 +5028,11 @@ class ContentProvider {
         const formData = new FormData();
         formData.append("file", audioFile);
         formData.append("model", model || "FunAudioLLM/SenseVoiceSmall");
-        const controller = new AbortController();
-        const forwardAbort = () => controller.abort(externalSignal?.reason || "aborted");
-        if (externalSignal) {
-            if (externalSignal.aborted) forwardAbort();
-            else externalSignal.addEventListener("abort", forwardAbort, { once: true });
-        }
-        const timeoutId = setTimeout(() => controller.abort("timeout"), ASR_TASK_TIMEOUT_MS);
-        let response;
-        try {
-            response = await fetch(SILICONFLOW_AUDIO_TRANSCRIBE_URL, {
-                method: "POST",
-                headers: { Authorization: `Bearer ${apiKey}` },
-                body: formData,
-                signal: controller.signal
-            });
-        } catch (error) {
-            if (controller.signal.aborted) {
-                if (controller.signal.reason === "timeout") {
-                    const timeoutError = createTaskTimeoutError("ASR_REQUEST_TIMEOUT", "转录请求超时，请稍后重试");
-                    attachSentryContext(timeoutError, {
-                        provider: "siliconflow_asr",
-                        model: String(model || ""),
-                        asr_stage: "provider_transcription",
-                        timeout_phase: "provider_transcription",
-                        timeout_ms: ASR_TASK_TIMEOUT_MS,
-                        request_stream: false,
-                        bypass_queue: true
-                    });
-                    throw timeoutError;
-                }
-                throw createUserAbortedError();
-            }
-            throw error;
-        } finally {
-            if (externalSignal) externalSignal.removeEventListener("abort", forwardAbort);
-            clearTimeout(timeoutId);
-        }
-        if (!response.ok) {
-            const detail = await response.text().catch(() => "");
-            if (response.status === 429) {
-                throw createAppError("ASR_RATE_LIMIT", "硅基流动限流，请稍后重试", { status: response.status });
-            }
-            if (isSiliconFlowAsrModelUnavailable(response.status, detail)) {
-                throw createAppError("ASR_SILICONFLOW_MODEL_UNAVAILABLE", "硅基流动转录模型不可用", { status: response.status });
-            }
-            const error = createHttpError(response.status, `硅基流动转录失败（${response.status}）${detail ? `：${detail.slice(0, 180)}` : ""}`);
-            error.code = "ASR_SILICONFLOW_FAILED";
-            throw error;
-        }
+        const { data } = await requestAsrResponse(SILICONFLOW_AUDIO_TRANSCRIBE_URL, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${apiKey}` },
+            body: formData
+        }, { provider: "siliconflow", signal: externalSignal, timeoutMs: ASR_TASK_TIMEOUT_MS });
         await notifyTranscribeStatus(tabId, {
             ...scope,
             stage: "upload",
@@ -5058,7 +5041,6 @@ class ContentProvider {
             progress: 70,
             bvid
         });
-        const data = await response.json().catch(() => null);
         return { data, quota: null };
     }
 
@@ -5112,52 +5094,13 @@ async function notifyTranscribeStatus(tabId, payload) {
         quota: String(payload?.quotaLine || ""),
         retry_after: Number(payload?.retryAfterSec || 0)
     });
-    if (Number(payload?.retryAfterSec || 0) > 0) {
-        startRetryCountdown(tabId, Number(payload.retryAfterSec), {
-            bvid: payload.bvid, cid: payload.cid, navigationId: payload.navigationId
-        });
-    }
-}
-
-function startRetryCountdown(tabId, retryAfterSec, scope = {}) {
-    const maxSeconds = Math.max(0, Math.floor(retryAfterSec || 0));
-    if (!maxSeconds) return;
-    let remain = maxSeconds;
-    const timer = setInterval(async () => {
-        remain -= 1;
-        if (remain <= 0) {
-            clearInterval(timer);
-            try {
-                await chrome.tabs.sendMessage(tabId, {
-                    action: "TRANSCRIBE_STATUS",
-                    stage: "retry_countdown",
-                    level: "info",
-                    text: "可以重试转录了",
-                    retryAfterSec: 0,
-                    ...scope
-                });
-            } catch (_) {}
-            return;
-        }
-        try {
-            await chrome.tabs.sendMessage(tabId, {
-                action: "TRANSCRIBE_STATUS",
-                stage: "retry_countdown",
-                level: "info",
-                text: `请等待 ${remain} 秒后重试`,
-                retryAfterSec: remain,
-                ...scope
-            });
-        } catch (_) {
-            clearInterval(timer);
-        }
-    }, 1000);
 }
 
 function selectBiliPagelistIdentity(pages, requestedPage = 1) {
     const list = Array.isArray(pages) ? pages : [];
     const pageNumber = Math.max(1, Math.floor(Number(requestedPage || 1)) || 1);
-    const page = list.find((item) => Number(item?.page || 0) === pageNumber) || list[pageNumber - 1] || null;
+    const page = list.find((item) => Number(item?.page || 0) === pageNumber)
+        || (list[pageNumber - 1]?.page == null ? list[pageNumber - 1] : null);
     return {
         cid: Number(page?.cid || 0),
         partCount: list.length
@@ -5186,7 +5129,8 @@ async function resolveBiliPagelistIdentityInPage(tabId, rawBvid, requestedPage =
                     const pages = Array.isArray(body?.data) ? body.data : [];
                     if (Number(body?.code || 0) !== 0 || !pages.length) return null;
                     const p = Math.max(1, Math.floor(Number(pageNumber || 1)) || 1);
-                    const page = pages.find((item) => Number(item?.page || 0) === p) || pages[p - 1] || null;
+                    const page = pages.find((item) => Number(item?.page || 0) === p)
+                        || (pages[p - 1]?.page == null ? pages[p - 1] : null);
                     return { cid: Number(page?.cid || 0), partCount: pages.length };
                 } finally {
                     clearTimeout(timeoutId);
@@ -5917,6 +5861,7 @@ async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {
             updatedAt: Date.now()
         });
         await promotePendingSinglePartCacheForTab(bvid, tabId);
+        if (task === "summary" && result) scheduleAutomaticMap(tabId, identity);
         const resultSettings = getSettingsForTaskResult(settings, usageTaskContext, task);
         queueBackgroundOperation("cloud_feature_cache", () => persistCloudFeaturePatch(
             bvid,
@@ -6062,6 +6007,9 @@ async function runSummarySegmentsTasks(tabId, bvid, force, settings, taskContext
         throw error;
     }
     await finalizeSummarySegmentsTaskState(tabId, bvid, results, usageTaskContext);
+    if (results?.summary?.ok && results.summary.data && (force || !String(cache.summary || "").trim() || settings.prefMode === "efficiency")) {
+        scheduleAutomaticMap(tabId, identity);
+    }
     const cloudPatch = {};
     if (results?.summary?.ok) cloudPatch.summary = results.summary.data;
     if (results?.segments?.ok) cloudPatch.segments = results.segments.data;
@@ -7506,7 +7454,7 @@ async function requestOffscreenGroqChunkTranscription(payload = {}) {
         throw createAppError(
             response?.code || "ASR_CHUNKING_FAILED",
             response?.error || "音轨切片失败，请稍后重试",
-            { status: response?.status }
+            { status: response?.status, retryAfterSec: response?.retryAfterSec }
         );
     }
     return response.result || {};
@@ -8189,7 +8137,7 @@ function resolveUsageStatusByError(error) {
 function resolveUsageErrorCode(error, fallback = "UNKNOWN") {
     const originalCode = String(error?.code || fallback || "UNKNOWN").trim() || "UNKNOWN";
     const normalizedCode = originalCode.toUpperCase();
-    if (normalizedCode.startsWith("HTTP_429_")) return originalCode;
+    if (["ASR_GROQ_AUDIO_QUOTA", "ASR_RATE_LIMIT"].includes(normalizedCode) || normalizedCode.startsWith("HTTP_429_")) return originalCode;
     if (normalizedCode !== "HTTP_429" && Number(error?.status || 0) !== 429) return originalCode;
     const reason = classifyProvider429Error(error);
     return ({
@@ -8209,6 +8157,8 @@ function isNonSoftwareTaskBlocker(error) {
         "MISSING_API_KEY",
         "HTTP_401",
         "HTTP_402",
+        "HTTP_402_INSUFFICIENT_BALANCE",
+        "ASR_GROQ_AUDIO_QUOTA",
         "HTTP_403",
         "HTTP_429",
         "ASR_FORBIDDEN",
@@ -10272,7 +10222,8 @@ async function callAIWithTimeout(settings, messages, timeoutMs, options = {}) {
     const runRequest = (requestSettings, requestOptions = options) => runAIRequestWith429Backoff(
         requestSettings,
         requestOptions,
-        () => callAIWithTimeoutOnce(requestSettings, messages, timeoutMs, {
+        () => callAIWithTimeoutOnce(requestSettings, messages,
+            options.mapProgress && requestOptions.disableModelFallback ? EFFICIENCY_TASK_TIMEOUT_MS : timeoutMs, {
             ...requestOptions,
             suppress429FailureLog: true
         })
@@ -10280,10 +10231,12 @@ async function callAIWithTimeout(settings, messages, timeoutMs, options = {}) {
     try {
         return await runRequest(settings);
     } catch (error) {
-        const fallbackResult = await tryModelScopeFallback(settings, options, error, (fallbackSettings) => runRequest(
-            fallbackSettings,
-            { ...options, disableModelFallback: true, disableProvider429Retry: true }
-        ));
+        options.mapSignal?.throwIfAborted();
+        const fallbackResult = await tryModelScopeFallback(settings, options, error, (fallbackSettings) => {
+            options.mapProgress?.(error.code === "AI_RESPONSE_TIMEOUT"
+                ? "主模型响应超时，正在使用备用模型" : "主模型暂不可用，正在使用备用模型");
+            return runRequest(fallbackSettings, { ...options, disableModelFallback: true, disableProvider429Retry: true });
+        });
         if (fallbackResult) return fallbackResult;
         throw error;
     }
@@ -10300,6 +10253,8 @@ function logProviderRequestMetadata(settings, options = {}, metadata = {}) {
 
 async function callAIWithTimeoutOnce(settings, messages, timeoutMs, options = {}) {
     const controller = new AbortController();
+    const abortMap = () => controller.abort("aborted");
+    options.mapSignal?.addEventListener("abort", abortMap, { once: true });
     const unregister = registerTabAbortController(options?.tabId, controller);
     const queue = getAIQueue(options.component);
     const queueSizeAtStart = queue.pending.length;
@@ -10307,6 +10262,7 @@ async function callAIWithTimeoutOnce(settings, messages, timeoutMs, options = {}
     const timing = createProviderRequestTiming({ controller, timeoutMs });
     try {
         const requestRunner = () => {
+            options.mapSignal?.throwIfAborted();
             const requestTiming = timing.startRequest();
             recordAsrSummaryModelRequest(options);
             logAI.debug("provider_request_start", {
@@ -10426,6 +10382,7 @@ async function callAIWithTimeoutOnce(settings, messages, timeoutMs, options = {}
         }));
         throw error;
     } finally {
+        options.mapSignal?.removeEventListener("abort", abortMap);
         unregister();
         timing.finish();
     }
@@ -11499,9 +11456,6 @@ function normalizeSettings(settings, providerCatalog = PROVIDERS) {
     delete base.remoteConfig;
     delete base.providerCatalog;
     delete base.segmentPromptVariant;
-    delete base.customAsrBaseUrl;
-    delete base.customAsrApiKey;
-    delete base.customAsrModel;
     delete base.customSession;
     const customProtocol = String(base.customProtocol || "openai").toLowerCase() === "claude" ? "claude" : "openai";
     const rawCustomBaseUrl = String(base.customBaseUrl || "").trim();
@@ -11540,7 +11494,7 @@ function normalizeSettings(settings, providerCatalog = PROVIDERS) {
     }, providerCatalog);
     const model = resolvedProviderModel.model;
     const requestedAsrProvider = String(base.asrProvider || DEFAULT_SETTINGS.asrProvider || "groq").toLowerCase();
-    const asrProvider = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
+    const asrProvider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
     const apiKey = String(providerApiKeys[provider] || base.apiKey || "").trim();
     if (apiKey) providerApiKeys[provider] = apiKey;
     const groqApiKey = String(base.groqApiKey || "").trim();
@@ -11602,6 +11556,9 @@ function normalizeSettings(settings, providerCatalog = PROVIDERS) {
         customProtocol,
         customModel,
         asrProvider,
+        customAsrBaseUrl: String(base.customAsrBaseUrl || "").trim(),
+        customAsrApiKey: String(base.customAsrApiKey || "").trim(),
+        customAsrModel: String(base.customAsrModel || "").trim(),
         groqApiKey,
         groqModel,
         groqBaseUrl,

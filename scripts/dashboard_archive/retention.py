@@ -59,6 +59,11 @@ def certify(db, storage, work, day, entry):
 
 
 def certify_days(db, storage, work, manifest, today):
+    for key, entry in sorted(manifest["days"].items()):
+        extra = entry.get("details", {}).get("usage_events")
+        if extra and (extra["missing_from_supplement"] or extra["additional_rows"]):
+            print(f"::warning::Retention held for {key}: missing={extra['missing_from_supplement']} "
+                  f"additional={extra['additional_rows']}")
     for age in (7, 30, 8, 31):
         day = today - timedelta(days=age)
         entry = manifest["days"].get(str(day))

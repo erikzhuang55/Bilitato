@@ -12,7 +12,6 @@ const {
     normalizeBvidCase,
     resolveDefaultOpenPage,
     serializeTimelineDetail,
-    shouldIsolateChatInputKey,
     sleep,
     toNumberOrNaN,
     toSrtTime
@@ -37,7 +36,7 @@ const {
 
 function isNoTimestampSubtitleCache(cache = {}) {
     const source = String(cache?.subtitleSource || "").toLowerCase();
-    if (source === "siliconflow" || source === "funasr" || source === "mimo") return true;
+    if (source === "siliconflow" || source === "funasr" || source === "mimo" || source === "custom_asr") return true;
     const raw = Array.isArray(cache?.rawSubtitle) ? cache.rawSubtitle : [];
     if (!raw.length) return false;
     return raw.some((item) => item?.noTimestamp === true);
@@ -252,6 +251,7 @@ const {
 } = globalThis.BilitatoContentErrorReporter || {};
 const {
     mapErrorToView,
+    mapAsrErrorToView,
     renderErrorPanel,
     renderAsrRecoveryPreview
 } = globalThis.BilitatoContentErrorMessages || {};
@@ -308,21 +308,12 @@ const SUMMARY_DRAFT_TTL_MS = 10 * 60 * 1000;
 const SUMMARY_DRAFT_STORAGE_PREFIX = "summaryDraft_";
 const FEEDBACK_SUBMITTED_STORAGE_KEY = "feedbackSubmitted";
 const FEEDBACK_PENDING_REPLY_TEXT = "感谢你的反馈！我会尽量在24小时内回复。";
-const BUILTIN_ANNOUNCEMENTS = Object.freeze([Object.freeze({
-    key: "modelscope_magicube_2026_08",
-    title: "ModelScope 免费额度机制更新",
-    summary: "ModelScope 免费额度机制更新，点击查看",
-    content: "modelscope目前更新了调用机制，取消了每天自动刷新的调用额度，而是改为魔粒兑换免费额度，每日登录赠送200魔粒（约等于200次调用），如您频繁出现额度不足的提示，请登录 ModelScope 个人中心即可刷新每日免费调用额度，祝调用愉快！",
-    linkUrl: "https://modelscope.cn/my/overview",
-    linkLabel: "前往 ModelScope",
-    showBanner: true,
-    publishedAt: "2026-08-08T00:00:00+08:00",
-    updatedAt: "2026-08-08T00:00:00+08:00"
-})]);
+const BUILTIN_ANNOUNCEMENTS = globalThis.BilitatoContentSettings.BUILTIN_ANNOUNCEMENTS;
 
 function getAsrApiKeyRequirement(settings = {}) {
     const requested = String(settings.asrProvider || "groq").toLowerCase();
-    const provider = ["groq", "siliconflow", "mimo"].includes(requested) ? requested : "groq";
+    const provider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requested) ? requested : "groq";
+    if (provider === "custom_asr") return { provider, providerName: "自定义转录服务", missing: !settings.customAsrModel || !settings.customAsrBaseUrl, hint: "请先在音频识别设置中填写自定义转录地址和模型名称" };
     const providerName = provider === "siliconflow" ? "硅基流动" : (provider === "mimo" ? "Mimo" : "Groq");
     const apiKey = provider === "siliconflow"
         ? settings.siliconFlowApiKey
@@ -383,7 +374,6 @@ const appState = {
     debugLogOnlyFailures: false,
     debugLogView: "timeline",
     debugScenarioResult: null,
-    asrRateLimitRetryAfterSec: 0,
     asrUiTraceLogs: [],
     chatAutoScrollPausedUntil: 0,
     pendingSubtitle: null,
@@ -480,6 +470,7 @@ const appState = {
     },
     feedbackDraft: {
         type: "bug",
+        nickname: "",
         content: "",
         includeLogs: true
     },
@@ -713,6 +704,7 @@ function getSubtitlePresentationSignature() {
         String(appState.asrSession?.statusText || ""),
         getVideoIdentityRecovery()?.phase || "",
         appState.panelErrors?.CC?.code || "",
+        appState.panelErrors?.CC?.actionText || "",
         appState.subtitleSwitchNoticeId || "",
         asrKeyRequirement.provider,
         asrKeyRequirement.missing
@@ -1932,7 +1924,7 @@ function toErrorInput(error, fallbackMessage = "请求失败") {
         message: String(error?.message || error?.error || fallbackMessage),
         code: String(error?.code || ""),
         status: Number(error?.status || 0) || undefined,
-        retryAfterSec: Number(error?.retryAfterSec || appState.asrRateLimitRetryAfterSec || 0) || undefined
+        retryAfterSec: Number(error?.retryAfterSec || 0) || undefined
     };
 }
 
@@ -1959,6 +1951,29 @@ function showAsrIdentityError(error, navigationId = getSubtitleNavigationId()) {
     setPanelError("CC", { code: "VIDEO_IDENTITY_RECOVERY_FAILED" });
     logContent.warn("video_identity_recovery_failed", { code: error.code });
     renderContent();
+}
+
+function showTranscriptionError(error, navigationId) {
+    if (isAsrIdentityError(error)) return showAsrIdentityError(error, navigationId);
+    const view = mapAsrErrorToView(error, appState.settings?.asrProvider);
+    if (!view) return;
+    appState.panelErrors = { ...appState.panelErrors, CC: view };
+    showToast(view.message);
+    if (!view.actionDisabled) return;
+    const until = Date.now() + Number(error.retryAfterSec) * 1000;
+    clearInterval(appState.transcribeCountdownTimer);
+    appState.transcribeCountdownTimer = setInterval(() => {
+        const remaining = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+        const current = navigationId === getSubtitleNavigationId() && appState.panelErrors?.CC === view;
+        if (!current || !remaining) {
+            clearInterval(appState.transcribeCountdownTimer);
+            appState.transcribeCountdownTimer = null;
+        }
+        if (!current) return;
+        view.actionDisabled = remaining > 0;
+        view.actionText = remaining ? `请等待 ${remaining} 秒` : "重试转录";
+        renderContent();
+    }, 1000);
 }
 
 function getVideoIdentityRecovery() {
@@ -2035,6 +2050,7 @@ const logInject = globalThis.AIPluginLogger.create("inject", {
 });
 let logWindowVisible = false;
 let playerWideModeActive = false;
+let widePanelAutoOpened = false;
 let wideSidePanelOpenPending = false;
 
 bootstrap();
@@ -2054,7 +2070,9 @@ async function bootstrap() {
             pendingPartClick = { navigationId: getSubtitleNavigationId(), at: Date.now() };
         }
     }, true);
-    window.addEventListener("keydown", isolateChatInputKeyboardEvent, true);
+    for (const type of ["keydown", "keypress", "keyup"]) {
+        window.addEventListener(type, isolatePanelKeyboardEvent, true);
+    }
     window.addEventListener("keydown", onGlobalShortcut, true);
     window.addEventListener("resize", syncPanelHeightMode);
     initPlayerWideModeBridge();
@@ -2176,6 +2194,18 @@ async function onInjectMessage(event) {
             const infoBvid = normalizeBvidCase(normalizedInfo?._bvid || "");
             if (normalizedInfo && (!pageBvid || !infoBvid || infoBvid === pageBvid)
                 && normalizeComparablePartId(normalizedInfo._p) === normalizeComparablePartId(getRoutePartId())) {
+                const incomingCid = Number(normalizedInfo._cid || 0);
+                const verifiedCid = getVerifiedSubtitleCidForCurrentRoute(pageBvid);
+                if (verifiedCid && incomingCid !== verifiedCid) return;
+                const route = readVideoIdentity();
+                if (route.cid && incomingCid !== route.cid) {
+                    if (route.switching || !incomingCid) return;
+                    const check = await chrome.runtime.sendMessage({
+                        action: "VERIFY_ROUTE_PART", bvid: pageBvid, tid: route.tid, navigationId: route.navigationId
+                    }).catch(() => null);
+                    if (route.navigationId !== getSubtitleNavigationId() || readVideoIdentity().switching
+                        || Number(check?.identity?.cid) !== incomingCid) return;
+                }
                 const partCount = Number(normalizedInfo?._partCount || 0);
                 if (partCount > 0) appState.injectPartCount = partCount;
                 acceptConfirmedRouteCid(infoBvid || pageBvid, Number(normalizedInfo?._cid || 0), "playinfo");
@@ -2700,7 +2730,19 @@ function isWideScreenToggleClick(event) {
     return false;
 }
 
+function syncWidePanelOffset() {
+    const root = document.getElementById("__bili_ai_plugin_root__");
+    if (!root) return;
+    const danmaku = root.parentElement?.querySelector("#danmukuBox");
+    // B 站将宽屏播放器的占位留在弹幕区上方。相对定位只移动面板，不增加页面高度。
+    const margin = danmaku && !isPlayerFullscreen() && root.style.display !== "none"
+        ? parseFloat(getComputedStyle(danmaku).marginTop) : 0;
+    root.style.position = margin > 100 ? "relative" : "";
+    root.style.top = margin > 100 ? `${margin}px` : "";
+}
+
 function syncPlayerWideMode() {
+    syncWidePanelOffset();
     if (isPlayerFullscreen()) {
         syncWideSidePanelButton();
         return false;
@@ -2732,6 +2774,7 @@ function openSidePanelForWideMode({ automatic = false } = {}) {
                 if (!automatic) showToast("请点击 Firefox 工具栏中的 Bilitato 图标打开侧边栏");
                 return;
             }
+            widePanelAutoOpened = automatic;
             setEmbeddedPanelVisible(false);
             logUI.info("wide_mode_side_panel_opened", { task: "ui" });
         })
@@ -2765,6 +2808,7 @@ function syncWideSidePanelButton() {
 function onPlayerWideToggleClick(event) {
     if (isPlayerFullscreen() || !isWideScreenToggleClick(event)) return;
     if (appState.settings && appState.settings.autoOpenSidePanelInWideMode !== false
+        && document.getElementById("__bili_ai_plugin_root__")?.style.display !== "none"
         && !appState.isCollapsed && !isPlayerWideMode()) {
         openSidePanelForWideMode({ automatic: true });
     }
@@ -2839,6 +2883,7 @@ async function waitPanelMount() {
         const styleLink = document.createElement("link");
         styleLink.rel = "stylesheet";
         styleLink.href = chrome.runtime.getURL("content.css");
+        addMapStyle(panelShadowRoot);
         const mathStyle = document.createElement("link");
         mathStyle.rel = "stylesheet";
         mathStyle.href = chrome.runtime.getURL("vendor/katex/katex.min.css");
@@ -2951,6 +2996,7 @@ async function waitPanelMount() {
         }
     }
     
+    syncWidePanelOffset();
     // Initial height sync
     setTimeout(syncPluginHeight, 500);
     setTimeout(() => {
@@ -2980,6 +3026,7 @@ function initResizeObserver() {
 }
 
 function syncPluginHeight() {
+    syncWidePanelOffset();
     if (appState.isCollapsed || isPlayerFullscreen()) return;
     const box = panelShadowRoot ? panelShadowRoot.querySelector(".ai-summary-plugin-box") : null;
     if (!box) return;
@@ -3163,9 +3210,11 @@ function recordDebugScenarioResult(result = {}) {
 }
 
 function setEmbeddedPanelVisible(visible = true) {
+    if (visible) widePanelAutoOpened = false;
     const root = document.getElementById("__bili_ai_plugin_root__");
     if (!root) return;
     root.style.display = visible ? "" : "none";
+    syncWidePanelOffset();
     syncWideSidePanelButton();
 }
 
@@ -4010,8 +4059,8 @@ function bindPanelDelegatedEvents() {
             window.open(reviewUrl, "_blank", "noopener,noreferrer");
             return;
         }
-        if (action === "settings-authorize-custom-origin") {
-            authorizeCustomOriginFromPanel();
+        if (action === "settings-authorize-custom-origin" || action === "settings-authorize-custom-asr-origin") {
+            authorizeCustomOriginFromPanel(action === "settings-authorize-custom-asr-origin");
             return;
         }
         if (action === "settings-edit-groq-base-url") {
@@ -4596,8 +4645,10 @@ async function submitFeedbackFromPanel() {
     const typeInput = panel?.querySelector("#feedback-type");
     const includeLogsInput = panel?.querySelector("#feedback-include-logs");
     const content = String(contentInput?.value || "").trim();
+    const nickname = panel?.querySelector("#feedback-nickname")?.value.trim() || "";
     appState.feedbackDraft = {
         type: String(typeInput?.value || "bug"),
+        nickname,
         content,
         includeLogs: includeLogsInput?.checked !== false
     };
@@ -4614,6 +4665,7 @@ async function submitFeedbackFromPanel() {
         const res = await chrome.runtime.sendMessage({
             action: "SUBMIT_FEEDBACK",
             type: String(typeInput?.value || "bug"),
+            nickname,
             content,
             bvid: resolveCurrentBvid() || appState.tabState?.activeBvid || "",
             includeLogs: includeLogsInput?.checked !== false,
@@ -4629,9 +4681,10 @@ async function submitFeedbackFromPanel() {
             statusText: res.feedback?.statusText || FEEDBACK_PENDING_REPLY_TEXT,
             errorText: ""
         });
-        await setFeedbackSubmissionState(true);
-        appState.feedbackDraft = { type: "bug", content: "", includeLogs: true };
+        appState.feedbackDraft = { type: "bug", nickname: "", content: "", includeLogs: true };
         appState.feedbackThreadUi?.clear();
+        settingsSignatures.delete(panel);
+        await setFeedbackSubmissionState(true);
         showToast("反馈已提交");
         renderNav();
         renderContent();
@@ -4686,6 +4739,9 @@ function renderFeedbackCenter() {
                 </div>
             </div>
             ${renderFeedbackTypeSelect(draft.type)}
+            <label class="feedback-description-label" for="feedback-nickname">花名（选填）</label>
+            <input id="feedback-nickname" type="text" data-feedback-field="true" maxlength="24" autocomplete="off" placeholder="想被怎样称呼？" aria-describedby="feedback-credit-hint" value="${escapeHtmlAttr(draft.nickname || "")}" ${feedback.submitting ? "disabled" : ""}>
+            <div class="feedback-subtitle" id="feedback-credit-hint">填写有机会出现在每次发版的鸣谢中哦～</div>
             <label class="feedback-description-label" for="feedback-content">问题描述</label>
             <textarea id="feedback-content" data-feedback-field="true" maxlength="3000" placeholder="你遇到了什么问题？可以贴一张截图。" ${feedback.submitting ? "disabled" : ""}>${escapeHtml(draft.content)}</textarea>
             <div data-feedback-new-picker>${appState.feedbackThreadUi?.markup() || ""}</div>
@@ -4785,7 +4841,89 @@ async function takePanelScreenshot() {
     }
 }
 
+function addMapStyle(root) {
+    const style = document.createElement("link");
+    style.rel = "stylesheet";
+    style.href = chrome.runtime.getURL("content/mindMap.css");
+    root.appendChild(style);
+}
+
+let mapOverlayRoot;
+function currentMapIdentity() {
+    const video = readVideoIdentity();
+    return { bvid: video.rawBvid, tid: Number(video.tid), cid: video.cid || getVerifiedSubtitleCidForCurrentRoute(video.rawBvid) };
+}
+
+function assertMapVideo(identity) {
+    const current = currentMapIdentity();
+    if (!current.bvid || current.bvid.toLowerCase() !== String(identity.bvid).toLowerCase()
+        || current.tid !== Number(identity.tid) || (Number(identity.cid) && Number(identity.cid) !== current.cid)) {
+        throw new Error("视频或分 P 已切换，请回到原视频后重试");
+    }
+}
+
+async function seekMapReference(identity, ref) {
+    assertMapVideo(identity);
+    if (Number.isFinite(ref.time)) {
+        if (!document.querySelector("video")) throw new Error("播放器尚未就绪，请稍后重试");
+        return jumpTo(ref.time);
+    }
+    setEmbeddedPanelVisible(true);
+    appState.followEnabled = false;
+    appState.ccSearchTerm = "";
+    appState.activePage = "CC";
+    renderNav();
+    renderContent();
+    const search = panelShadowRoot.getElementById("cc-search-input");
+    if (search?.value) {
+        search.value = "";
+        applyCCSearchFilter(panelShadowRoot.getElementById("page-CC"), "");
+    }
+    globalThis.BilitatoMapClient.locate(panelShadowRoot, ref);
+}
+
+function mapOptions(identity, root) {
+    return globalThis.BilitatoMapClient.options({
+        ...identity, root, theme: resolveThemeMode(),
+        expand: () => openMapOverlay(identity), seek: ref => seekMapReference(identity, ref)
+    });
+}
+
+function openMapOverlay(identity) {
+    assertMapVideo(identity);
+    if (!mapOverlayRoot?.host.isConnected) {
+        const host = document.createElement("div");
+        host.id = "__bilitato_map_overlay__";
+        mapOverlayRoot = host.attachShadow({ mode: "open" });
+        addMapStyle(mapOverlayRoot);
+        document.documentElement.appendChild(host);
+    }
+    return globalThis.BilitatoMindMap.open(mapOptions(identity, mapOverlayRoot));
+}
+
 function renderSummary(panel) {
+    renderSummaryBody(panel);
+    const identity = currentMapIdentity();
+    if (!identity.bvid) return;
+    if (isCacheForCurrentRouteVideo(appState.cache, identity.bvid)) {
+        globalThis.BilitatoSummaryCitations.bind(panel.querySelector(".summary-result-text"), appState.cache,
+            ref => seekMapReference(identity, ref), showToast);
+    }
+    let host = panel.querySelector("[data-map-host]");
+    if (!host) {
+        host = document.createElement("div");
+        host.dataset.mapHost = "";
+        const header = panel.querySelector(".page-header");
+        if (header) header.after(host);
+        else panel.prepend(host);
+    }
+    const key = [identity.bvid, identity.cid, identity.tid, resolveThemeMode()].join("|");
+    if (host.dataset.mapKey === key) return;
+    host.dataset.mapKey = key;
+    globalThis.BilitatoMindMap.mount(host, mapOptions(identity, panelShadowRoot));
+}
+
+function renderSummaryBody(panel) {
     const recovery = getVideoIdentityRecovery();
     if (recovery?.phase === "checking" && ["summary", "segments"].includes(recovery.task)) {
         panel.dataset.lastSignature = "";
@@ -5280,7 +5418,7 @@ function renderCC(panel) {
     const progress = running ? Math.max(stateProgress, localProgress, sessionProgress) : 0;
 
     const isAsrSubtitle = subtitleSource === "groq" || subtitleSource === "whisper" || subtitleSource === "siliconflow" || subtitleSource === "funasr" || subtitleSource === "mimo" || subtitleSource === "custom_asr";
-    const isNoTimestampSubtitle = subtitleSource === "siliconflow" || subtitleSource === "funasr" || subtitleSource === "mimo";
+    const isNoTimestampSubtitle = subtitleSource === "siliconflow" || subtitleSource === "funasr" || subtitleSource === "mimo" || subtitleSource === "custom_asr";
     const shouldShowRegenerate = rows.length > 0 && isAsrSubtitle && !running;
     const playbackCues = (subtitleSource === "groq" || subtitleSource === "whisper" || subtitleSource === "custom_asr")
         ? buildPlaybackSubtitleCues(rows)
@@ -5319,9 +5457,9 @@ function renderCC(panel) {
         : "";
     const searchBoxHtml = `<div class="cc-search-container"><input type="text" id="cc-search-input" class="cc-search-input" placeholder="搜索字幕..." /><button type="button" class="cc-search-clear" data-button-tooltip="清空搜索" aria-label="清空搜索">×</button></div>`;
     const progressBarHtml = '';
-    const identityError = !running && isAsrIdentityError(appState.panelErrors?.CC) ? appState.panelErrors.CC : null;
-    const identityNotice = rows.length && identityError && renderErrorPanel
-        ? renderErrorPanel(identityError, "transcription-start")
+    const asrError = !running && appState.panelErrors?.CC;
+    const identityNotice = rows.length && asrError && renderErrorPanel
+        ? renderErrorPanel(asrError, isAsrIdentityError(asrError) ? "transcription-start" : "cc-regenerate-transcribe")
         : "";
 
     const subtitleActions = videoSubtitleBtnHtml + retryTranslation + languageBtnHtml + regenBtnHtml;
@@ -5399,12 +5537,11 @@ function renderCC(panel) {
         const detectElapsedMs = Date.now() - Number(appState.injectBvidChangedAt || 0);
         const detectTimeoutReached = detectElapsedMs >= SUBTITLE_DETECT_TIMEOUT_MS;
         const isDetectingSubtitle = !running && isSubtitleUiLoading();
-        const asrPanelError = appState.panelErrors?.CC;
-        if (asrPanelError && !running && (!isDetectingSubtitle || identityError) && renderErrorPanel) {
+        if (asrError && renderErrorPanel) {
             panel.innerHTML = `
             <section class="cc-panel">
                 ${controlCenterHtml}
-                ${renderErrorPanel(asrPanelError, "transcription-start")}
+                ${renderErrorPanel(asrError, "transcription-start")}
             </section>
         `;
             bindCCSearch(panel);
@@ -5422,7 +5559,7 @@ function renderCC(panel) {
             : ((running && (appState.asrSession?.statusText || transcription.statusText))
                 ? escapeHtml(appState.asrSession?.statusText || transcription.statusText)
                 : (missingAsrApiKey
-                    ? `请先填写${escapeHtml(asrKeyRequirement.providerName)}的API Key，再开始转录`
+                    ? asrKeyRequirement.hint || `请先填写${escapeHtml(asrKeyRequirement.providerName)}的API Key，再开始转录`
                     : "未检测到字幕，可开启在线转录"));
         const buttonText = running ? (checking ? "正在重新识别当前视频…" : "转录中...") : (isDetectingSubtitle ? "检测中..." : (retryableSubtitleLoad ? "重试" : (missingAsrApiKey ? "去设置" : "开始在线转录")));
         const buttonAction = retryableSubtitleLoad ? "subtitle-load-retry" : (missingAsrApiKey ? "asr-open-settings" : "transcription-start");
@@ -5754,12 +5891,6 @@ function renderChat(panel) {
         if (!String(input.value || "").trim()) return;
         dismissChatGuide();
         hideChatGuideNodes(panel);
-    });
-    input?.addEventListener("keydown", (event) => {
-        if (event.key !== "Enter" || event.isComposing) return;
-        if (event.ctrlKey) return;
-        event.preventDefault();
-        handleSendChat();
     });
     const list = panel.querySelector("#chat-list");
     bindChatListAutoScroll(list);
@@ -6231,7 +6362,7 @@ function renderSettings(panel) {
     const prevScrollBody = panel.querySelector(".settings-scroll-body");
     const prevScrollTop = Number(prevScrollBody?.scrollTop || 0);
     const activeElement = panelShadowRoot.activeElement;
-    if (panel.contains(activeElement) && activeElement.matches('textarea[id^="settings-prompt-"], #settings-base-url, [data-custom-header-name], [data-custom-header-value]')) return;
+    if (panel.contains(activeElement) && activeElement.matches('textarea[id^="settings-prompt-"], #settings-base-url, input[id^="settings-custom-asr-"], [data-custom-header-name], [data-custom-header-value]')) return;
     const shouldRestoreFocus = !!(activeElement && panel.contains(activeElement));
     const activeId = shouldRestoreFocus ? String(activeElement.id || "") : "";
     const activeSelectionStart = shouldRestoreFocus && typeof activeElement.selectionStart === "number" ? Number(activeElement.selectionStart) : -1;
@@ -6313,7 +6444,7 @@ function renderSettings(panel) {
     const currentCloudDisabledAttr = currentBvid && !allCloudDisabledOn ? "" : "disabled";
     const currentCloudLabel = allCloudDisabledOn ? "本视频不拉取云端缓存（已由所有视频设置覆盖）" : "本视频不拉取云端缓存";
     const requestedAsrProvider = String(settings.asrProvider || "groq").toLowerCase();
-    const asrProviderKey = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
+    const asrProviderKey = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
     const asrProviderDefaults = {
         groq: {
             name: "Groq",
@@ -6329,7 +6460,8 @@ function renderSettings(panel) {
             name: "小米 MiMo",
             note: "无字幕时间戳",
             regUrl: "https://platform.xiaomimimo.com/"
-        }
+        },
+        custom_asr: { name: "自定义 ASR", note: "OpenAI 兼容", regUrl: "" }
     };
     const remoteAsrProviders = settings.remoteConfig?.asr && typeof settings.remoteConfig.asr === "object"
         ? settings.remoteConfig.asr
@@ -6418,12 +6550,12 @@ function renderSettings(panel) {
                         <option value="openai" ${customProtocol === "openai" ? "selected" : ""}>OpenAI 协议</option>
                         <option value="claude" ${customProtocol === "claude" ? "selected" : ""}>Claude 协议</option>
                     </select>
+                    <label for="settings-base-url">Base URL</label>
+                    <input id="settings-base-url" type="text" value="${escapeHtml(customDraft.baseUrl)}" placeholder="示例：https://api.example.com/v1">
+                    <button type="button" class="panel-btn ghost" data-action="settings-authorize-custom-origin">授权当前域名</button>
                     <details id="settings-custom-advanced" class="custom-provider-advanced" ${customDraft.open ? "open" : ""}>
-                        <summary>高级设置（Base URL、请求头）</summary>
+                        <summary>高级设置（自定义请求头）</summary>
                         <div class="custom-provider-advanced-fields">
-                            <label for="settings-base-url">Base URL</label>
-                            <input id="settings-base-url" type="text" value="${escapeHtml(customDraft.baseUrl)}" placeholder="示例：https://api.example.com/v1">
-                            <button type="button" class="panel-btn ghost" data-action="settings-authorize-custom-origin">授权当前域名</button>
                             ${globalThis.BilitatoContentSettings.renderCustomHeadersEditor()}
                         </div>
                     </details>
@@ -6436,6 +6568,7 @@ function renderSettings(panel) {
                         <option value="groq" ${asrProviderKey === "groq" ? "selected" : ""}>Groq</option>
                         <option value="siliconflow" ${asrProviderKey === "siliconflow" ? "selected" : ""}>硅基流动</option>
                         <option value="mimo" ${asrProviderKey === "mimo" ? "selected" : ""}>小米 MiMo</option>
+                        <option value="custom_asr" ${asrProviderKey === "custom_asr" ? "selected" : ""}>自定义 ASR</option>
                     </select>
                     <div class="custom-select-container settings-custom-select" id="settings-asr-provider-select" data-target-select="settings-asr-provider">
                         <div class="custom-select-trigger">
@@ -6447,6 +6580,9 @@ function renderSettings(panel) {
                         </div>
                     </div>
                     <button class="panel-btn ghost" data-action="settings-open-reg" data-register-kind="asr" data-url="${escapeHtml(asrProvider.regUrl || "")}">注册</button>
+                </div>
+                <div id="settings-asr-custom-wrap" class="settings-asr-provider-fields ${asrProviderKey === "custom_asr" ? "" : "settings-hidden"}">
+                    ${globalThis.BilitatoContentSettings.renderCustomAsr("settings", settings, escapeHtml, renderSecretInput)}
                 </div>
                 <div id="settings-asr-groq-wrap" class="settings-asr-provider-fields ${groqVisible}">
                     <label>Base URL</label>
@@ -6523,6 +6659,7 @@ function renderSettings(panel) {
                     { value: "efficiency", label: "省流模式" }
                 ], settings.prefMode === "quality" ? "quality" : "efficiency")}
                 <div class="settings-group-title" data-settings-section="personal" tabindex="-1">个性化</div>
+                ${globalThis.BilitatoMapClient.setting}
                 <label>修改模式</label>
                 ${renderCustomSelect("settings-prompt-mode", [
                     { value: "guided", label: "简单模式" },
@@ -6712,6 +6849,9 @@ function renderSettings(panel) {
         });
     }
     updateSettingsAsrProviderHint(panel);
+    panel.querySelector("#settings-custom-asr-base-url")?.addEventListener("input", () => {
+        panel.querySelector("#settings-custom-asr-key").value = "";
+    });
 
     // Dynamic Slider Fill Logic
     const updateSliderFill = (slider) => {
@@ -6740,6 +6880,7 @@ function renderSettings(panel) {
         return pending;
     };
     const debouncedSave = debounce(triggerAutoSave, 500);
+    globalThis.BilitatoMapClient.bindSetting(panel);
     globalThis.BilitatoContentSettings.bindCustomProviderEditor(
         panel.querySelector("#settings-custom-advanced"), panel.querySelector("#settings-base-url"),
         customDraft, normalizeCustomBaseUrlInput, debouncedSave
@@ -6887,6 +7028,7 @@ function renderSettings(panel) {
         const syncDraft = () => {
             appState.feedbackDraft = {
                 type: String(panel.querySelector("#feedback-type")?.value || "bug"),
+                nickname: panel.querySelector("#feedback-nickname")?.value || "",
                 content: String(panel.querySelector("#feedback-content")?.value || ""),
                 includeLogs: panel.querySelector("#feedback-include-logs")?.checked !== false
             };
@@ -7037,7 +7179,7 @@ async function deleteCurrentVideoCacheFromPanel() {
         showToast("未获取到当前视频");
         return;
     }
-    const ok = window.confirm("确定删除当前视频的 AI 结果缓存吗？会清除总结、分段、聊天记录和验真结果，本地字幕缓存会保留。");
+    const ok = window.confirm("确定删除当前视频的 AI 结果缓存吗？会清除总结、分段、聊天记录、验真结果和未编辑的导图。编辑过的导图和本地字幕缓存会保留。");
     if (!ok) return;
     const res = await chrome.runtime.sendMessage({ action: "DELETE_VIDEO_CACHE", bvid });
     if (!res?.ok) {
@@ -7055,7 +7197,7 @@ async function deleteCurrentVideoCacheFromPanel() {
 }
 
 async function deleteAllVideoCacheFromPanel() {
-    const ok = window.confirm("确定删除所有视频的 AI 结果缓存吗？会清除总结、分段、聊天记录和验真结果，本地字幕缓存会保留。");
+    const ok = window.confirm("确定删除所有视频的 AI 结果缓存吗？会清除总结、分段、聊天记录、验真结果和未编辑的导图。编辑过的导图和本地字幕缓存会保留。");
     if (!ok) return;
     const res = await chrome.runtime.sendMessage({ action: "DELETE_ALL_VIDEO_CACHE" });
     if (!res?.ok) {
@@ -8978,7 +9120,6 @@ function updateSettingsProviderHint(panel) {
     const providerModelSelect = panel?.querySelector("#settings-provider-model");
     const providerCustomModelInput = panel?.querySelector("#settings-provider-custom-model");
     const openRouterFreeHint = panel?.querySelector("#settings-openrouter-free-hint");
-    const customBase = String(panel?.querySelector("#settings-base-url")?.value || "").trim();
     const isCustom = key === "custom";
     const hasProviderModelSelect = !isCustom && getProviderModelOptions(key).length > 0;
     const currentModel = hasProviderModelSelect
@@ -8995,7 +9136,8 @@ function updateSettingsProviderHint(panel) {
     }
     placeMimoRegionField(panel, { provider: key, asrProvider: panel?.querySelector("#settings-asr-provider")?.value });
     if (urlNode) {
-        urlNode.textContent = isCustom ? (customBase || "请填写自定义 Base URL") : (provider.baseUrl || "-");
+        urlNode.classList.toggle("settings-hidden", isCustom);
+        urlNode.textContent = provider.baseUrl || "-";
     }
     if (regBtn) {
         regBtn.dataset.url = isCustom ? "" : (provider.regUrl || "");
@@ -9006,6 +9148,7 @@ function updateSettingsProviderHint(panel) {
 const GROQ_ASR_LIMIT_TOOLTIP = "当前常见 Groq 转录限额：RPM 20；ASH 7.2K（每小时约 2 小时音频）。具体以 Groq 控制台 Limits 页面为准。";
 function updateSettingsAsrProviderHint(panel) {
     const asrProviders = {
+        custom_asr: { regUrl: "" },
         groq: {
             note: "需科学上网",
             regUrl: "https://console.groq.com/keys"
@@ -9020,7 +9163,7 @@ function updateSettingsAsrProviderHint(panel) {
         }
     };
     const requestedKey = String(panel?.querySelector("#settings-asr-provider")?.value || "groq").toLowerCase();
-    const key = ["groq", "siliconflow", "mimo"].includes(requestedKey) ? requestedKey : "groq";
+    const key = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedKey) ? requestedKey : "groq";
     const provider = asrProviders[key] || asrProviders.groq;
     const regBtn = panel?.querySelector('[data-register-kind="asr"]');
     const groqWrap = panel?.querySelector("#settings-asr-groq-wrap");
@@ -9029,8 +9172,10 @@ function updateSettingsAsrProviderHint(panel) {
     if (regBtn) {
         regBtn.dataset.url = provider.regUrl;
         regBtn.disabled = !provider.regUrl;
+        regBtn.hidden = key === "custom_asr";
     }
     if (groqWrap) groqWrap.classList.toggle("settings-hidden", key !== "groq");
+    panel?.querySelector("#settings-asr-custom-wrap")?.classList.toggle("settings-hidden", key !== "custom_asr");
     if (siliconFlowWrap) siliconFlowWrap.classList.toggle("settings-hidden", key !== "siliconflow");
     if (mimoWrap) mimoWrap.classList.toggle("settings-hidden", key !== "mimo");
     const mainProviderKey = panel?.querySelector("#settings-provider-select .custom-option.selected")?.dataset.value
@@ -9039,20 +9184,20 @@ function updateSettingsAsrProviderHint(panel) {
     placeMimoRegionField(panel, { provider: mainProviderKey, asrProvider: key });
 }
 
-async function authorizeCustomOriginFromPanel() {
+async function authorizeCustomOriginFromPanel(asr = false) {
     const panel = panelShadowRoot ? panelShadowRoot.getElementById("page-settings") : null;
     if (!panel) return false;
     const statusEl = panel.querySelector("#save-status");
     const selectedOption = panel.querySelector("#settings-provider-select .custom-option.selected");
     const providerValue = selectedOption ? selectedOption.dataset.value : "modelscope";
-    if (providerValue !== "custom") {
+    if (!asr && providerValue !== "custom") {
         showToast("请先切换到自定义 Provider");
         return false;
     }
-    const input = panel.querySelector("#settings-base-url");
+    const input = panel.querySelector(asr ? "#settings-custom-asr-base-url" : "#settings-base-url");
     let customUrl = "";
     try {
-        customUrl = normalizeCustomBaseUrlInput(input?.value);
+        customUrl = asr ? globalThis.BilitatoContentSettings.readCustomAsr(panel, "settings", normalizeCustomBaseUrlInput).customAsrBaseUrl : normalizeCustomBaseUrlInput(input?.value);
     } catch (error) {
         showToast(error?.message || "Base URL 格式不正确");
         return false;
@@ -9343,7 +9488,8 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
         return false;
     }
     const requestedAsrProvider = String(panel.querySelector("#settings-asr-provider")?.value || "groq").toLowerCase();
-    const asrProvider = ["groq", "siliconflow", "mimo"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
+    const asrProvider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedAsrProvider) ? requestedAsrProvider : "groq";
+    let customAsrSettings;
     const customBaseUrlInput = panel.querySelector("#settings-base-url");
     let customBaseUrl = ensureCustomBaseUrlPrefixInput(appState.settings?.customBaseUrl);
     let customHeaderSettings = {
@@ -9351,6 +9497,7 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
         customHeadersOrigin: appState.settings?.customHeadersOrigin || ""
     };
     try {
+        customAsrSettings = globalThis.BilitatoContentSettings.readCustomAsr(panel, "settings", normalizeCustomBaseUrlInput);
         if (providerValue === "custom") {
             customBaseUrl = normalizeCustomBaseUrlInput(customBaseUrlInput?.value);
             customHeaderSettings = globalThis.BilitatoContentSettings.readCustomHeaderSettings(customBaseUrl, normalizeCustomBaseUrlInput);
@@ -9375,6 +9522,7 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
             : String(appState.settings?.customModel || "").trim(),
         customProtocol: customProtocolValue === "claude" ? "claude" : "openai",
         asrProvider,
+        ...customAsrSettings,
         groqApiKey: String(panel.querySelector("#settings-groq-api-key")?.value || "").trim(),
         groqModel: String(panel.querySelector("#settings-groq-model")?.value || "").trim(),
         groqBaseUrl,
@@ -9466,7 +9614,7 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
                 }
             }
         }
-        if (payload.groqBaseUrl !== DEFAULT_GROQ_ASR_BASE_URL) {
+        if (asrProvider === "groq" && payload.groqBaseUrl !== DEFAULT_GROQ_ASR_BASE_URL) {
             const permissionRes = await chrome.runtime.sendMessage({
                 action: "ENSURE_OPTIONAL_ORIGIN_PERMISSION",
                 baseUrl: payload.groqBaseUrl,
@@ -10299,7 +10447,7 @@ async function startTranscriptionFromCapsule(entry = "embedded") {
     const asrKeyRequirement = await refreshAsrSettingsFromBackground();
     if (navigationId !== getSubtitleNavigationId()) return;
     if (asrKeyRequirement.missing) {
-        showToast(`请先填写${asrKeyRequirement.providerName}的API Key，再开始转录`);
+        showToast(asrKeyRequirement.hint || `请先填写${asrKeyRequirement.providerName}的API Key，再开始转录`);
         return;
     }
     const requestedBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
@@ -10410,6 +10558,7 @@ async function startTranscriptionFromCapsule(entry = "embedded") {
                 entry, identityDeadline: identity.deadline,
                 navigationId,
                 audioUrl,
+                audioCid: Number(freshPlayInfo?._audioCid || 0),
                 asrRunId
             }
         });
@@ -10418,7 +10567,8 @@ async function startTranscriptionFromCapsule(entry = "embedded") {
         if (!res?.ok) {
             throw {
                 name: res?.name || "Error",
-                message: res?.error || res?.message || "Groq 转录失败",
+                message: res?.error || res?.message || "转录失败",
+                retryAfterSec: res?.retryAfterSec,
                 code: res?.code || "",
                 status: res?.status,
                 __backgroundReported: true
@@ -10433,7 +10583,7 @@ async function startTranscriptionFromCapsule(entry = "embedded") {
             bvid,
             code: error?.code || "ASR_START_FAILED",
             status: Number(error?.status || 0) || 0,
-            detail: { error_message: error.message || "Groq 转录失败" }
+            detail: { error_message: error.message || "转录失败" }
         });
         appState.transcriptionSuppressUntil = Date.now() + 30000;
         if (appState.tabState && typeof appState.tabState === "object") {
@@ -10447,12 +10597,7 @@ async function startTranscriptionFromCapsule(entry = "embedded") {
         if (!error?.__backgroundReported) {
             reportContentError?.(error, { task: "asr", source: "start_transcription" });
         }
-        if (isAsrIdentityError(error)) {
-            showAsrIdentityError(error, navigationId);
-        } else {
-            setPanelError("CC", error, error.message || "Groq 转录失败");
-            notifyMappedError(error, error.message || "Groq 转录失败");
-        }
+        showTranscriptionError(error, navigationId);
         renderContent();
         renderSubtitleTimelinePanel(document.getElementById("panel-body"));
     }
@@ -10466,6 +10611,7 @@ async function handleRegenerateGroqSubtitle(entry = "embedded") {
     const identity = await confirmVideoForSubtitleAction({ navigationId, needsAudio: true, entry });
     if (!identity || navigationId !== getSubtitleNavigationId() || isTranscriptionRunning()) return;
     const { bvid: injectBvid, cid: confirmedCid, playInfo: freshPlayInfo } = identity;
+    clearPanelError("CC");
     appState.subtitleTimeline = [];
     appState.regeneratingSubtitle = navigationId;
 
@@ -10509,6 +10655,7 @@ async function handleRegenerateGroqSubtitle(entry = "embedded") {
                 ...payload,
                 cid: confirmedCid,
                 audioUrl,
+                audioCid: Number(freshPlayInfo?._audioCid || 0),
                 asrRunId
             }
         });
@@ -10516,6 +10663,7 @@ async function handleRegenerateGroqSubtitle(entry = "embedded") {
             throw {
                 name: res?.name || "Error",
                 message: res?.error || res?.message || "重新生成失败",
+                retryAfterSec: res?.retryAfterSec,
                 code: res?.code || "",
                 status: res?.status,
                 __backgroundReported: true
@@ -10543,8 +10691,7 @@ async function handleRegenerateGroqSubtitle(entry = "embedded") {
         if (!error?.__backgroundReported) {
             reportContentError?.(error, { task: "asr_regenerate", source: "regenerate_transcription" });
         }
-        if (isAsrIdentityError(error)) showAsrIdentityError(error, navigationId);
-        else notifyMappedError(error, error.message || "重新生成失败");
+        showTranscriptionError(error, navigationId);
         renderContent();
     } finally {
         if (appState.regeneratingSubtitle === navigationId) appState.regeneratingSubtitle = "";
@@ -11289,6 +11436,7 @@ function acceptConfirmedRouteCid(bvid, cid, source = "unknown") {
             previousCid,
             confirmedCid
         });
+        if (!previousCid && appState.activePage === "summary") renderSummaryStreamOnly();
         appState.isStateDirty = true;
         syncCacheFromBackground(routeBvid, {
             preserveCacheOnMiss: true,
@@ -11428,41 +11576,19 @@ function summarizeMediaLocator(locator) {
     }
 }
 
-function isolateChatInputKeyboardEvent(event) {
-    const path = typeof event?.composedPath === "function" ? event.composedPath() : [];
-    const target = path.find((node) => node?.id === "chat-input") || event?.target;
-    if (!target || target.id !== "chat-input") return;
-    if (event.isComposing || event.keyCode === 229) return;
-    const key = String(event.key || "");
-    if ((key === " " || key === "Spacebar") && !event.ctrlKey && !event.metaKey && !event.altKey) {
-        event.preventDefault();
-        event.stopImmediatePropagation?.();
-        insertTextIntoControl(target, " ");
-        return;
-    }
-    if (shouldIsolateChatInputKey?.(key)) {
-        event.stopImmediatePropagation?.();
-        return;
-    }
-    const isPlainTextKey = key.length === 1 || key === " " || key === "Spacebar";
-    if (!isPlainTextKey) return;
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
-    event.stopPropagation();
-}
+function isolatePanelKeyboardEvent(event) {
+    if (!panelShadowRoot || event.target !== panelShadowRoot.host) return;
+    const target = event.composedPath()[0];
+    if (!target?.matches?.("input, textarea, select") && !target?.isContentEditable) return;
 
-function insertTextIntoControl(input, text) {
-    if (!input || typeof input.value !== "string") return;
-    const start = Number.isFinite(input.selectionStart) ? input.selectionStart : input.value.length;
-    const end = Number.isFinite(input.selectionEnd) ? input.selectionEnd : start;
-    if (typeof input.setRangeText === "function") {
-        input.setRangeText(text, start, end, "end");
-    } else {
-        input.value = `${input.value.slice(0, start)}${text}${input.value.slice(end)}`;
-        const nextPosition = start + text.length;
-        input.selectionStart = nextPosition;
-        input.selectionEnd = nextPosition;
+    // 反馈对话自己处理 Escape 并阻止冒泡。其余按键在播放器监听前隔离，保留原生编辑行为。
+    if (event.type === "keydown" && event.key === "Escape" && target.closest(".feedback-thread-dialog")) return;
+    event.stopImmediatePropagation();
+    if (event.type === "keydown" && target.id === "chat-input" && event.key === "Enter"
+        && !event.ctrlKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        handleSendChat();
     }
-    input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
 }
 
 function onGlobalShortcut(event) {
@@ -12013,7 +12139,7 @@ async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigat
         const playInfo = appState.playInfo;
         if (!bvid || !(cid > 0) || readVideoIdentity().switching) return null;
         if (conflict && cid !== pagelistCid) return null;
-        const verifiedCid = !needsAudio && getVerifiedSubtitleCidForCurrentRoute(bvid);
+        const verifiedCid = getVerifiedSubtitleCidForCurrentRoute(bvid);
         if (verifiedCid && verifiedCid !== cid) return null;
         if (needsAudio && !isAsrPlayInfoFreshForBvid(playInfo, bvid, cid)) return null;
         return { bvid, cid, playInfo };
@@ -12041,7 +12167,7 @@ async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigat
         const aligned = bvid && incomingCid > 0
             && normalizeBvidCase(incoming?._bvid || "") === bvid
             && normalizeComparablePartId(incoming?._p) === expectedPart;
-        if (currentCid && ((aligned && currentCid !== incomingCid) || (!needsAudio && subtitleCid && currentCid !== subtitleCid))) conflict = true;
+        if (currentCid && ((aligned && currentCid !== incomingCid) || (subtitleCid && currentCid !== subtitleCid))) conflict = true;
         if (bvid && !pagelistCid && (conflict || (!needsAudio && !currentCid && !aligned)) && deadline - Date.now() > 2100 && !readVideoIdentity().switching) {
             const check = await Promise.race([
                 chrome.runtime.sendMessage({ action: "VERIFY_ROUTE_PART", bvid, tid: expectedPart, navigationId }).catch(() => null),
@@ -12049,11 +12175,11 @@ async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigat
             ]);
             if (navigationId !== getSubtitleNavigationId()) break;
             pagelistCid = Number(check?.identity?.cid || 0);
-            if (pagelistCid && !needsAudio && (!subtitleCid || pagelistCid === subtitleCid) && !readVideoIdentity().switching) {
+            if (pagelistCid && (!subtitleCid || pagelistCid === subtitleCid) && !readVideoIdentity().switching) {
                 acceptConfirmedRouteCid(bvid, pagelistCid, "pagelist_recovery");
             }
         }
-        if (aligned && !readVideoIdentity().switching && (!pagelistCid || pagelistCid === incomingCid)
+        if (aligned && (!subtitleCid || subtitleCid === incomingCid) && !readVideoIdentity().switching && (!pagelistCid || pagelistCid === incomingCid)
             && (conflict ? incomingCid === pagelistCid : !currentCid || currentCid === incomingCid)) {
             if (currentCid !== incomingCid) acceptConfirmedRouteCid(bvid, incomingCid, "subtitle_identity_recovery");
             appState.playInfo = incoming;
@@ -12585,6 +12711,15 @@ function onSidePanelMessage(message, sender, sendResponse) {
     if (String(message?.action || "") !== "SIDE_PANEL_CONTENT_ACTION") return false;
     const command = String(message?.command || "");
     Promise.resolve().then(async () => {
+        if (command === "map-open") {
+            const { bvid, cid, tid } = message;
+            await openMapOverlay({ bvid, cid, tid });
+            return {};
+        }
+        if (command === "map-seek") {
+            await seekMapReference(message, message.ref);
+            return {};
+        }
         if (command === "seek") {
             jumpTo(Number(message?.time || 0));
             return {};
@@ -12634,7 +12769,7 @@ function onSidePanelMessage(message, sender, sendResponse) {
                 identityTask: getVideoIdentityRecovery()?.task,
                 subtitleRetryAvailable: ["timeout", "trigger_failed", "probe_failed"].includes(subtitleUiCoordinator.phase),
                 readingSubtitleAfterSwitch: isSubtitleUiLoading() && appState.subtitleSwitchNoticeId === getSubtitleNavigationId(),
-                asrIdentityError: isAsrIdentityError(appState.panelErrors?.CC) ? appState.panelErrors.CC : null
+                asrError: appState.panelErrors?.CC || null
             };
         }
         if (command === "switch-subtitle-language") {
@@ -12711,7 +12846,7 @@ function onSidePanelMessage(message, sender, sendResponse) {
             };
         }
         if (command === "get-player-layout") {
-            return { wide: isPlayerWideMode() };
+            return { wide: isPlayerWideMode(), fullscreen: isPlayerFullscreen(), autoOpened: widePanelAutoOpened };
         }
         if (command === "get-settings-ui-options") {
             const providers = { ...(appState.providers || {}) };
@@ -12728,6 +12863,10 @@ function onSidePanelMessage(message, sender, sendResponse) {
 
 function onBackgroundMessage(message) {
     const action = String(message?.action || "");
+    if (action === "DOWNLOAD_INTERRUPTED") {
+        if (message.routeKey === getSubtitleNavigationId()) showToast(message.text, { durationMs: 6000 });
+        return false;
+    }
     if (action === "SUBTITLE_TRANSLATION_PROGRESS") {
         const session = getSubtitleTranslation();
         if (message.requestId && session?.requestId === message.requestId) session.updateProgress(message.completed);
@@ -12802,9 +12941,6 @@ function onBackgroundMessage(message) {
         if (text) {
             patchTranscriptionState({ statusText: text });
         }
-        if (String(message?.code || "") === "ASR_RATE_LIMIT" || /限流|rate limit/i.test(text)) {
-            appState.asrRateLimitRetryAfterSec = Math.max(0, Number(message?.retryAfterSec || appState.asrRateLimitRetryAfterSec || 0));
-        }
         if (isError) {
             clearAsrSession();
             if (appState.tabState && typeof appState.tabState === "object") {
@@ -12849,63 +12985,7 @@ function onBackgroundMessage(message) {
         } else if (isTranscriptionRunning()) {
             updateProgress(20, progressTaskId);
         }
-        const retryAfterSec = Number(message?.retryAfterSec || 0);
-        if (appState.transcribeCountdownTimer && retryAfterSec <= 0) {
-            clearInterval(appState.transcribeCountdownTimer);
-            appState.transcribeCountdownTimer = null;
-        }
-        if (retryAfterSec > 0) {
-            appState.asrRateLimitRetryAfterSec = retryAfterSec;
-            if (appState.transcribeCountdownTimer) {
-                clearInterval(appState.transcribeCountdownTimer);
-                appState.transcribeCountdownTimer = null;
-            }
-            let remain = retryAfterSec;
-            appState.transcribeCountdownTimer = setInterval(() => {
-                remain -= 1;
-                appState.asrRateLimitRetryAfterSec = Math.max(0, remain);
-                if (appState.panelErrors?.CC?.code === "ASR_RATE_LIMIT") {
-                    appState.panelErrors = {
-                        ...(appState.panelErrors || {}),
-                        CC: mapErrorToView ? mapErrorToView({
-                            code: "ASR_RATE_LIMIT",
-                            message: "Groq 转录额度或频率已超限，请等待提示时间后再试，或切换到硅基流动继续生成。",
-                            retryAfterSec: Math.max(0, remain)
-                        }, "请求失败", {
-                            provider: appState.settings?.provider || "",
-                            surface: "panel"
-                        }) : appState.panelErrors?.CC
-                    };
-                    renderContent();
-                }
-                if (remain <= 0) {
-                    clearInterval(appState.transcribeCountdownTimer);
-                    appState.transcribeCountdownTimer = null;
-                    appState.asrRateLimitRetryAfterSec = 0;
-                    if (appState.panelErrors?.CC?.code === "ASR_RATE_LIMIT") {
-                        appState.panelErrors = {
-                            ...(appState.panelErrors || {}),
-                            CC: mapErrorToView ? mapErrorToView({
-                                code: "ASR_RATE_LIMIT",
-                                message: "Groq 转录额度或频率已超限，请等待提示时间后再试，或切换到硅基流动继续生成。",
-                                retryAfterSec: 0
-                            }, "请求失败", {
-                                provider: appState.settings?.provider || "",
-                                surface: "panel"
-                            }) : appState.panelErrors?.CC
-                        };
-                        renderContent();
-                    }
-                    showToast("可以重试转录了");
-                    return;
-                }
-                showToast(`请等待 ${remain} 秒后重试`);
-            }, 1000);
-        } else if (String(message?.stage || "") === "retry_countdown") {
-            appState.asrRateLimitRetryAfterSec = 0;
-        }
         if (message?.stage === "done") {
-            appState.asrRateLimitRetryAfterSec = 0;
             const taskBvid = normalizeBvidCase(appState.asrSession?.bvid || getTranscriptionBvid() || "");
             const currentBvid = normalizeBvidCase(appState.injectBvid || getStableCurrentBvid() || "");
             
@@ -13280,11 +13360,14 @@ async function probeUrlInPage(url) {
     }
 }
 
-async function requestStreamDownload(url, filename) {
+async function requestStreamDownload(url, filename, routeKey) {
+    if (routeKey !== getSubtitleNavigationId()) return;
+    showToast("正在准备下载，请选择保存位置");
     const response = await chrome.runtime.sendMessage({
         action: "DOWNLOAD_STREAM",
-        payload: { url, filename }
+        payload: { url, filename, routeKey }
     });
+    if (routeKey !== getSubtitleNavigationId()) return;
     if (!response?.ok) throw new Error(response?.error || "创建下载任务失败");
     return response;
 }
@@ -13342,6 +13425,7 @@ async function fetchCompatPlayUrl(type, qn = 0) {
 
 async function renderCompatQualityList(menuContainer, type) {
     if (!menuContainer) return;
+    const downloadRoute = getSubtitleNavigationId();
     if (!chrome.runtime?.id) {
         showToast("下载链接已经失效，请刷新页面后重试");
         return;
@@ -13432,8 +13516,7 @@ async function renderCompatQualityList(menuContainer, type) {
                         file_ext: "mp4"
                     }
                 });
-                await requestStreamDownload(urlToDownload, filename);
-                showToast("下载已触发，请查看浏览器下载");
+                await requestStreamDownload(urlToDownload, filename, downloadRoute);
             } catch (error) {
                 logDownload.error("download_url_prepare_failed", {
                     task: "download",
@@ -13467,8 +13550,7 @@ async function renderCompatQualityList(menuContainer, type) {
                 const urlToDownload = await pickVerifiedDownloadUrl(stream) || stream.url;
                 const safeTitle = sanitizeDownloadFileName(cleanBilibiliTitle(document.title));
                 const filename = `${safeTitle}_${stream.desc || "音频"}.m4a`;
-                await requestStreamDownload(urlToDownload, filename);
-                showToast("下载已触发，请查看浏览器下载");
+                await requestStreamDownload(urlToDownload, filename, downloadRoute);
             } catch (error) {
                 notifyMappedError(error, "下载失败: " + (error.message || ""));
             } finally {
@@ -13481,6 +13563,7 @@ async function renderCompatQualityList(menuContainer, type) {
 
 function renderQualityList(menuContainer, type) {
     if (!menuContainer) return;
+    const downloadRoute = getSubtitleNavigationId();
     menuContainer.dataset.streamLoading = "";
     if (!chrome.runtime?.id) {
         showToast("下载链接已经失效，请刷新页面后重试");
@@ -13922,8 +14005,7 @@ function renderQualityList(menuContainer, type) {
                 }
             });
             
-            await requestStreamDownload(urlToDownload, filename);
-            showToast("下载已触发，请查看浏览器下载");
+            await requestStreamDownload(urlToDownload, filename, downloadRoute);
         } catch (err) {
             logDownload.error("download_url_prepare_failed", {
                 task: "download",
@@ -14031,8 +14113,7 @@ function renderQualityList(menuContainer, type) {
                     
                     const urlToDownload = await pickVerifiedDownloadUrl(freshStream);
                     if (!urlToDownload) throw new Error("音频下载链接不可用，请刷新后重试");
-                    await requestStreamDownload(urlToDownload, filename);
-                    showToast("下载已触发，请查看浏览器下载");
+                    await requestStreamDownload(urlToDownload, filename, downloadRoute);
                 } catch (err) {
                     logDownload.error("download_url_prepare_failed", {
                         task: "download",

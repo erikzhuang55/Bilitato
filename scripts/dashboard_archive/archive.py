@@ -200,7 +200,7 @@ def dates(start: date, end: date) -> list[date]:
 
 
 def partition_plan(today: date, archived: dict) -> list[date]:
-    last = today - timedelta(days=2)
+    last = today - timedelta(days=1)
     # Cron can delete yesterday's cutoff day at 02:30 Shanghai time. Include both sides
     # of the cutoff in case GitHub starts late or the previous run was missed.
     days = priority_dates(today)
@@ -211,7 +211,7 @@ def partition_plan(today: date, archived: dict) -> list[date]:
 
 
 def priority_dates(today: date) -> list[date]:
-    return [today - timedelta(days=n) for n in (8, 7, 31, 30, 2)]
+    return [today - timedelta(days=n) for n in (1, 2, 8, 7, 31, 30)]
 
 
 def older_snapshot_dates(end: date) -> list[date]:
@@ -357,28 +357,48 @@ def update_users(db: duckdb.DuckDBPyConnection, storage: Storage, work: Path,
     storage.publish(STATE, payload(manifest))
 
 
+def require_rollup(dsn: str, budget: Budget, end: date) -> None:
+    budget.query(2048)
+    with db_connect(dsn) as connection:
+        ready = connection.execute("SELECT private.dashboard_rollup_ready(%s::date)", (end,)).fetchone()
+    if not ready or ready[0] is not True:
+        raise ArchiveError("Daily rollup not confirmed; no budget claimed or partitions published")
+
+
 def run() -> None:
     today = datetime.now(SHANGHAI).date()
     if os.environ.get("BILITATO_RECOVER_SNAPSHOTS") == "true":
-        end = today - timedelta(days=2)
+        end = today - timedelta(days=1)
         run_batch(today, extra_backfill=True, target=dates(end - timedelta(days=HISTORY_DAYS - 1), end),
                   recover_snapshots=True)
         return
     extra_backfill = os.environ.get("BILITATO_EXTRA_BACKFILL") == "true"
-    target = backfill_dates(os.environ.get("BILITATO_ARCHIVE_BACKFILL_RANGE", ""), today - timedelta(days=2))
+    target = backfill_dates(os.environ.get("BILITATO_ARCHIVE_BACKFILL_RANGE", ""), today - timedelta(days=1))
     pending = run_batch(today, extra_backfill=extra_backfill, target=target or None)
     if pending and not extra_backfill:
         run_batch(today, extra_backfill=True, target=target)
+    if pending is not None and os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+        from details import run as supplement
+        try:
+            supplement()
+        except Exception as exc:
+            raise ArchiveError(f"Detail archive stopped ({type(exc).__name__})") from None
 
 
 def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None,
-              recover_snapshots: bool = False) -> bool:
+              recover_snapshots: bool = False) -> bool | None:
     bytes_cap = EXTRA_BACKFILL_BYTES if extra_backfill else MAX_BYTES
     query_cap = EXTRA_BACKFILL_REQUESTS if extra_backfill else ARCHIVE_REQUESTS
     storage = Storage(os.environ["BILITATO_STORAGE_KEY"], Budget(bytes_cap, query_cap))
     dsn = os.environ["BILITATO_ARCHIVE_DSN"]
     storage.confirm_private()
     daily_claim = f"v1/budget/{today}.json"
+    end = today - timedelta(days=1)
+    if not extra_backfill and os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+        if storage.get(daily_claim, 4096, missing=True) is not None:
+            print("Daily archive already claimed; skipping scheduled duplicate")
+            return None
+    require_rollup(dsn, storage.budget, end)
     claim = daily_claim
     if extra_backfill:
         if storage.get(daily_claim, 4096, missing=True) is None:
@@ -395,7 +415,6 @@ def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None,
     with TemporaryDirectory() as directory, duckdb.connect(config=config) as db:
         db.execute("SET TimeZone='UTC'")
         work = Path(directory)
-        end = today - timedelta(days=2)
         priority = set(priority_dates(today))
         plan = (extra_backfill_plan(end, manifest["days"], target) if extra_backfill
                 else partition_plan(today, manifest["days"]))
@@ -409,6 +428,9 @@ def run_batch(today: date, *, extra_backfill: bool, target: list[date] | None,
             if storage.budget.remaining < reserve or storage.budget.queries < 35:
                 break
             entry = archive_day(db, storage, dsn, work, day, ARCHIVE_LIMIT - manifest["stored_bytes"])
+            if day == end and any(not entry["sources"][name]["rows"]
+                                  for name in ("usage_events", "usage_activity_daily")):
+                raise ArchiveError("Yesterday lacks event or activity rows; previous snapshots preserved")
             manifest["days"][str(day)] = entry
             manifest["stored_bytes"] += sum(item["bytes"] for item in entry["sources"].values())
             storage.publish(STATE, payload(manifest))
@@ -460,7 +482,7 @@ def publish_snapshots(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str,
 def publish_report(db, storage, dsn, work, end, days):
     from daily_report import publish
     try:
-        publish(db, storage, dsn, work, end + timedelta(days=1), days, sys.modules[__name__])
+        publish(db, storage, dsn, work, end, days, sys.modules[__name__])
     except Exception as exc:
         # Preserve successful dashboard publication and allow the remaining archive jobs.
         print(f"::warning::Daily report unavailable ({type(exc).__name__}); check report date")
@@ -483,6 +505,8 @@ def publish_window(db: duckdb.DuckDBPyConnection, storage: Storage, dsn: str, ma
     with db_connect(dsn) as connection:
         report = compare_legacy(connection, result, storage.budget)
     result["legacy_comparison"] = report
+    # Older clients read this field directly. Compare the original formula before replacing it.
+    result["legacy_activity_trend"] = result["website"]["views"][0]["trend"]
     body = payload(result)
     if manifest["stored_bytes"] + len(body) > ARCHIVE_LIMIT:
         raise ArchiveError("Archive reached its configured storage ceiling")

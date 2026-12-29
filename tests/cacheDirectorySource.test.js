@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import SubtitleProcessor from "../utils/subtitleProcessor.js";
 import { customSessionSettings } from "../utils/providerAdapter.js";
 import "../content/contentUtils.js";
+import "../content/contentErrorMessages.js";
 import "../content/partCache.js";
 
 const backgroundSource = readFileSync(new URL("../background.js", import.meta.url), "utf8");
@@ -242,16 +243,20 @@ describe("captured subtitle delivery", () => {
       logContent: { info: noop },
       chrome: { runtime: { sendMessage: async (message) => {
         messages.push(message);
-        return { ok: false, error: "转录失败" };
+        return { ok: false, code: "HTTP_401", error: "转录失败" };
       } } },
       updateProgress: noop,
-      setPanelError: noop,
-      isAsrIdentityError: readFunctionWithContext(contentSource, "isAsrIdentityError", {}),
-      notifyMappedError: noop
+      clearPanelError: noop,
+      showTranscriptionError: readFunctionWithContext(contentSource, "showTranscriptionError", {
+        appState, showToast: noop,
+        isAsrIdentityError: readFunctionWithContext(contentSource, "isAsrIdentityError", {}),
+        mapAsrErrorToView: globalThis.BilitatoContentErrorMessages.mapAsrErrorToView
+      })
     });
     await regenerate();
     expect(messages.map(({ action }) => action)).toEqual(["GET_AUDIO_URL"]);
     expect(appState.cache).toBe(oldCache);
+    expect(appState.panelErrors.CC.title).toContain("Groq API Key");
     expect(appState.regeneratingSubtitle).toBe("");
     expect(statuses).toEqual(["running", "idle"]);
   });
@@ -274,6 +279,7 @@ it("uses the original subtitle version if the active part and cache change while
     logPartScopeDiagnostic: noop,
     buildPartScopeCacheMeta: () => ({}),
     createUsageTaskId: () => "summary-test",
+    scheduleAutomaticMap: noop,
     logBackground: { info: noop },
     reportClientUsageEvent: ({ eventName }) => {
       if (eventName !== "task_started") return;
@@ -709,6 +715,8 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
       { page: 2, cid: 202 },
     ];
 
+    expect(selectBiliPagelistIdentity([{ page: 1, cid: 101 }, { page: 3, cid: 303 }], 2)).toEqual({ cid: 0, partCount: 2 });
+    expect(selectBiliPagelistIdentity([{ page: 3, cid: 303 }], 3)).toEqual({ cid: 303, partCount: 1 });
     expect(selectBiliPagelistIdentity(pages, 2)).toEqual({ cid: 202, partCount: 2 });
     expect(selectBiliPagelistIdentity([{ page: 1, cid: 303 }], 1)).toEqual({ cid: 303, partCount: 1 });
     expect(backgroundSource).toContain("async function resolveSubtitleCaptureIdentity(");

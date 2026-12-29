@@ -1,4 +1,6 @@
 import "./content/partCache.js";
+import "./utils/mapBridge.js";
+import { createMindMapService } from "./utils/mindMapService.js";
 import SubtitleProcessor from "./utils/subtitleProcessor.js";
 import { robustJSONParse } from "./utils/jsonParse.js";
 import { callAI, callAIStream, customSessionSettings, normalizeCustomHeaders, isDeepSeekV4Model, PROVIDERS, resolveMaxOutputTokens, resolveProviderScopedModel } from "./utils/providerAdapter.js";
@@ -469,6 +471,11 @@ function isBenignAbortError(error) {
 
 async function getSentryRuntimeContext() {
     let platform = {};
+    let environment = chrome.runtime.id === "ipgfeppbadbhpbhlagdjmjlfecdenmed" ? "development" : "production";
+    try {
+        const self = await chrome.management?.getSelf?.();
+        if (self?.installType === "development") environment = "development";
+    } catch (_) {}
     try {
         if (chrome?.runtime?.getPlatformInfo) {
             platform = await chrome.runtime.getPlatformInfo();
@@ -480,6 +487,7 @@ async function getSentryRuntimeContext() {
         userId = await getOrCreateAnonymousUserId();
     } catch (_) {}
     return {
+        environment,
         extensionVersion: manifest.version || "",
         manifestVersion: manifest.manifest_version || 3,
         language: navigator.language || "",
@@ -2109,6 +2117,7 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg?.action === "MAP_BRIDGE") return false;
     if (msg?.action === "OFFSCREEN_READY") {
         offscreenReady = true;
         sendResponse({ ok: true });
@@ -2300,7 +2309,65 @@ function parseTranslatedLines(text, count) {
     return lines;
 }
 
+const mapService = createMindMapService({
+    storage: chrome.storage.local,
+    identity: payload => resolvePartContext(payload.bvid, payload),
+    source: async identity => {
+        const part = getPartCacheForContext(await getCache(identity.bvid), identity.bvid, identity);
+        const rows = getSubtitleRowsForDiagnostics(part || {});
+        const untimed = isNoTimestampSubtitleCache(part || {});
+        return { rows, untimed, fingerprint: await sha256Hex(JSON.stringify([untimed, rows])) };
+    },
+    verify: async (tabId, identity) => {
+        const page = await chrome.tabs.sendMessage(tabId, {
+            action: "SIDE_PANEL_CONTENT_ACTION", command: "get-video-identity"
+        }).catch(() => null);
+        if (!page?.ok || page.switching || normalizeBvid(page.bvid) !== identity.bvid
+            || String(page.tid || 1) !== String(identity.tid || 1) || Number(page.cid) !== identity.cid) {
+            throw new Error("视频或分 P 已切换，请回到原视频后重试。");
+        }
+        return page.rawBvid;
+    },
+    request: async (prompt, signal, tabId, identity, budget, progress) => {
+        const settings = await getResolvedSettings();
+        signal.throwIfAborted();
+        const timeout = isStrictModelScopeProvider(settings) ? 45000 : EFFICIENCY_TASK_TIMEOUT_MS;
+        const send = maxOutputTokens => callAIWithTimeout({ ...settings, maxOutputTokens },
+            [{ role: "user", content: prompt }], timeout, {
+                component: "mindmap", bvid: identity.bvid, tabId, mapSignal: signal, mapProgress: progress
+            });
+        const limit = Math.min(budget, Number(settings.maxOutputTokens) || budget);
+        let result;
+        try {
+            result = await send(limit);
+        } catch (error) {
+            signal.throwIfAborted();
+            if (limit <= 4096 || !/400|422/.test(String(error.code || error.status))
+                || !/max[_ ](?:completion[_ ]|output[_ ])?tokens|context length|output limit/i.test(error.message)) throw error;
+            progress("模型输出上限较低，正在调整请求");
+            result = await send(4096);
+        }
+        if (isOutputLengthFinishReason(result.responseMeta)) {
+            throw Object.assign(new Error("精简后导图仍超出输出上限，请切换支持更长输出的模型后重试。"), { code: "MAP_TRUNCATED" });
+        }
+        return result.text;
+    }
+});
+
+function scheduleAutomaticMap(tabId, identity) {
+    if (!identity.cid) return;
+    queueBackgroundOperation("mindmap_auto", async () => {
+        if ((await chrome.storage.local.get("bilitato_map_auto")).bilitato_map_auto === true) {
+            await mapService.handle(tabId, { ...identity, op: "auto" });
+        }
+    });
+}
+
 async function handleMessage(msg, sender) {
+    if (msg.action === "MIND_MAP") {
+        const tabId = sender.tab && !sender.url?.startsWith(chrome.runtime.getURL("")) ? sender.tab.id : msg.tabId;
+        return { state: await mapService.handle(tabId, msg.payload) };
+    }
     if (msg.action === "OPEN_SIDE_PANEL") {
         const tabId = Number(msg.tabId || sender?.tab?.id || 0);
         if (!tabId) throw new Error("无法确定当前标签页");
@@ -2628,12 +2695,14 @@ async function handleMessage(msg, sender) {
     if (msg.action === "DELETE_VIDEO_CACHE") {
         const bvid = normalizeBvid(msg.bvid);
         if (!bvid) return { deleted: 0 };
+        await mapService.clear(bvid);
         const current = await getCache(bvid);
         if (!current || !Object.keys(current).length) return { deleted: 0 };
         await mergeCacheByBvid(bvid, buildDerivedCacheClearPatch(current));
         return { deleted: 1 };
     }
     if (msg.action === "DELETE_ALL_VIDEO_CACHE") {
+        await mapService.clear();
         const data = await chrome.storage.local.get(null);
         const entries = Object.entries(data || {}).filter(([key, value]) => key.startsWith("cache_") && value && typeof value === "object");
         const seen = new Set();
@@ -3189,9 +3258,7 @@ async function getCurrentBiliVideoIdentity(tabId, fallback = {}) {
                 const params = new URLSearchParams(String(location?.search || ""));
                 const pageIndex = Math.max(1, Number(params.get("p") || state.p || fallbackData.page || 1) || 1);
                 const page = pages.find((item) => Number(item?.page || 0) === pageIndex)
-                    || pages[pageIndex - 1]
-                    || pages.find((item) => Number(item?.cid || 0) === Number(fallbackData.cid || 0))
-                    || pages[0]
+                    || (pages[pageIndex - 1]?.page == null ? pages[pageIndex - 1] : null)
                     || {};
                 const href = String(location?.href || "");
                 const routeBvid = href.match(/\/video\/(BV[0-9A-Za-z]+)/i)?.[1] || "";
@@ -3289,28 +3356,33 @@ async function fetchBiliPlayUrlForTab(tabId, identity, options = {}) {
     const results = await chrome.scripting.executeScript({
         target: { tabId },
         world: "MAIN",
-        func: (baseUrl, query, timeoutMs) => new Promise((resolve, reject) => {
+        func: (baseUrl, query, timeoutMs) => new Promise((resolve) => {
             const callbackName = `__bilitatoPlayurl_${Date.now()}_${Math.random().toString(36).slice(2)}`;
             const script = document.createElement("script");
-            const timeoutId = setTimeout(() => finish(new Error("B站播放接口请求超时")), timeoutMs);
-            const finish = (error, value) => {
+            const timeoutId = setTimeout(() => finish({ failure: "timeout" }), timeoutMs);
+            const finish = (result) => {
                 clearTimeout(timeoutId);
                 script.remove();
                 try { delete window[callbackName]; } catch (_) { window[callbackName] = undefined; }
-                if (error) reject(error);
-                else resolve(value);
+                resolve(result);
             };
-            window[callbackName] = (value) => finish(null, value);
-            script.onerror = () => finish(new Error("B站播放接口加载失败"));
+            window[callbackName] = (value) => finish({ value });
+            script.onerror = () => finish({ failure: "load" });
             const params = new URLSearchParams({ ...query, callback: callbackName, jsonp: "jsonp" });
             script.src = `${baseUrl}?${params.toString()}`;
             (document.head || document.documentElement).appendChild(script);
         }),
         args: [BILI_PLAYURL_API, params, Math.max(1, Number(options.timeoutMs) || 8000)]
     });
-    const json = results?.[0]?.result || {};
+    const response = results?.[0]?.result;
+    if (response?.failure === "timeout") throw createAppError("DOWNLOAD_PLAYURL_TIMEOUT", "B站播放接口请求超时");
+    if (response?.failure === "load") throw createAppError("DOWNLOAD_PLAYURL_LOAD_FAILED", "B站播放接口加载失败");
+    const json = response?.value;
+    if (!json) throw createAppError("DOWNLOAD_PLAYURL_EMPTY", "B站播放接口未返回数据");
     if (Number(json?.code || 0) !== 0) {
-        throw createAppError("DOWNLOAD_PLAYURL_API_FAILED", String(json?.message || "B站播放接口返回失败"));
+        throw createAppError("DOWNLOAD_PLAYURL_API_FAILED", String(json?.message || "B站播放接口返回失败"), {
+            biliCode: Number(json.code)
+        });
     }
     return json?.data || {};
 }
@@ -4339,6 +4411,7 @@ class ContentProvider {
     }
 
     static async extractAudioSourceFromTab(tabId, payload, { signal } = {}) {
+        const diagnostic = { audio_source_stage: "identity" };
         const requestedProvider = String(payload?.asrProvider || "").toLowerCase();
         const provider = ["groq", "siliconflow", "mimo", "custom_asr"].includes(requestedProvider) ? requestedProvider : "groq";
         // 优先按当前 tab 的 aid/cid 主动请求 B 站 playurl，避免 SPA 页面缓存音频串线。
@@ -4359,7 +4432,11 @@ class ContentProvider {
                     media_source: "playurl_api_audio"
                 });
             }
+            diagnostic.audio_source_stage = "playback";
             const data = await fetchBiliPlayUrlForTab(tabId, identity, { fnval: 16, qn: 0 });
+            diagnostic.audio_source_stage = "streams";
+            diagnostic.audio_stream_count = Array.isArray(data?.dash?.audio) ? data.dash.audio.length : 0;
+            diagnostic.audio_has_dash = !!data?.dash;
             const audio = buildCompatAudioPayload(data, identity).streams[0];
             if (audio?.url) {
                 return {
@@ -4375,6 +4452,9 @@ class ContentProvider {
             }
         } catch (error) {
             if (signal?.aborted || ["ASR_AUDIO_SOURCE_BVID_MISMATCH", "PART_IDENTITY_MISMATCH"].includes(error?.code)) throw error;
+            diagnostic.audio_source_error = /^DOWNLOAD_[A-Z_]+$/.test(error?.code) ? error.code : "REQUEST_FAILED";
+            if (Number.isSafeInteger(error?.biliCode)) diagnostic.audio_bili_code = error.biliCode;
+            if (Number.isInteger(error?.status)) diagnostic.audio_http_status = error.status;
             logASR.warn("asr_playurl_audio_fetch_failed", {
                 bvid: normalizeBvid(payload?.bvid || ""),
                 task: "asr",
@@ -4389,7 +4469,7 @@ class ContentProvider {
         if (signal?.aborted) throw createUserAbortedError();
 
         // 降级使用 content.js 传来的音频地址。
-        if (payload?.audioUrl) {
+        if (payload?.audioUrl && payload.audioCid > 0 && payload.audioCid === payload.cid) {
             const title = String(payload.title || "").trim();
             return {
                 url: payload.audioUrl,
@@ -4401,40 +4481,8 @@ class ContentProvider {
                 tid: payload?.tid || null
             };
         }
-        // 降级：executeScript 读 __playinfo__（兜底，SPA 下可能是旧视频数据）
-        const results = await chrome.scripting.executeScript({
-            target: { tabId },
-            world: "MAIN",
-            func: (fallbackData) => {
-                const playinfo = globalThis.__playinfo__ || globalThis.window?.__playinfo__;
-                const state = globalThis.__INITIAL_STATE__ || {};
-                const videoData = state.videoData || state?.reduxAsyncConnect?.videoData || {};
-                const pages = Array.isArray(videoData.pages) ? videoData.pages : [];
-                const params = new URLSearchParams(String(location?.search || ""));
-                const pageIndex = Math.max(1, Number(params.get("p") || state.p || fallbackData.page || 1) || 1);
-                const page = pages.find((item) => Number(item?.page || 0) === pageIndex)
-                    || pages[pageIndex - 1]
-                    || pages.find((item) => Number(item?.cid || 0) === Number(fallbackData.cid || 0))
-                    || {};
-                const data = playinfo?.data || {};
-                const dash = data?.dash || {};
-                const audioList = Array.isArray(dash?.audio) ? dash.audio : [];
-                const first = audioList.find((item) => item?.baseUrl || item?.base_url) || audioList[0] || null;
-                const title = String(document?.title || "").replace(/_哔哩哔哩_bilibili\s*$/i, "").trim();
-                const match = String(location?.href || "").match(/\/video\/(BV[a-zA-Z0-9]+)/i);
-                return {
-                    url: first?.baseUrl || first?.base_url || "",
-                    title,
-                    source: "main_world_playinfo",
-                    pageBvid: match ? match[1] : "",
-                    cid: Number(page?.cid || fallbackData.cid || 0),
-                    page: pageIndex,
-                    tid: String(pageIndex)
-                };
-            },
-            args: [{ cid: Number(payload?.cid || 0), page: Number(payload?.tid || payload?.page || 1) || 1 }]
-        });
-        return results?.[0]?.result || null;
+        diagnostic.audio_fallback = !payload?.audioUrl ? "missing" : !payload.audioCid ? "unverified" : "cid_mismatch";
+        throw attachSentryContext(createAppError("ASR_AUDIO_FETCH_FAILED", "未提取到音轨地址，可能是付费视频、CDN 限制或页面未完成加载"), diagnostic);
     }
 
     static async fetchResourceToBlob(url, tabId, bvid = "", skipSizeCheck = false, maxBytes = GROQ_MAX_AUDIO_BYTES, signal = null) {
@@ -5051,7 +5099,8 @@ async function notifyTranscribeStatus(tabId, payload) {
 function selectBiliPagelistIdentity(pages, requestedPage = 1) {
     const list = Array.isArray(pages) ? pages : [];
     const pageNumber = Math.max(1, Math.floor(Number(requestedPage || 1)) || 1);
-    const page = list.find((item) => Number(item?.page || 0) === pageNumber) || list[pageNumber - 1] || null;
+    const page = list.find((item) => Number(item?.page || 0) === pageNumber)
+        || (list[pageNumber - 1]?.page == null ? list[pageNumber - 1] : null);
     return {
         cid: Number(page?.cid || 0),
         partCount: list.length
@@ -5080,7 +5129,8 @@ async function resolveBiliPagelistIdentityInPage(tabId, rawBvid, requestedPage =
                     const pages = Array.isArray(body?.data) ? body.data : [];
                     if (Number(body?.code || 0) !== 0 || !pages.length) return null;
                     const p = Math.max(1, Math.floor(Number(pageNumber || 1)) || 1);
-                    const page = pages.find((item) => Number(item?.page || 0) === p) || pages[p - 1] || null;
+                    const page = pages.find((item) => Number(item?.page || 0) === p)
+                        || (pages[p - 1]?.page == null ? pages[p - 1] : null);
                     return { cid: Number(page?.cid || 0), partCount: pages.length };
                 } finally {
                     clearTimeout(timeoutId);
@@ -5811,6 +5861,7 @@ async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {
             updatedAt: Date.now()
         });
         await promotePendingSinglePartCacheForTab(bvid, tabId);
+        if (task === "summary" && result) scheduleAutomaticMap(tabId, identity);
         const resultSettings = getSettingsForTaskResult(settings, usageTaskContext, task);
         queueBackgroundOperation("cloud_feature_cache", () => persistCloudFeaturePatch(
             bvid,
@@ -5956,6 +6007,9 @@ async function runSummarySegmentsTasks(tabId, bvid, force, settings, taskContext
         throw error;
     }
     await finalizeSummarySegmentsTaskState(tabId, bvid, results, usageTaskContext);
+    if (results?.summary?.ok && results.summary.data && (force || !String(cache.summary || "").trim() || settings.prefMode === "efficiency")) {
+        scheduleAutomaticMap(tabId, identity);
+    }
     const cloudPatch = {};
     if (results?.summary?.ok) cloudPatch.summary = results.summary.data;
     if (results?.segments?.ok) cloudPatch.segments = results.segments.data;
@@ -10168,7 +10222,8 @@ async function callAIWithTimeout(settings, messages, timeoutMs, options = {}) {
     const runRequest = (requestSettings, requestOptions = options) => runAIRequestWith429Backoff(
         requestSettings,
         requestOptions,
-        () => callAIWithTimeoutOnce(requestSettings, messages, timeoutMs, {
+        () => callAIWithTimeoutOnce(requestSettings, messages,
+            options.mapProgress && requestOptions.disableModelFallback ? EFFICIENCY_TASK_TIMEOUT_MS : timeoutMs, {
             ...requestOptions,
             suppress429FailureLog: true
         })
@@ -10176,10 +10231,12 @@ async function callAIWithTimeout(settings, messages, timeoutMs, options = {}) {
     try {
         return await runRequest(settings);
     } catch (error) {
-        const fallbackResult = await tryModelScopeFallback(settings, options, error, (fallbackSettings) => runRequest(
-            fallbackSettings,
-            { ...options, disableModelFallback: true, disableProvider429Retry: true }
-        ));
+        options.mapSignal?.throwIfAborted();
+        const fallbackResult = await tryModelScopeFallback(settings, options, error, (fallbackSettings) => {
+            options.mapProgress?.(error.code === "AI_RESPONSE_TIMEOUT"
+                ? "主模型响应超时，正在使用备用模型" : "主模型暂不可用，正在使用备用模型");
+            return runRequest(fallbackSettings, { ...options, disableModelFallback: true, disableProvider429Retry: true });
+        });
         if (fallbackResult) return fallbackResult;
         throw error;
     }
@@ -10196,6 +10253,8 @@ function logProviderRequestMetadata(settings, options = {}, metadata = {}) {
 
 async function callAIWithTimeoutOnce(settings, messages, timeoutMs, options = {}) {
     const controller = new AbortController();
+    const abortMap = () => controller.abort("aborted");
+    options.mapSignal?.addEventListener("abort", abortMap, { once: true });
     const unregister = registerTabAbortController(options?.tabId, controller);
     const queue = getAIQueue(options.component);
     const queueSizeAtStart = queue.pending.length;
@@ -10203,6 +10262,7 @@ async function callAIWithTimeoutOnce(settings, messages, timeoutMs, options = {}
     const timing = createProviderRequestTiming({ controller, timeoutMs });
     try {
         const requestRunner = () => {
+            options.mapSignal?.throwIfAborted();
             const requestTiming = timing.startRequest();
             recordAsrSummaryModelRequest(options);
             logAI.debug("provider_request_start", {
@@ -10322,6 +10382,7 @@ async function callAIWithTimeoutOnce(settings, messages, timeoutMs, options = {}
         }));
         throw error;
     } finally {
+        options.mapSignal?.removeEventListener("abort", abortMap);
         unregister();
         timing.finish();
     }

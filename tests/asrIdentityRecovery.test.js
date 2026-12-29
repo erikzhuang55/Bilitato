@@ -44,15 +44,36 @@ describe("initial ASR audio selection", () => {
         const getCurrentBiliVideoIdentity = vi.fn().mockResolvedValue(identity);
         const context = {
             getCurrentBiliVideoIdentity, fetchBiliPlayUrlForTab,
-            buildCompatAudioPayload: () => ({ streams: [{ url: "test-audio" }] }),
+            buildCompatAudioPayload: data => ({ streams: data.audio ? [{ url: "test-audio" }] : [] }),
             normalizeBvid: value => String(value || "").toLowerCase(),
             logASR: { warn: vi.fn() },
             createAppError: (code, message) => Object.assign(new Error(message), { code }),
             attachSentryContext: (error, sentryContext) => Object.assign(error, { sentryContext })
         };
         const provider = Function(...Object.keys(context), `return class { ${extractAudioSource} }`)(...Object.values(context));
-        return { select: () => provider.extractAudioSourceFromTab(1, scope), fetchBiliPlayUrlForTab };
+        return { select: extra => provider.extractAudioSourceFromTab(1, { ...scope, ...extra }), fetchBiliPlayUrlForTab };
     }
+
+    it("reports playback codes without logging signed fallback addresses and keeps verified fallback working", async () => {
+        const ctx = setupSelection(currentRoute);
+        ctx.fetchBiliPlayUrlForTab.mockRejectedValue(Object.assign(new Error("private"), {
+            code: "DOWNLOAD_PLAYURL_API_FAILED", biliCode: -404
+        }));
+        const audioUrl = "https://example.org/audio?token=private";
+        await expect(ctx.select({ audioUrl, audioCid: 101 })).rejects.toMatchObject({
+            code: "ASR_AUDIO_FETCH_FAILED",
+            sentryContext: { audio_source_stage: "playback", audio_bili_code: -404, audio_fallback: "cid_mismatch" }
+        });
+        await expect(ctx.select({ audioUrl, audioCid: 202 })).resolves.toMatchObject({ url: audioUrl });
+    });
+
+    it("distinguishes an empty audio list from a playback request error", async () => {
+        const ctx = setupSelection(currentRoute);
+        ctx.fetchBiliPlayUrlForTab.mockResolvedValue({ dash: { audio: [] } });
+        await expect(ctx.select()).rejects.toMatchObject({
+            sentryContext: { audio_source_stage: "streams", audio_has_dash: true, audio_stream_count: 0, audio_fallback: "missing" }
+        });
+    });
 
     it("reports stale page identity before requesting a playurl for the previous part", async () => {
         const ctx = setupSelection({ bvid: scope.bvid, cid: 101, page: 1 });

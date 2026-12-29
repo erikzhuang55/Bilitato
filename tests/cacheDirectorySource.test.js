@@ -279,6 +279,7 @@ it("uses the original subtitle version if the active part and cache change while
     logPartScopeDiagnostic: noop,
     buildPartScopeCacheMeta: () => ({}),
     createUsageTaskId: () => "summary-test",
+    scheduleAutomaticMap: noop,
     logBackground: { info: noop },
     reportClientUsageEvent: ({ eventName }) => {
       if (eventName !== "task_started") return;
@@ -714,6 +715,8 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
       { page: 2, cid: 202 },
     ];
 
+    expect(selectBiliPagelistIdentity([{ page: 1, cid: 101 }, { page: 3, cid: 303 }], 2)).toEqual({ cid: 0, partCount: 2 });
+    expect(selectBiliPagelistIdentity([{ page: 3, cid: 303 }], 3)).toEqual({ cid: 303, partCount: 1 });
     expect(selectBiliPagelistIdentity(pages, 2)).toEqual({ cid: 202, partCount: 2 });
     expect(selectBiliPagelistIdentity([{ page: 1, cid: 303 }], 1)).toEqual({ cid: 303, partCount: 1 });
     expect(backgroundSource).toContain("async function resolveSubtitleCaptureIdentity(");

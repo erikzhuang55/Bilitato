@@ -133,7 +133,7 @@ function resolveReasoningEffort(config, capability) {
 }
 
 function usesReducedTaskReasoning(config = {}) {
-    return ["summary", "segments", "summary_segments_merged", "translation"].includes(String(config?.requestTask || "").trim());
+    return ["summary", "segments", "summary_segments_merged", "translation", "mindmap"].includes(String(config?.requestTask || "").trim());
 }
 
 function getRemoteRequestPolicy(config, providerKey, model) {

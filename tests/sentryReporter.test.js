@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   createSentryEvent,
@@ -8,6 +9,18 @@ import {
 } from "../utils/sentryReporter.js";
 
 describe("sentryReporter", () => {
+  it.each([["development", "development"], ["normal", "production"], [undefined, "production"]])(
+    "uses the installation type %s for the Sentry environment", async (installType, expected) => {
+      const source = readFileSync(new URL("../background.js", import.meta.url), "utf8");
+      const runtime = source.match(/async function getSentryRuntimeContext\(\) \{[\s\S]*?\n\}/)[0];
+      const chrome = {
+        runtime: { getManifest: () => ({ version: "1.6.9" }) },
+        management: installType ? { getSelf: async () => ({ installType }) } : undefined
+      };
+      const getContext = Function("chrome", "navigator", "getOrCreateAnonymousUserId", "return " + runtime)(chrome, {}, async () => "");
+      expect(createSentryEvent(new Error("test"), {}, await getContext()).environment).toBe(expected);
+    }
+  );
   it("filters provider authentication failures from Sentry", () => {
     expect(shouldReportToSentry(Object.assign(new Error("API Error 401"), {
       code: "HTTP_401",

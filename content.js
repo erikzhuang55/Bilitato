@@ -2194,6 +2194,18 @@ async function onInjectMessage(event) {
             const infoBvid = normalizeBvidCase(normalizedInfo?._bvid || "");
             if (normalizedInfo && (!pageBvid || !infoBvid || infoBvid === pageBvid)
                 && normalizeComparablePartId(normalizedInfo._p) === normalizeComparablePartId(getRoutePartId())) {
+                const incomingCid = Number(normalizedInfo._cid || 0);
+                const verifiedCid = getVerifiedSubtitleCidForCurrentRoute(pageBvid);
+                if (verifiedCid && incomingCid !== verifiedCid) return;
+                const route = readVideoIdentity();
+                if (route.cid && incomingCid !== route.cid) {
+                    if (route.switching || !incomingCid) return;
+                    const check = await chrome.runtime.sendMessage({
+                        action: "VERIFY_ROUTE_PART", bvid: pageBvid, tid: route.tid, navigationId: route.navigationId
+                    }).catch(() => null);
+                    if (route.navigationId !== getSubtitleNavigationId() || readVideoIdentity().switching
+                        || Number(check?.identity?.cid) !== incomingCid) return;
+                }
                 const partCount = Number(normalizedInfo?._partCount || 0);
                 if (partCount > 0) appState.injectPartCount = partCount;
                 acceptConfirmedRouteCid(infoBvid || pageBvid, Number(normalizedInfo?._cid || 0), "playinfo");
@@ -2871,6 +2883,7 @@ async function waitPanelMount() {
         const styleLink = document.createElement("link");
         styleLink.rel = "stylesheet";
         styleLink.href = chrome.runtime.getURL("content.css");
+        addMapStyle(panelShadowRoot);
         const mathStyle = document.createElement("link");
         mathStyle.rel = "stylesheet";
         mathStyle.href = chrome.runtime.getURL("vendor/katex/katex.min.css");
@@ -4828,7 +4841,89 @@ async function takePanelScreenshot() {
     }
 }
 
+function addMapStyle(root) {
+    const style = document.createElement("link");
+    style.rel = "stylesheet";
+    style.href = chrome.runtime.getURL("content/mindMap.css");
+    root.appendChild(style);
+}
+
+let mapOverlayRoot;
+function currentMapIdentity() {
+    const video = readVideoIdentity();
+    return { bvid: video.rawBvid, tid: Number(video.tid), cid: video.cid || getVerifiedSubtitleCidForCurrentRoute(video.rawBvid) };
+}
+
+function assertMapVideo(identity) {
+    const current = currentMapIdentity();
+    if (!current.bvid || current.bvid.toLowerCase() !== String(identity.bvid).toLowerCase()
+        || current.tid !== Number(identity.tid) || (Number(identity.cid) && Number(identity.cid) !== current.cid)) {
+        throw new Error("视频或分 P 已切换，请回到原视频后重试");
+    }
+}
+
+async function seekMapReference(identity, ref) {
+    assertMapVideo(identity);
+    if (Number.isFinite(ref.time)) {
+        if (!document.querySelector("video")) throw new Error("播放器尚未就绪，请稍后重试");
+        return jumpTo(ref.time);
+    }
+    setEmbeddedPanelVisible(true);
+    appState.followEnabled = false;
+    appState.ccSearchTerm = "";
+    appState.activePage = "CC";
+    renderNav();
+    renderContent();
+    const search = panelShadowRoot.getElementById("cc-search-input");
+    if (search?.value) {
+        search.value = "";
+        applyCCSearchFilter(panelShadowRoot.getElementById("page-CC"), "");
+    }
+    globalThis.BilitatoMapClient.locate(panelShadowRoot, ref);
+}
+
+function mapOptions(identity, root) {
+    return globalThis.BilitatoMapClient.options({
+        ...identity, root, theme: resolveThemeMode(),
+        expand: () => openMapOverlay(identity), seek: ref => seekMapReference(identity, ref)
+    });
+}
+
+function openMapOverlay(identity) {
+    assertMapVideo(identity);
+    if (!mapOverlayRoot?.host.isConnected) {
+        const host = document.createElement("div");
+        host.id = "__bilitato_map_overlay__";
+        mapOverlayRoot = host.attachShadow({ mode: "open" });
+        addMapStyle(mapOverlayRoot);
+        document.documentElement.appendChild(host);
+    }
+    return globalThis.BilitatoMindMap.open(mapOptions(identity, mapOverlayRoot));
+}
+
 function renderSummary(panel) {
+    renderSummaryBody(panel);
+    const identity = currentMapIdentity();
+    if (!identity.bvid) return;
+    if (isCacheForCurrentRouteVideo(appState.cache, identity.bvid)) {
+        globalThis.BilitatoSummaryCitations.bind(panel.querySelector(".summary-result-text"), appState.cache,
+            ref => seekMapReference(identity, ref), showToast);
+    }
+    let host = panel.querySelector("[data-map-host]");
+    if (!host) {
+        host = document.createElement("div");
+        host.dataset.mapHost = "";
+        const header = panel.querySelector(".page-header");
+        if (header) header.after(host);
+        else panel.prepend(host);
+    }
+    const key = [identity.bvid, identity.cid, identity.tid, resolveThemeMode()].join("|");
+    if (host.dataset.mapKey === key) return;
+    host.dataset.mapKey = key;
+    globalThis.BilitatoMindMap.mount(host, mapOptions(identity, panelShadowRoot));
+}
+
+function renderSummaryBody(panel) {
     const recovery = getVideoIdentityRecovery();
     if (recovery?.phase === "checking" && ["summary", "segments"].includes(recovery.task)) {
         panel.dataset.lastSignature = "";
@@ -6564,6 +6659,7 @@ function renderSettings(panel) {
                     { value: "efficiency", label: "省流模式" }
                 ], settings.prefMode === "quality" ? "quality" : "efficiency")}
                 <div class="settings-group-title" data-settings-section="personal" tabindex="-1">个性化</div>
+                ${globalThis.BilitatoMapClient.setting}
                 <label>修改模式</label>
                 ${renderCustomSelect("settings-prompt-mode", [
                     { value: "guided", label: "简单模式" },
@@ -6784,6 +6880,7 @@ function renderSettings(panel) {
         return pending;
     };
     const debouncedSave = debounce(triggerAutoSave, 500);
+    globalThis.BilitatoMapClient.bindSetting(panel);
     globalThis.BilitatoContentSettings.bindCustomProviderEditor(
         panel.querySelector("#settings-custom-advanced"), panel.querySelector("#settings-base-url"),
         customDraft, normalizeCustomBaseUrlInput, debouncedSave
@@ -7082,7 +7179,7 @@ async function deleteCurrentVideoCacheFromPanel() {
         showToast("未获取到当前视频");
         return;
     }
-    const ok = window.confirm("确定删除当前视频的 AI 结果缓存吗？会清除总结、分段、聊天记录和验真结果，本地字幕缓存会保留。");
+    const ok = window.confirm("确定删除当前视频的 AI 结果缓存吗？会清除总结、分段、聊天记录、验真结果和未编辑的导图。编辑过的导图和本地字幕缓存会保留。");
     if (!ok) return;
     const res = await chrome.runtime.sendMessage({ action: "DELETE_VIDEO_CACHE", bvid });
     if (!res?.ok) {
@@ -7100,7 +7197,7 @@ async function deleteCurrentVideoCacheFromPanel() {
 }
 
 async function deleteAllVideoCacheFromPanel() {
-    const ok = window.confirm("确定删除所有视频的 AI 结果缓存吗？会清除总结、分段、聊天记录和验真结果，本地字幕缓存会保留。");
+    const ok = window.confirm("确定删除所有视频的 AI 结果缓存吗？会清除总结、分段、聊天记录、验真结果和未编辑的导图。编辑过的导图和本地字幕缓存会保留。");
     if (!ok) return;
     const res = await chrome.runtime.sendMessage({ action: "DELETE_ALL_VIDEO_CACHE" });
     if (!res?.ok) {
@@ -10461,6 +10558,7 @@ async function startTranscriptionFromCapsule(entry = "embedded") {
                 entry, identityDeadline: identity.deadline,
                 navigationId,
                 audioUrl,
+                audioCid: Number(freshPlayInfo?._audioCid || 0),
                 asrRunId
             }
         });
@@ -10557,6 +10655,7 @@ async function handleRegenerateGroqSubtitle(entry = "embedded") {
                 ...payload,
                 cid: confirmedCid,
                 audioUrl,
+                audioCid: Number(freshPlayInfo?._audioCid || 0),
                 asrRunId
             }
         });
@@ -11337,6 +11436,7 @@ function acceptConfirmedRouteCid(bvid, cid, source = "unknown") {
             previousCid,
             confirmedCid
         });
+        if (!previousCid && appState.activePage === "summary") renderSummaryStreamOnly();
         appState.isStateDirty = true;
         syncCacheFromBackground(routeBvid, {
             preserveCacheOnMiss: true,
@@ -12039,7 +12139,7 @@ async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigat
         const playInfo = appState.playInfo;
         if (!bvid || !(cid > 0) || readVideoIdentity().switching) return null;
         if (conflict && cid !== pagelistCid) return null;
-        const verifiedCid = !needsAudio && getVerifiedSubtitleCidForCurrentRoute(bvid);
+        const verifiedCid = getVerifiedSubtitleCidForCurrentRoute(bvid);
         if (verifiedCid && verifiedCid !== cid) return null;
         if (needsAudio && !isAsrPlayInfoFreshForBvid(playInfo, bvid, cid)) return null;
         return { bvid, cid, playInfo };
@@ -12067,7 +12167,7 @@ async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigat
         const aligned = bvid && incomingCid > 0
             && normalizeBvidCase(incoming?._bvid || "") === bvid
             && normalizeComparablePartId(incoming?._p) === expectedPart;
-        if (currentCid && ((aligned && currentCid !== incomingCid) || (!needsAudio && subtitleCid && currentCid !== subtitleCid))) conflict = true;
+        if (currentCid && ((aligned && currentCid !== incomingCid) || (subtitleCid && currentCid !== subtitleCid))) conflict = true;
         if (bvid && !pagelistCid && (conflict || (!needsAudio && !currentCid && !aligned)) && deadline - Date.now() > 2100 && !readVideoIdentity().switching) {
             const check = await Promise.race([
                 chrome.runtime.sendMessage({ action: "VERIFY_ROUTE_PART", bvid, tid: expectedPart, navigationId }).catch(() => null),
@@ -12075,11 +12175,11 @@ async function confirmVideoForSubtitleAction({ navigationId = getSubtitleNavigat
             ]);
             if (navigationId !== getSubtitleNavigationId()) break;
             pagelistCid = Number(check?.identity?.cid || 0);
-            if (pagelistCid && !needsAudio && (!subtitleCid || pagelistCid === subtitleCid) && !readVideoIdentity().switching) {
+            if (pagelistCid && (!subtitleCid || pagelistCid === subtitleCid) && !readVideoIdentity().switching) {
                 acceptConfirmedRouteCid(bvid, pagelistCid, "pagelist_recovery");
             }
         }
-        if (aligned && !readVideoIdentity().switching && (!pagelistCid || pagelistCid === incomingCid)
+        if (aligned && (!subtitleCid || subtitleCid === incomingCid) && !readVideoIdentity().switching && (!pagelistCid || pagelistCid === incomingCid)
             && (conflict ? incomingCid === pagelistCid : !currentCid || currentCid === incomingCid)) {
             if (currentCid !== incomingCid) acceptConfirmedRouteCid(bvid, incomingCid, "subtitle_identity_recovery");
             appState.playInfo = incoming;
@@ -12611,6 +12711,15 @@ function onSidePanelMessage(message, sender, sendResponse) {
     if (String(message?.action || "") !== "SIDE_PANEL_CONTENT_ACTION") return false;
     const command = String(message?.command || "");
     Promise.resolve().then(async () => {
+        if (command === "map-open") {
+            const { bvid, cid, tid } = message;
+            await openMapOverlay({ bvid, cid, tid });
+            return {};
+        }
+        if (command === "map-seek") {
+            await seekMapReference(message, message.ref);
+            return {};
+        }
         if (command === "seek") {
             jumpTo(Number(message?.time || 0));
             return {};

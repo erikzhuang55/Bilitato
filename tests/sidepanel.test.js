@@ -514,7 +514,8 @@ describe("native side panel", () => {
     expect(background).toContain("cid: Number.isFinite(effectiveCid) ? effectiveCid : 0");
     expect(background).toContain("cid: Number(identity.cid || payload?.cid || 0)");
     expect(background).toContain("Number(params.get(\"p\") || state.p || fallbackData.page || 1)");
-    expect(inject).toContain('_cid: Number.isFinite(currentCid) && currentCid > 0 ? currentCid : 0');
+    expect(inject).toContain("currentCid !== expectedCid");
+    expect(inject).toContain("_cid: currentCid");
     expect(inject).toContain('emitLog("playinfo_stale_skip"');
     expect(inject).toContain("const stateMatchesRoute =");
     expect(content).toContain("cid: confirmedCid");

@@ -46,10 +46,11 @@ const test = base.extend({
   }
 });
 
-async function openVideo(context, { beforeSubtitle, partTwoMenuDelay = 0, watchLater = false, configureRoutes } = {}) {
+async function openVideo(context, { beforeSubtitle, beforeGeneration, summaryText, part = 1, partTwoMenuDelay = 0, watchLater = false, configureRoutes } = {}) {
   const prompts = [];
   const generationRequests = [];
   const targetUrl = new URL(watchLater ? watchLaterUrl : videoUrl);
+  if (part !== 1) targetUrl.searchParams.set("p", String(part));
   if (partTwoMenuDelay) targetUrl.searchParams.set("partTwoMenuDelay", String(partTwoMenuDelay));
   const pageHtml = watchLater
     ? videoPage.replace('<aside class="right-container" style="width:420px"><div class="right-container-inner"></div></aside>',
@@ -72,13 +73,14 @@ async function openVideo(context, { beforeSubtitle, partTwoMenuDelay = 0, watchL
       const isSegments = prompt.includes("只输出 JSON 数组");
       generationRequests.push(isSegments ? "segments" : "summary");
       if (request.stream) prompts.push(prompt);
+      if (request.stream) await beforeGeneration?.();
       const part = Object.keys(subtitles).find((key) => prompt.includes(subtitles[key].normalize("NFKC")));
       if (!part) return route.fulfill({ status: 400, json: { error: { message: "Expected fixture subtitles" } } });
       if (!request.stream) {
         const segments = JSON.stringify([{ start: 0, end: 5, label: "测试章节" }]);
         return route.fulfill({ json: { choices: [{ message: { content: isSegments ? segments : summaries[part] }, finish_reason: "stop" }] } });
       }
-      const chunk = JSON.stringify({ choices: [{ delta: { content: summaries[part] }, finish_reason: null }] });
+      const chunk = JSON.stringify({ choices: [{ delta: { content: summaryText ?? summaries[part] }, finish_reason: null }] });
       return route.fulfill({ contentType: "text/event-stream", body: `data: ${chunk}\n\ndata: [DONE]\n\n` });
     }
     return route.abort();
@@ -472,6 +474,212 @@ async function openSidePanel(browserContext, page) {
   }, tabId);
   await sidepanel.goto(new URL("/sidepanel.html", worker.url()).href);
   return sidepanel;
+}
+
+async function mapFixture(context, waitForReply) {
+  const prompts = [];
+  const video = await openVideo(context, {
+    configureRoutes: () => context.route("https://api.openai.com/v1/chat/completions*", async route => {
+      const body = route.request().postDataJSON();
+      const prompt = JSON.stringify(body.messages);
+      if (!prompt.includes("Bilitato 思维导图")) return route.fallback();
+      prompts.push(prompt);
+      if (waitForReply) await waitForReply;
+      const reference = { startLine: 0, endLine: 0, label: "原文" };
+      const content = JSON.stringify({ title: "果园课程", children: [
+        { title: "苹果树", description: "果树的生长规律", references: [reference], children: [
+          { title: "春季开花", description: "苹果树在春天开花", references: [reference], children: [] }
+        ] }
+      ] });
+      await route.fulfill({ json: { choices: [{ message: { content }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 40, completion_tokens: 70, total_tokens: 110 } } });
+    })
+  });
+  await readSubtitle(video.panel, 1);
+  return { ...video, mapPrompts: prompts };
+}
+
+const mapAction = (host, action) => host.locator('[data-map-action="' + action + '"]').first();
+
+test("mind map summary card shows progress, real branches and direct actions", async ({ browserContext }, testInfo) => {
+  let release;
+  const response = new Promise(resolve => { release = resolve; });
+  const { page, panel, mapPrompts } = await mapFixture(browserContext, response);
+  await requestSummary(panel);
+  await expect(panel.locator(".summary-result-text")).toContainText(summaries[1]);
+  const card = panel.locator(".bm-card");
+  await mapAction(card, "generate").click();
+  try {
+    await expect(card.getByRole("progressbar")).toBeVisible();
+    await expect(card).toContainText("正在理解视频内容");
+    await expect(card.locator(".bm-fill")).toHaveCSS("width", "0px");
+    await panel.screenshot({ path: testInfo.outputPath("map-progress.png") });
+  } finally {
+    release();
+  }
+  await expect(card.locator(".bm-preview")).toContainText("苹果树");
+  await expect(card.getByRole("progressbar")).toHaveCount(0);
+  await panel.screenshot({ path: testInfo.outputPath("map-card.png") });
+  await mapAction(card, "expand").click();
+  const overlay = page.locator("#__bilitato_map_overlay__");
+  await expect(overlay.locator(".bm-scene svg")).toBeVisible();
+  await mapAction(overlay, "close").click();
+  const opened = browserContext.waitForEvent("page");
+  await mapAction(card, "new-tab").click();
+  await expect((await opened).locator(".bm-scene svg")).toBeVisible();
+  const side = await openSidePanel(browserContext, page);
+  await side.locator('[data-nav="summary"]').click();
+  await expect(side.locator(".bm-card .bm-preview")).toContainText("苹果树");
+  await side.mouse.move(310, 600);
+  const title = await mapAction(side, "toggle").boundingBox();
+  const launch = await mapAction(side, "new-tab").boundingBox();
+  expect(Math.abs(title.y - launch.y)).toBeLessThan(5);
+  await side.screenshot({ path: testInfo.outputPath("map-card-side.png") });
+  expect(mapPrompts).toHaveLength(1);
+});
+
+test("mind map links real subtitle lines, both surfaces, overlay and independent tab", async ({ browserContext }, testInfo) => {
+  const { page, panel, mapPrompts } = await mapFixture(browserContext);
+  await panel.locator('[data-nav="summary"]').click();
+  await mapAction(panel, "toggle").click();
+  await mapAction(panel, "generate").click();
+  await expect(panel.locator("[data-map-node]").first()).toBeVisible({ timeout: 10000 });
+  expect(mapPrompts).toHaveLength(1);
+  expect(mapPrompts[0]).toContain(subtitles[1]);
+  await panel.locator("[data-map-node]").first().click();
+  await expect(panel.locator("[data-map-reference]").first()).toContainText(subtitles[1]);
+  await panel.screenshot({ path: testInfo.outputPath("map-inline.png") });
+  await page.locator("video").evaluate(video => { video.currentTime = 8; });
+  await panel.locator("[data-map-reference]").first().click();
+  await expect(page.locator("video")).toHaveJSProperty("currentTime", 0);
+  const elapsed = await panel.evaluate(async root => {
+    const shadow = root.shadowRoot;
+    const toggle = () => shadow.querySelector('[data-map-action="toggle"]').click();
+    toggle();
+    const start = performance.now();
+    toggle();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return performance.now() - start;
+  });
+  console.log("Cached tree reopen (ms)", elapsed);
+  await expect(panel.locator("[data-map-node]").first()).toBeVisible();
+  await mapAction(panel, "expand").click();
+  const overlay = page.locator("#__bilitato_map_overlay__");
+  await expect(overlay.locator(".bm-scene svg")).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("map-overlay.png") });
+  await mapAction(overlay, "close").click();
+  const side = await openSidePanel(browserContext, page);
+  await side.locator('[data-nav="summary"]').click();
+  await mapAction(side, "toggle").click();
+  await expect(side.locator("[data-map-node]").first()).toBeVisible();
+  await side.screenshot({ path: testInfo.outputPath("map-side.png") });
+  const originalId = await side.evaluate(async () => {
+    const all = await chrome.storage.local.get(null);
+    return Object.entries(all).find(([key]) => key.startsWith("mindmap_"))?.[1].rawBvid;
+  });
+  expect(originalId).toBe("BV1a23456789");
+  await mapAction(side, "expand").click();
+  await expect(overlay.locator(".bm-scene svg")).toBeVisible();
+  const opened = browserContext.waitForEvent("page");
+  await mapAction(overlay, "new-tab").click();
+  const standalone = await opened;
+  await expect(standalone.locator(".bm-scene svg")).toBeVisible();
+  expect(mapPrompts).toHaveLength(1);
+  await side.evaluate(() => chrome.runtime.sendMessage({ action: "DELETE_ALL_VIDEO_CACHE" }));
+  await expect(mapAction(standalone, "generate")).toHaveText("生成思维导图");
+  await expect(standalone.locator(".bm-scene svg")).toHaveCount(0);
+});
+
+test("mind map waits for a confirmed CID and loads without reopening summary", async ({ browserContext }) => {
+  const worker = browserContext.serviceWorkers()[0];
+  await worker.evaluate(() => {
+    globalThis.mapReads = [];
+    chrome.runtime.onMessage.addListener(message => {
+      if (message.action === "MIND_MAP" && message.payload.op === "get") globalThis.mapReads.push(message.payload.cid);
+    });
+  });
+  const { page, panel } = await openVideo(browserContext, {
+    beforeSubtitle: () => ({ json: { body: [] } }),
+    configureRoutes: async () => {
+      await browserContext.route(videoUrl, route => route.fulfill({
+        contentType: "text/html; charset=utf-8", body: videoPage.replace(/cid: 12001[12]/g, "cid: 0")
+      }));
+    }
+  });
+  await panel.getByRole("button", { name: "总结", exact: true }).click();
+  await expect(panel.locator("[data-map-host]")).toBeAttached();
+  expect(await worker.evaluate(() => globalThis.mapReads)).toEqual([]);
+  await routePlayer(browserContext);
+  await page.evaluate(() => { window.__INITIAL_STATE__.videoData.pages[0].cid = 120011; });
+  await requestPlayerAudio(page, 120011);
+  await expect.poll(() => worker.evaluate(() => globalThis.mapReads)).toEqual([120011]);
+});
+
+test("mind map automatic generation only follows a new summary", async ({ browserContext }) => {
+  const { page, panel, mapPrompts } = await mapFixture(browserContext);
+  const worker = browserContext.serviceWorkers()[0];
+  await worker.evaluate(() => chrome.storage.local.set({ bilitato_map_auto: true }));
+  await requestSummary(panel);
+  await expect.poll(() => mapPrompts.length, { timeout: 15000 }).toBe(1);
+  await mapAction(panel, "toggle").click();
+  await expect(panel.locator("[data-map-node]").first()).toBeVisible();
+  await page.reload();
+  await readSubtitle(panel, 1);
+  await panel.locator('[data-nav="summary"]').click();
+  await mapAction(panel, "toggle").click();
+  await expect(panel.locator("[data-map-node]").first()).toBeVisible();
+  expect(mapPrompts).toHaveLength(1);
+});
+
+test("mind map protects edits during regeneration and cache cleanup", async ({ browserContext }) => {
+  const { panel, mapPrompts } = await mapFixture(browserContext);
+  await panel.locator('[data-nav="summary"]').click();
+  await mapAction(panel, "toggle").click();
+  await mapAction(panel, "generate").click();
+  await panel.locator("[data-map-node]").first().click();
+  await mapAction(panel, "edit").click();
+  await panel.locator('.bm-details input').fill("我的果树笔记");
+  await mapAction(panel, "save").click();
+  await expect(panel.locator("[data-map-node]").first()).toContainText("我的果树笔记");
+  panel.page().once("dialog", dialog => dialog.accept());
+  await mapAction(panel, "generate").click();
+  await mapAction(panel, "accept").click();
+  await expect(panel.locator("[data-map-node]").first()).toContainText("苹果树");
+  panel.page().once("dialog", dialog => dialog.accept());
+  await mapAction(panel, "restore").click();
+  await expect(panel.locator("[data-map-node]").first()).toContainText("我的果树笔记");
+  const side = await openSidePanel(browserContext, panel.page());
+  await side.evaluate(() => chrome.runtime.sendMessage({ action: "DELETE_ALL_VIDEO_CACHE" }));
+  await expect(panel.locator("[data-map-node]").first()).toContainText("我的果树笔记");
+  await side.locator('[data-nav="summary"]').click();
+  await mapAction(side, "toggle").click();
+  await expect(side.locator("[data-map-node]").first()).toContainText("我的果树笔记");
+  expect(mapPrompts).toHaveLength(2);
+});
+
+async function routePlayer(context) {
+  await context.route("**/x/player/pagelist?**", route => route.fulfill({
+    headers: { "Access-Control-Allow-Origin": "https://www.bilibili.com", "Access-Control-Allow-Credentials": "true" },
+    json: { code: 0, data: [{ page: 1, cid: 120011 }, { page: 2, cid: 120012 }] }
+  }));
+  await context.route("**/x/player/playurl?**", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const data = { dash: { video: [], audio: [{ id: 30280, bandwidth: 128000,
+      baseUrl: `https://e2e.bilivideo.com/${params.get("cid")}.m4s`,
+      backupUrl: [`https://e2e.bilivideo.com/backup/${params.get("cid")}.m4s`] }] } };
+    const callback = params.get("callback");
+    return callback ? route.fulfill({ contentType: "application/javascript", body: `${callback}(${JSON.stringify({ code: 0, data })})` })
+      : route.fulfill({ json: { code: 0, data } });
+  });
+}
+
+async function requestPlayerAudio(page, cid) {
+  await page.evaluate(cid => new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", "/x/player/playurl?avid=" + window.__INITIAL_STATE__.videoData.aid + "&cid=" + cid);
+    xhr.onloadend = () => xhr.status === 200 ? resolve() : reject(new Error("playurl failed"));
+    xhr.send();
+  }), cid);
 }
 
 test("sidepanel prepares a summary from verified page subtitles when activeCid is zero", async ({ browserContext }) => {

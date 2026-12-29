@@ -1410,6 +1410,7 @@ function renderSettings() {
             </div>
             <div class="settings-group">
                 <div class="settings-group-title" data-settings-section="personal" tabindex="-1">个性化</div>
+                ${globalThis.BilitatoMapClient.setting}
                 <div class="field"><label>模式</label><select id="setting-prompt-mode"><option value="guided" ${promptSettings.mode !== "custom" ? "selected" : ""}>简单模式</option><option value="custom" ${promptSettings.mode === "custom" ? "selected" : ""}>专业模式</option></select></div>
                 <div id="setting-prompt-guided-fields" class="${guidedVisible}">
                     <div class="field slider-group"><label>语言风格</label><div class="slider-labels"><span>轻松</span><span>平衡</span><span>专业</span></div><input id="setting-prompt-tone" type="range" min="0" max="2" step="1" value="${promptSettings.guided?.tone === "casual" ? 0 : promptSettings.guided?.tone === "professional" ? 2 : 1}"></div>
@@ -1533,6 +1534,8 @@ function render() {
     else if (state.activePage === "export") content = renderExport();
     else content = renderCC();
     renderShell(content);
+    if (state.activePage === "settings") globalThis.BilitatoMapClient.bindSetting(document);
+    if (state.activePage === "summary" && state.tabId && getBvid()) mountSideMap();
     if (state.activePage === "settings") {
         updateMimoRegionPlacement();
         globalThis.BilitatoContentSettings.bindCustomProviderEditor(
@@ -2287,10 +2290,42 @@ async function handleAction(actionNode) {
     }
 }
 
+function mountSideMap() {
+    const summary = document.querySelector(".summary-page");
+    if (!summary) return;
+    const host = document.createElement("div");
+    host.dataset.mapHost = "";
+    const header = summary.querySelector(".page-header");
+    if (header) header.after(host);
+    else summary.prepend(host);
+    const identity = { bvid: getBvid(), cid: getActiveCid(), tid: Number(state.tabState?.activeTid || state.cache?.tid || 1) };
+    const tabId = state.tabId;
+    const options = globalThis.BilitatoMapClient.options({
+        ...identity, tabId, theme: resolveThemeMode(), root: document.body,
+        expand: () => contentAction("map-open", identity),
+        async seek(ref) {
+            if (tabId !== state.tabId || getBvid() !== identity.bvid || getActiveCid() !== identity.cid
+                || Number(state.tabState?.activeTid || state.cache?.tid || 1) !== identity.tid) {
+                throw new Error("视频或分 P 已切换，请刷新后重试");
+            }
+            if (Number.isFinite(ref.time)) return contentAction("map-seek", { ...identity, ref });
+            state.activePage = "CC";
+            state.search = "";
+            state.followEnabled = false;
+            render();
+            globalThis.BilitatoMapClient.locate(document, ref);
+        }
+    });
+    if (isCacheForActiveVideo(state.cache, state.tabState)) {
+        globalThis.BilitatoSummaryCitations.bind(summary.querySelector(".summary-result-text"), state.cache, options.seek, showToast);
+    }
+    globalThis.BilitatoMindMap.mount(host, options);
+}
+
 async function deleteCurrentVideoCache() {
     const bvid = getBvid();
     if (!bvid) throw new Error("未获取到当前视频");
-    if (!window.confirm("确定删除当前视频的 AI 结果缓存吗？会清除总结、分段、聊天记录和验真结果，本地字幕缓存会保留。")) return;
+    if (!window.confirm("确定删除当前视频的 AI 结果缓存吗？会清除总结、分段、聊天记录、验真结果和未编辑的导图。编辑过的导图和本地字幕缓存会保留。")) return;
     const result = await runtimeMessage({ action: "DELETE_VIDEO_CACHE", bvid });
     state.cache = null;
     await updateCloudCacheReadPref("current", true, { silent: true, render: false });
@@ -2302,7 +2337,7 @@ async function deleteCurrentVideoCache() {
 }
 
 async function deleteAllVideoCache() {
-    if (!window.confirm("确定删除所有视频的 AI 结果缓存吗？会清除总结、分段、聊天记录和验真结果，本地字幕缓存会保留。")) return;
+    if (!window.confirm("确定删除所有视频的 AI 结果缓存吗？会清除总结、分段、聊天记录、验真结果和未编辑的导图。编辑过的导图和本地字幕缓存会保留。")) return;
     const result = await runtimeMessage({ action: "DELETE_ALL_VIDEO_CACHE" });
     state.cache = null;
     await updateCloudCacheReadPref("all", true, { silent: true, render: false });

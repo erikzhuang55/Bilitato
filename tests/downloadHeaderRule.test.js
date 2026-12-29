@@ -182,7 +182,7 @@ describe("Bilibili media header rule", () => {
   });
 
   it("requests fresh DASH signatures before preparing downloads", () => {
-    expect(injectSource).toContain("async function refreshDashPlayInfo()");
+    expect(injectSource).toContain("async function refreshDashPlayInfo(confirmedCid = 0)");
     expect(injectSource).toContain('fnval: "4048"');
     expect(injectSource).toContain('jsonp: "jsonp"');
     expect(injectSource).toContain("window[callbackName] = (value) => finish(null, value)");

@@ -1252,7 +1252,7 @@ for (const surface of ["embedded", "sidepanel"]) test(`transcribes through a loc
   const start = panel.getByRole("button", { name: "开始在线转录", exact: true });
   await expect(start).toBeEnabled({ timeout: 12000 });
   await page.evaluate(() => window.postMessage({ type: "BILI_PLAYINFO_DATA",
-    info: { _bvid: "BV1a23456789", _cid: 120011, _p: "1", _partCount: 2,
+    info: { _bvid: "BV1a23456789", _cid: 120011, _audioCid: 120011, _p: "1", _partCount: 2,
       audio: [{ url: "https://e2e.bilivideo.com/audio.m4s" }] } }, "*"));
   await start.click();
   await expect.poll(() => worker.evaluate(() => globalThis.asrCalls), { timeout: 15000 })

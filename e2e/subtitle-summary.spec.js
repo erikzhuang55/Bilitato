@@ -1422,6 +1422,13 @@ for (const surface of ["embedded", "sidepanel"]) test("provider menu stays usabl
     await chrome.storage.local.set({ settings: { ...settings, themeMode: "dark", model: "updated-model" } });
   });
   await expect(root.locator(surface === "embedded" ? "#settings-theme-mode" : "#setting-theme-mode")).toHaveValue("dark");
+  if (surface === "embedded") {
+    await page.locator(".bpx-player-ctrl-subtitle").evaluate(button => button.click());
+    await expect(option).toBeVisible();
+    await page.locator(".bpx-player-video-area").click();
+    await expect(option).toBeHidden();
+    await menu.locator(".custom-select-trigger").click();
+  }
   await expect(option).toBeVisible();
   await option.click();
   await expect(menu.locator(".current-value")).toContainText(/ModelScope|魔搭/i);

@@ -1698,17 +1698,17 @@ function render() {
             globalThis.BilitatoContentSettings.getCustomProviderDraft(state.settings || {}),
             normalizeCustomBaseUrlInput, scheduleSettingsSave
         );
-    }
-    requestAnimationFrame(() => {
         enhanceSettingsSelects();
         if (openSelectId) document.getElementById(openSelectId)?.nextElementSibling?.classList.add("open");
-        bindSubtitleFollow();
-        bindSummaryResize();
         const scrollBody = document.querySelector(".settings-scroll-body");
         if (scrollBody) {
             globalThis.BilitatoContentSettings.bindSettingsNavigation(scrollBody);
             scrollBody.scrollTop = settingsScrollTop;
         }
+    }
+    requestAnimationFrame(() => {
+        bindSubtitleFollow();
+        bindSummaryResize();
         const chatList = document.querySelector(".chat-display-area");
         if (chatList) chatList.scrollTop = chatWasAtBottom ? chatList.scrollHeight : chatScrollTop;
         const summaryResult = document.querySelector(".summary-card-fixed");

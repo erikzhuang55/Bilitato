@@ -6862,25 +6862,15 @@ function renderSettings(panel) {
             });
         });
 
-        // Global click listener to close dropdown is handled in bindPanelDelegatedEvents or via document listener
-        // But since renderSettings can be called multiple times, we should attach a document listener once or handle it locally.
-        // A simple way is to add a click listener to the panel or document that closes this specific dropdown.
-        // To avoid multiple listeners, we can rely on the global listener in bindPanelDelegatedEvents if we add one there, 
-        // OR we can add a one-time listener here that removes itself when the element is removed.
-        // For simplicity and robustness, let's add a document click handler that checks if the click is outside.
-        
-        const closeDropdown = (e) => {
-             if (!selectContainer.contains(e.target)) {
-                selectContainer.classList.remove("open");
-            }
-        };
-        
-        // Remove previous listener if exists (tricky without reference), so we use a named function attached to the element
-        if(selectContainer._closeHandler) {
-            document.removeEventListener("click", selectContainer._closeHandler);
+        // Player subtitle switches also dispatch clicks. Only user clicks dismiss the menu.
+        if (!panel.dataset.providerDismissBound) {
+            panel.dataset.providerDismissBound = "1";
+            document.addEventListener("click", (event) => {
+                if (!event.isTrusted) return;
+                const menu = panel.querySelector("#settings-provider-select.open");
+                if (menu && !event.composedPath().includes(menu)) menu.classList.remove("open");
+            });
         }
-        selectContainer._closeHandler = closeDropdown;
-        document.addEventListener("click", closeDropdown);
     }
     bindSettingsCustomSelects(panel);
 

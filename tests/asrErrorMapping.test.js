@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { requestAsrResponse, serializeAppError } from "../utils/appError.js";
+import { createSentryEvent } from "../utils/sentryReporter.js";
 import "../content/contentUtils.js";
 import "../content/contentErrorMessages.js";
 
@@ -68,6 +69,42 @@ describe("ASR error mapping", () => {
     if (code.startsWith("ASR_") && status === 429) {
       expect(view(error, provider)).toMatchObject({ actionDisabled: true, actionText: "请等待 7 秒" });
     }
+  });
+
+  it.each(["awaiting_headers", "response_body"])("diagnoses SiliconFlow timeout during %s", async (phase) => {
+    vi.useFakeTimers();
+    try {
+      const body = new FormData();
+      body.append("file", new Blob(["private audio"]), "private-name.wav");
+      vi.stubGlobal("fetch", async (_, { signal }) => {
+        const stall = () => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+        if (phase === "awaiting_headers") return stall();
+        await new Promise(resolve => setTimeout(resolve, 250));
+        return { ok: true, status: 200, json: stall };
+      });
+      const pending = requestAsrResponse("mock", { body }, {
+        provider: "siliconflow", chunkIndex: 2, chunkCount: 3
+      }).catch(error => error);
+      await vi.advanceTimersByTimeAsync(120000);
+      const error = await pending;
+      expect(error.code).toBe("ASR_REQUEST_TIMEOUT");
+      const event = createSentryEvent(error, { provider: "siliconflow", ...JSON.parse(JSON.stringify(error.asrTiming)) });
+      expect(event.tags.timeout_phase).toBe(phase);
+      expect(event.extra).toMatchObject({
+        audio_bytes: 13, chunk_index: 2, chunk_count: 3, timeout_ms: 120000, provider_request_ms: 120000
+      });
+      expect(event.extra.response_headers_ms).toBe(phase === "response_body" ? 250 : undefined);
+      expect(JSON.stringify(event)).not.toContain("private");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([408, 504])("identifies SiliconFlow HTTP %i separately from local timeout", async (status) => {
+    vi.stubGlobal("fetch", async () => new Response("", { status }));
+    await expect(requestAsrResponse("mock", {}, { provider: "siliconflow" })).rejects.toMatchObject({
+      code: "ASR_REQUEST_TIMEOUT", asrTiming: { timeout_phase: "provider_http", response_status: status }
+    });
   });
 
   it("distinguishes cancellation, interrupted streams, invalid responses and network failures", async () => {

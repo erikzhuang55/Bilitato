@@ -9,6 +9,16 @@ const config = {
 const messages = [{ role: "user", content: "test" }];
 afterEach(() => vi.unstubAllGlobals());
 
+it("keeps the context overflow signal without exposing echoed custom headers", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+    error: { code: "context_length_exceeded", message: "echoed private-value" }
+  }, { status: 400 })));
+  for (const fn of [callAI, callAIStream]) {
+    await expect(fn("custom", customSessionSettings(config), messages, undefined, vi.fn()))
+      .rejects.toThrow(/^API Error 400: context_length_exceeded$/);
+  }
+});
+
 it("keeps the session across chat turns, streams and retries, and rotates on a new session or origin", async () => {
   const fetch = vi.fn(async (_, init) => JSON.parse(init.body).stream
     ? new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', { headers: { "Content-Type": "text/event-stream" } })

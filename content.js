@@ -17,6 +17,8 @@ const {
     toSrtTime
 } = globalThis.BilitatoContentUtils || {};
 const {
+    createDashDownloads,
+    dashKey,
     downloadTextFile,
     hasUsablePlayInfoForBvid,
     normalizeIncomingPlayInfo,
@@ -579,6 +581,12 @@ const subtitleUiCoordinator = {
     lastRouteSwitchNavigationId: ""
 };
 const playInfoWaiters = new Set();
+const dashDownloads = createDashDownloads({
+    root: () => panelShadowRoot,
+    scope: getCurrentSubtitleRouteKey,
+    send: (action, payload) => chrome.runtime.sendMessage({ action, payload }),
+    notify: text => showToast(text, { durationMs: 5000 })
+});
 const subtitleCacheSyncInFlight = new Map();
 const subtitleDocumentId = crypto.randomUUID();
 let subtitleNavigationRoute = "";
@@ -2135,7 +2143,7 @@ async function onInjectMessage(event) {
             && normalizeComparablePartId(event.data.p) === normalizeComparablePartId(getRoutePartId())) {
             disableVideoSubtitleTrack();
             subtitleUiCoordinator.renderedStateSignature = "";
-            renderSubtitleIfNeeded(panelShadowRoot?.getElementById?.("page-CC"), "native_video_subtitle_enabled");
+            renderSubtitleIfNeeded(panelShadowRoot?.getElementById?.("page-CC"), "native_video_subtitle_changed");
         }
         return;
     }
@@ -2219,12 +2227,6 @@ async function onInjectMessage(event) {
                     audio_count: normalizedInfo.audio?.length || 0,
                     ready: appState.isPlayInfoReady
                 });
-                const exportMenu = panelShadowRoot ? panelShadowRoot.getElementById("export-option-menu") : null;
-                if (exportMenu?.dataset?.streamLoading === "video" || exportMenu?.dataset?.streamLoading === "audio") {
-                    renderQualityList(exportMenu, exportMenu.dataset.streamLoading);
-                } else if (exportMenu && exportMenu.querySelector('[data-action="download-video"]')) {
-                    renderExportMainMenu(exportMenu);
-                }
             }
         }
         return;
@@ -2482,6 +2484,7 @@ function renderSummaryStreamOnly() {
 
 function applySummaryStreamDraft(draft, fallbackBvid = "") {
     if (!draft || typeof draft !== "object") return false;
+    if ((draft.summaryFormat || "classic") !== currentSummaryFormat()) return false;
     const draftBvid = normalizeBvidCase(draft.bvid || fallbackBvid || "");
     const currentBvid = normalizeBvidCase(resolveCurrentBvid() || getBvidFromUrl(location.href) || "");
     const text = String(draft.text || "").trim();
@@ -2498,6 +2501,8 @@ function applySummaryStreamDraft(draft, fallbackBvid = "") {
 }
 
 function clearSummaryStreamDraft(message = {}) {
+    if (message.summaryFormat && message.summaryFormat !== currentSummaryFormat()) return false;
+    if (message.taskId && appState.summaryStreamDraft?.taskId && message.taskId !== appState.summaryStreamDraft.taskId) return false;
     const targetBvid = normalizeBvidCase(message?.bvid || "");
     const currentDraftBvid = normalizeBvidCase(appState.summaryStreamDraft?.bvid || "");
     if (targetBvid && currentDraftBvid && targetBvid !== currentDraftBvid) return false;
@@ -2514,12 +2519,29 @@ function handleSummaryDraftStorageChanges(changes = {}) {
         const fallbackBvid = key.slice(SUMMARY_DRAFT_STORAGE_PREFIX.length);
         const value = changes[key]?.newValue;
         if (value) applySummaryStreamDraft(value, fallbackBvid);
-        else clearSummaryStreamDraft({ bvid: fallbackBvid });
+        else clearSummaryStreamDraft(changes[key]?.oldValue || { bvid: fallbackBvid });
     });
     return keys.length === Object.keys(changes || {}).length;
 }
 
+function currentSummaryFormat() {
+    return globalThis.BilitatoContentSettings.summaryFormat(globalThis.BilitatoContentSettings.pagePrompt(appState));
+}
+
 function onStorageChanged(changes, areaName) {
+    if (areaName === "sync" && changes.promptSettings) {
+        const promptSettings = normalizePromptSettingsState(changes.promptSettings.newValue);
+        appState.settings = { ...appState.settings, promptSettings };
+        const format = currentSummaryFormat();
+        if ((appState.cache?.summaryFormat || "classic") !== format) {
+            appState.summaryStreamDraft = null;
+            appState.cache = globalThis.BilitatoPartCache.projectSummaryFormat(appState.cache, format);
+            syncCacheFromBackground(resolveCurrentBvid(), { force: true, skipCloud: true }).finally(renderContent);
+        }
+        if (format !== "custom") globalThis.BilitatoContentSettings.markSummaryFormat(panelShadowRoot?.querySelector(".format-settings"), format);
+        renderContent();
+        return;
+    }
     if (areaName === "local" && changes.summaryGenerationMode) {
         appState.summaryGenerationMode = changes.summaryGenerationMode.newValue || "combined";
         renderContent();
@@ -2545,7 +2567,7 @@ function onStorageChanged(changes, areaName) {
     const tabStateBefore = appState.tabState;
     if (changes.settings?.newValue) {
         const previousDisplayMode = resolvePluginDisplayMode(changes.settings.oldValue || appState.settings || {});
-        appState.settings = changes.settings.newValue;
+        appState.settings = { ...changes.settings.newValue, promptSettings: changes.settings.newValue.promptSettings || appState.settings?.promptSettings };
         appState.cloudCachePrefs = {
             ...normalizeCloudCachePrefs(appState.cloudCachePrefs),
             all: !!changes.settings.newValue.disableCloudCacheRead
@@ -2577,7 +2599,12 @@ function onStorageChanged(changes, areaName) {
     }
     const tabKey = getTabStateKey();
     if (tabKey && changes[tabKey]?.newValue) {
+        const previousFormat = currentSummaryFormat();
         mergeIncomingTabState(changes[tabKey].newValue);
+        if (previousFormat !== currentSummaryFormat()) {
+            appState.summaryStreamDraft = null;
+            appState.cache = globalThis.BilitatoPartCache.projectSummaryFormat(appState.cache, currentSummaryFormat());
+        }
         syncStepProgressByTaskState(appState.tabState);
     }
     const afterBvid = normalizeBvidCase(appState.tabState?.activeBvid);
@@ -2761,29 +2788,26 @@ function syncPlayerWideMode() {
     return nextWide;
 }
 
-function openSidePanelForWideMode({ automatic = false } = {}) {
+async function openSidePanelForWideMode({ automatic = false, fromHeader = false } = {}) {
     if (wideSidePanelOpenPending) return;
     wideSidePanelOpenPending = true;
-    chrome.runtime.sendMessage({ action: "OPEN_SIDE_PANEL", reason: automatic ? "wide_mode_toggle" : "wide_mode_button" })
-        .then((result) => {
-            if (!result?.ok) {
-                if (!automatic) showToast("无法打开侧边栏，请点击浏览器工具栏中的 Bilitato 图标");
-                return;
-            }
-            if (result.requiresToolbarAction) {
-                if (!automatic) showToast("请点击 Firefox 工具栏中的 Bilitato 图标打开侧边栏");
-                return;
-            }
+    const reason = fromHeader ? "embedded_button" : (automatic ? "wide_mode_toggle" : "wide_mode_button");
+    try {
+        const result = await chrome.runtime.sendMessage({ action: "OPEN_SIDE_PANEL", reason });
+        if (!result?.ok || result.requiresToolbarAction) {
+            showToast("请点击浏览器工具栏中的 Bilitato 图标打开侧边栏");
+            return;
+        }
+        if (!fromHeader) {
             widePanelAutoOpened = automatic;
             setEmbeddedPanelVisible(false);
             logUI.info("wide_mode_side_panel_opened", { task: "ui" });
-        })
-        .catch(() => {
-            if (!automatic) showToast("无法打开侧边栏，请点击浏览器工具栏中的 Bilitato 图标");
-        })
-        .finally(() => {
-            wideSidePanelOpenPending = false;
-        });
+        }
+    } catch {
+        showToast("请点击浏览器工具栏中的 Bilitato 图标打开侧边栏");
+    } finally {
+        wideSidePanelOpenPending = false;
+    }
 }
 
 function syncWideSidePanelButton() {
@@ -2807,7 +2831,8 @@ function syncWideSidePanelButton() {
 
 function onPlayerWideToggleClick(event) {
     if (isPlayerFullscreen() || !isWideScreenToggleClick(event)) return;
-    if (appState.settings && appState.settings.autoOpenSidePanelInWideMode !== false
+    if (event.isTrusted && navigator.userActivation?.isActive !== false
+        && appState.settings && appState.settings.autoOpenSidePanelInWideMode !== false
         && document.getElementById("__bili_ai_plugin_root__")?.style.display !== "none"
         && !appState.isCollapsed && !isPlayerWideMode()) {
         openSidePanelForWideMode({ automatic: true });
@@ -2917,10 +2942,9 @@ async function waitPanelMount() {
                     ${renderVersionUpdateBadge()}
                 </div>
                 <div class="plugin-top-actions">
-                    <div class="logo-remaining-container" data-button-tooltip="Checking...">
-                        <img src="${usageIconSrc}" class="logo-info-icon" />
-                        <div class="logo-remaining-tooltip" id="logo-remaining">Checking...</div>
-                    </div>
+                    <button type="button" class="logo-remaining-container" data-usage-trigger data-button-tooltip="用量统计" aria-label="用量统计">
+                        <img src="${usageIconSrc}" class="logo-info-icon" alt="" />
+                    </button>
                     <button type="button" class="collapsed-summary-btn" data-action="run-summary"><span class="collapsed-summary-label">生成总结</span></button>
                     <button type="button" class="native-side-panel-btn" id="native-side-panel-btn" data-button-tooltip="打开浏览器侧边栏" aria-label="打开浏览器侧边栏">
                         <img class="sidebar-icon-default" src="${sidebarDefaultIconSrc}" alt="">
@@ -2963,11 +2987,9 @@ async function waitPanelMount() {
                 setPanelCollapsed(shouldCollapse, { showHint: shouldCollapse });
             };
         }
-        panel.querySelector("#native-side-panel-btn")?.addEventListener("click", async (event) => {
+        panel.querySelector("#native-side-panel-btn")?.addEventListener("click", (event) => {
             event.stopPropagation();
-            const result = await chrome.runtime.sendMessage({ action: "OPEN_SIDE_PANEL" });
-            if (!result?.ok) showToast(result?.error || "无法打开浏览器侧边栏");
-            else if (result.requiresToolbarAction) showToast("请点击 Firefox 工具栏中的 Bilitato 图标打开侧边栏");
+            openSidePanelForWideMode({ fromHeader: true });
         });
 
         // Ensure progress bar is hidden initially
@@ -3855,9 +3877,29 @@ function bindPanelDelegatedEvents() {
             reportActiveFeatureViewed("navigation");
             return;
         }
+        if (action === "summary-format") {
+            const nav = getSubtitleNavigationId();
+            try {
+                const result = await globalThis.BilitatoContentSettings.chooseSummaryFormat(appState, "embedded", actionNode,
+                    { ...currentMapIdentity(), partCount: getCurrentRoutePartCount() }, () => saveSettingsFromPanel(true));
+                if (!result || nav !== getSubtitleNavigationId()) return;
+                mergeIncomingTabState(result.tabState);
+                appState.summaryStreamDraft = null;
+                if (isCacheForCurrentRouteVideo(result.cache, resolveCurrentBvid())) {
+                    appState.cache = preserveCurrentPartSubtitle(result.cache, resolveCurrentBvid());
+                }
+                renderContent();
+                if (!result.cache?.summary) showToast("已切换，点击生成时才会调用 AI");
+            } catch (error) { showToast(error.message); }
+            return;
+        }
         if (action === "run-summary") {
+            if (appState.switchingFormat) return;
+            globalThis.BilitatoContentSettings.trackSummaryAction(appState, "embedded", "summary_generate_clicked", {
+                regenerate: !!appState.cache?.summary
+            });
             const mode = actionNode.dataset.summaryMode || appState.summaryGenerationMode;
-            const tasks = mode === "summary" ? ["summary"] : ["summary", "segments"];
+            const tasks = mode === "summary" || appState.cache?.summary || appState.cache?.segments?.length ? ["summary"] : ["summary", "segments"];
             if (actionNode.dataset.summaryMode && mode !== appState.summaryGenerationMode) {
                 appState.summaryGenerationMode = mode;
                 chrome.storage.local.set({ summaryGenerationMode: mode });
@@ -3865,7 +3907,7 @@ function bindPanelDelegatedEvents() {
             const options = actionNode.closest(".summary-generation-options");
             if (options) options.open = false;
             logUI.info("ui_generate_summary", { tab_id: appState.tabId || null });
-            if (mode !== "summary") logUI.info("ui_generate_segments", { tab_id: appState.tabId || null });
+            if (tasks.includes("segments")) logUI.info("ui_generate_segments", { tab_id: appState.tabId || null });
             reportRetryClickIfNeeded(tasks, action);
             runTasks(tasks);
             return;
@@ -4143,6 +4185,7 @@ function bindPanelDelegatedEvents() {
                 const detailSelect = settingsPanel?.querySelector("#settings-prompt-detail");
                 if (toneSelect) toneSelect.value = "1";
                 if (detailSelect) detailSelect.value = "1";
+                globalThis.BilitatoContentSettings.markSummaryFormat(settingsPanel?.querySelector(".format-settings"), "classic");
             }
             syncPromptSettingsDraft(settingsPanel);
             saveSettingsFromPanel(true);
@@ -4455,6 +4498,8 @@ function renderNav() {
             container.appendChild(node);
         }
     });
+    dashDownloads.paint();
+    dashDownloads.restore();
 }
 
 function renderContent() {
@@ -4854,16 +4899,17 @@ function currentMapIdentity() {
     return { bvid: video.rawBvid, tid: Number(video.tid), cid: video.cid || getVerifiedSubtitleCidForCurrentRoute(video.rawBvid) };
 }
 
-function assertMapVideo(identity) {
+function assertPlayerIdentity(identity) {
     const current = currentMapIdentity();
-    if (!current.bvid || current.bvid.toLowerCase() !== String(identity.bvid).toLowerCase()
+    if ((identity.navigationId && identity.navigationId !== getSubtitleNavigationId())
+        || !current.bvid || current.bvid.toLowerCase() !== String(identity.bvid).toLowerCase()
         || current.tid !== Number(identity.tid) || (Number(identity.cid) && Number(identity.cid) !== current.cid)) {
         throw new Error("视频或分 P 已切换，请回到原视频后重试");
     }
 }
 
 async function seekMapReference(identity, ref) {
-    assertMapVideo(identity);
+    assertPlayerIdentity(identity);
     if (Number.isFinite(ref.time)) {
         if (!document.querySelector("video")) throw new Error("播放器尚未就绪，请稍后重试");
         return jumpTo(ref.time);
@@ -4890,7 +4936,7 @@ function mapOptions(identity, root) {
 }
 
 function openMapOverlay(identity) {
-    assertMapVideo(identity);
+    assertPlayerIdentity(identity);
     if (!mapOverlayRoot?.host.isConnected) {
         const host = document.createElement("div");
         host.id = "__bilitato_map_overlay__";
@@ -4902,12 +4948,16 @@ function openMapOverlay(identity) {
 }
 
 function renderSummary(panel) {
-    renderSummaryBody(panel);
+    globalThis.BilitatoContentSettings.preserveSummaryMenu(panel, () => renderSummaryBody(panel));
     const identity = currentMapIdentity();
     if (!identity.bvid) return;
     if (isCacheForCurrentRouteVideo(appState.cache, identity.bvid)) {
+        globalThis.BilitatoContentSettings.bindSummaryFeedback(panel, appState, "embedded", getCurrentVideoTaskStatus("summary"));
         globalThis.BilitatoSummaryCitations.bind(panel.querySelector(".summary-result-text"), appState.cache,
-            ref => seekMapReference(identity, ref), showToast);
+            ref => {
+                globalThis.BilitatoContentSettings.trackSummaryAction(appState, "embedded", "summary_citation_clicked");
+                return seekMapReference(identity, ref);
+            }, showToast);
     }
     let host = panel.querySelector("[data-map-host]");
     if (!host) {
@@ -4931,7 +4981,8 @@ function renderSummaryBody(panel) {
         return;
     }
     const debugErrorView = appState.panelErrors?.summary;
-    if (debugErrorView && renderErrorPanel) {
+    const segmentError = debugErrorView?.task === "segments" && appState.cache?.summary ? debugErrorView : null;
+    if (debugErrorView && !segmentError && renderErrorPanel) {
         panel.classList.remove("summary-no-apikey");
         panel.classList.remove("is-segments-expanded");
         panel.dataset.lastSignature = "";
@@ -4977,11 +5028,13 @@ function renderSummaryBody(panel) {
     const summaryTaskErrorView = (summaryStatus === "error" || summaryStatus === "timeout")
         ? getCurrentVideoTaskErrorView("summary")
         : null;
-    const segmentsTaskErrorView = (segmentsStatus === "error" || segmentsStatus === "timeout")
+    const segmentsTaskErrorView = segmentError || ((segmentsStatus === "error" || segmentsStatus === "timeout")
         ? getCurrentVideoTaskErrorView("segments")
-        : null;
+        : null);
     const isLoading = summaryStatus === "processing" || segmentsStatus === "processing";
     const hasContent = !!String(summary || "").trim() || segments.length > 0;
+    const pagePrompt = globalThis.BilitatoContentSettings.pagePrompt(appState);
+    const formats = globalThis.BilitatoContentSettings.renderSummaryFormats(pagePrompt, false, isLoading);
     const subtitleState = getCurrentSubtitleDependencyState();
     const apiKey = String(appState.settings?.apiKey || "").trim();
     if (!apiKey && !hasContent) {
@@ -5008,6 +5061,7 @@ function renderSummaryBody(panel) {
         summary,
         segmentsLength: segments.length,
         generationMode: appState.summaryGenerationMode,
+        summaryFormat: currentSummaryFormat(),
         summaryStatus,
         segmentsStatus,
         summaryErrorCode: summaryTaskErrorView?.code || "",
@@ -5015,6 +5069,9 @@ function renderSummaryBody(panel) {
         segmentsErrorCode: segmentsTaskErrorView?.code || "",
         segmentsErrorMessage: segmentsTaskErrorView?.rawMessage || "",
         cacheBvid: normalizeBvidCase(appState.cache?.bvid || ""),
+        cacheCid: appState.cache?.cid,
+        cacheTid: appState.cache?.tid,
+        subtitleLanguage: appState.cache?.subtitleLanguage,
         rawSubtitleLength: Array.isArray(appState.cache?.rawSubtitle) ? appState.cache.rawSubtitle.length : 0,
         processedSubtitleLength: Array.isArray(appState.cache?.processedSubtitle) ? appState.cache.processedSubtitle.length : 0,
         cloudReadStatus: String(appState.cloudReadState?.status || ""),
@@ -5082,7 +5139,7 @@ function renderSummaryBody(panel) {
             <div class="page-body subtitle-empty-container">
                 <div class="action-container">
                     <p class="action-tip">去除噪音，抓住重点。</p>
-                    ${globalThis.BilitatoContentSettings.renderSummaryGenerationControl(appState.summaryGenerationMode)}
+                    ${globalThis.BilitatoContentSettings.renderSummaryGenerationControl(appState.summaryGenerationMode, { prompt: pagePrompt })}
                 </div>
             </div>
         `;
@@ -5100,7 +5157,7 @@ function renderSummaryBody(panel) {
             ? summarySkeleton
             : (summaryTaskErrorView && renderErrorPanel
                 ? renderErrorPanel(summaryTaskErrorView, "run-summary")
-                : `<div class="empty-text">尚未生成总结</div>`));
+                : `<div class="action-container"><button type="button" class="action-btn" data-action="run-summary">生成总结</button></div>`));
     
     const copyIconSrc = chrome.runtime.getURL(`${UI_ICON_BASE_DIR}/default/copy2.png`);
     const refreshIconSrc = chrome.runtime.getURL(`${UI_ICON_BASE_DIR}/default/refresh.png`);
@@ -5146,18 +5203,14 @@ function renderSummaryBody(panel) {
                 </button>`;
             }).join("")}
               </div>`
-        : (shouldHoldSegmentsLoading
-        ? segmentsSkeleton
-        : (segmentsTaskErrorView && renderErrorPanel
-            ? renderErrorPanel(segmentsTaskErrorView, "run-segments")
-            : `<div class="empty-text">尚未生成分段</div>`));
+        : shouldHoldSegmentsLoading ? segmentsSkeleton : segmentsTaskErrorView ? "" : `<div class="empty-text">尚未生成分段</div>`;
 
     panel.innerHTML = `
         <div class="page-header">
-            <h3>总结 <div class="header-tags">${cacheTag}</div></h3>
+            <h3>${formats || "总结"} <div class="header-tags">${cacheTag}</div></h3>
             <div class="summary-header-actions" style="display:flex;gap:6px;">
                 ${copyBtn}
-                ${actionButton}
+                ${summary ? actionButton : ""}
             </div>
         </div>
         <div class="page-body">
@@ -5168,9 +5221,11 @@ function renderSummaryBody(panel) {
             <div class="summary-card-segments">
                 <div class="segments-section-header">
                     <span class="segments-section-title">视频分段</span>
+                    <button class="segments-toggle-btn" data-action="run-segments" ${isLoading ? "disabled" : ""}>${segments.length ? "重新生成分段" : "生成分段"}</button>
                     ${toggleBtn}
                 </div>
                 <div class="segments-body">
+                    ${segmentsTaskErrorView && renderErrorPanel ? renderErrorPanel(segmentsTaskErrorView, "run-segments") : ""}
                     ${segmentListHtml}
                 </div>
             </div>
@@ -5418,9 +5473,9 @@ function renderCC(panel) {
     const progress = running ? Math.max(stateProgress, localProgress, sessionProgress) : 0;
 
     const isAsrSubtitle = subtitleSource === "groq" || subtitleSource === "whisper" || subtitleSource === "siliconflow" || subtitleSource === "funasr" || subtitleSource === "mimo" || subtitleSource === "custom_asr";
-    const isNoTimestampSubtitle = subtitleSource === "siliconflow" || subtitleSource === "funasr" || subtitleSource === "mimo" || subtitleSource === "custom_asr";
+    const isNoTimestampSubtitle = isNoTimestampSubtitleCache({ subtitleSource, rawSubtitle: rows });
     const shouldShowRegenerate = rows.length > 0 && isAsrSubtitle && !running;
-    const playbackCues = (subtitleSource === "groq" || subtitleSource === "whisper" || subtitleSource === "custom_asr")
+    const playbackCues = !isNoTimestampSubtitle && (subtitleSource === "groq" || subtitleSource === "whisper")
         ? buildPlaybackSubtitleCues(rows)
         : [];
     const canShowVideoSubtitle = playbackCues.length > 0 && !running;
@@ -5453,7 +5508,7 @@ function renderCC(panel) {
         : "";
     const regenBtnHtml = shouldShowRegenerate ? `<button class="panel-icon-btn" data-action="cc-regenerate-transcribe" data-button-tooltip="重新转录" aria-label="重新转录"><img src="${refreshIconSrc}" style="width:16px;height:16px;object-fit:contain;transform:scale(0.9);"></button>` : "";
     const videoSubtitleBtnHtml = canShowVideoSubtitle || appState.videoSubtitleEnabled
-        ? `<button type="button" class="cc-video-subtitle-btn${appState.videoSubtitleEnabled ? " is-active" : ""}" data-action="cc-toggle-video-subtitle" aria-pressed="${appState.videoSubtitleEnabled ? "true" : "false"}">${appState.videoSubtitleEnabled ? "关闭视频内字幕" : "显示视频内字幕"}</button>`
+        ? `<button type="button" class="cc-video-subtitle-btn${appState.videoSubtitleEnabled ? " is-active" : ""}" data-action="cc-toggle-video-subtitle" aria-pressed="${appState.videoSubtitleEnabled ? "true" : "false"}">${appState.videoSubtitleEnabled ? "关闭 Bilitato 字幕" : "显示 Bilitato 字幕"}</button>`
         : "";
     const searchBoxHtml = `<div class="cc-search-container"><input type="text" id="cc-search-input" class="cc-search-input" placeholder="搜索字幕..." /><button type="button" class="cc-search-clear" data-button-tooltip="清空搜索" aria-label="清空搜索">×</button></div>`;
     const progressBarHtml = '';
@@ -6124,13 +6179,7 @@ function renderReal(panel) {
     panel.querySelectorAll(".claim-time-btn").forEach(btn => {
         btn.addEventListener("click", (e) => {
             const time = Number(e.target.dataset.time);
-            if (!isNaN(time)) {
-                const player = document.querySelector("video");
-                if (player) {
-                    player.currentTime = time;
-                    player.play().catch(() => {});
-                }
-            }
+            if (!isNaN(time)) jumpTo(time);
         });
     });
 
@@ -6360,6 +6409,7 @@ function renderSettings(panel) {
     const signature = settingsSignature(settings, feedbackState);
     if (panel.dataset.lastSignature === "settings" && settingsSignatures.get(panel) === signature && panel.innerHTML.trim()) return;
     const prevScrollBody = panel.querySelector(".settings-scroll-body");
+    const providerMenuOpen = !!panel.querySelector("#settings-provider-select.open");
     const prevScrollTop = Number(prevScrollBody?.scrollTop || 0);
     const activeElement = panelShadowRoot.activeElement;
     if (panel.contains(activeElement) && activeElement.matches('textarea[id^="settings-prompt-"], #settings-base-url, input[id^="settings-custom-asr-"], [data-custom-header-name], [data-custom-header-value]')) return;
@@ -6515,7 +6565,7 @@ function renderSettings(panel) {
                 </div>
                 <label>Provider</label>
                 <div class="settings-provider-row settings-main-provider-row">
-                    <div class="custom-select-container" id="settings-provider-select">
+                    <div class="custom-select-container${providerMenuOpen ? " open" : ""}" id="settings-provider-select">
                         <div class="custom-select-trigger">
                             <span class="current-value">${escapeHtml(currentProviderName)}</span>
                             ${arrowIcon}
@@ -6666,6 +6716,7 @@ function renderSettings(panel) {
                     { value: "custom", label: "专业模式" }
                 ], promptMode)}
                 <div id="settings-prompt-guided-wrap" class="${guidedVisible}">
+                    ${globalThis.BilitatoContentSettings.renderSummaryFormats(promptSettings, true)}
                     <label>语言风格</label>
                     <div class="slider-group">
                         <div class="slider-labels">
@@ -6881,6 +6932,7 @@ function renderSettings(panel) {
     };
     const debouncedSave = debounce(triggerAutoSave, 500);
     globalThis.BilitatoMapClient.bindSetting(panel);
+    globalThis.BilitatoContentSettings.bindSummaryPreviews(panel);
     globalThis.BilitatoContentSettings.bindCustomProviderEditor(
         panel.querySelector("#settings-custom-advanced"), panel.querySelector("#settings-base-url"),
         customDraft, normalizeCustomBaseUrlInput, debouncedSave
@@ -8113,6 +8165,9 @@ async function runTasks(tasks, options = {}) {
         const targetPage = tasks.includes("rumors") ? "real" : "summary";
         if (entry === "sidepanel") throw error;
         const view = setPanelError(targetPage, error, error.message || "任务失败");
+        if (view && tasks.includes("segments") && (!tasks.includes("summary") || getCurrentVideoTaskStatus("summary") === "done")) {
+            view.task = "segments";
+        }
         if (view?.presentation === "toast") showToast(view.message);
         else renderContent();
     } finally {
@@ -8203,33 +8258,7 @@ function renderAssistantBubble(text, metrics) {
 }
 
 function renderTopRemaining() {
-    const holder = panelShadowRoot ? panelShadowRoot.getElementById("logo-remaining") : null;
-    const trigger = holder?.closest?.(".logo-remaining-container") || null;
-    const setMetricText = (text) => {
-        if (holder) {
-            holder.textContent = text;
-            holder.title = text;
-        }
-        if (trigger) trigger.dataset.buttonTooltip = text;
-    };
-    if (!holder) return;
-    if (shouldHideRuntimeMetrics()) {
-        setMetricText("任务运行中...");
-        return;
-    }
-    const metrics = Array.isArray(appState.cache?.metrics) ? appState.cache.metrics : [];
-    const latest = metrics[metrics.length - 1];
-    if (!latest) {
-        setMetricText("暂无调用指标");
-        return;
-    }
-    const total = Number(latest.tokens || 0);
-    const input = Number(latest.inputTokens || 0);
-    const output = Number(latest.outputTokens || 0);
-    const tokenStr = input || output ? `${total} (In ${input} / Out ${output})` : `${total}`;
-    const latency = Number.isFinite(Number(latest.latencyMs)) ? `${(Number(latest.latencyMs) / 1000).toFixed(3)}s` : "-";
-    const metricLine = [`用时: ${latency}`, `Tokens: ${tokenStr}`].join(" · ");
-    setMetricText(metricLine);
+    if (panelShadowRoot) globalThis.BilitatoUsagePanel.bind(panelShadowRoot, hideButtonTooltip);
 }
 
 function formatMetricQuotaValue(remaining, limit) {
@@ -8589,13 +8618,14 @@ async function handleSmartCopy(buttonNode) {
 }
 
 async function handleCopySummaryText(buttonNode) {
-    const text = String(appState.cache?.summary || "").trim();
+    const text = globalThis.BilitatoSummaryCitations.copyText(appState.cache);
     if (!text) {
         showToast("暂无总结可复制");
         return;
     }
     try {
         await navigator.clipboard.writeText(text);
+        globalThis.BilitatoContentSettings.trackSummaryAction(appState, "embedded", "summary_copied");
         showToast("复制成功");
     } catch (_) {
         showToast("复制失败");
@@ -8841,6 +8871,10 @@ async function handleCopySubtitleWithTimestamp() {
     const rows = getSubtitleRowsForExport();
     if (!rows.length) {
         showToast("暂无 RAW 字幕");
+        return;
+    }
+    if (isNoTimestampSubtitleCache(appState.cache) || rows.some(row => row.noTimestamp)) {
+        showToast("当前字幕没有时间轴，请选择复制纯文本");
         return;
     }
     const text = buildTimestampedSubtitleText({ rows });
@@ -9345,6 +9379,7 @@ function getPromptSettingsDraftFromPanel(panel) {
         mode: promptMode,
         guided: {
             tone: promptTone,
+            format: panel?.querySelector('.format-settings [aria-pressed="true"]')?.dataset.format || fallback.guided.format,
             detail: promptDetail
         },
         custom: {
@@ -9548,6 +9583,7 @@ async function saveSettingsFromPanel(isAutoSave = false, options = {}) {
             mode: promptSettingsDraft.mode,
             guided: {
                 tone: promptSettingsDraft.guided.tone,
+                format: promptSettingsDraft.guided.format,
                 detail: promptSettingsDraft.guided.detail
             },
             custom: {
@@ -9890,7 +9926,17 @@ function clearVideoSubtitleCues(forgetTrack = false) {
     appState.videoSubtitleSignature = "";
 }
 
+function notifyPluginSubtitleVisibility(enabled) {
+    window.postMessage({
+        type: "BILI_USE_PLUGIN_SUBTITLE_OVERLAY",
+        bvid: getBvidFromUrl(location.href),
+        p: getRoutePartId() || 1,
+        enabled
+    }, "*");
+}
+
 function disableVideoSubtitleTrack() {
+    if (appState.videoSubtitleEnabled) notifyPluginSubtitleVisibility(false);
     appState.videoSubtitleEnabled = false;
     clearVideoSubtitleCues();
 }
@@ -9904,7 +9950,7 @@ function syncVideoSubtitleTrack(cues) {
     const video = getCurrentVideoElement();
     const Cue = window.VTTCue || window.TextTrackCue;
     if (!video || typeof video.addTextTrack !== "function" || typeof Cue !== "function" || !rows.length) {
-        clearVideoSubtitleCues();
+        disableVideoSubtitleTrack();
         return false;
     }
     const signature = rows.map((cue) => `${cue.start}:${cue.end}:${cue.text}`).join("|");
@@ -9939,21 +9985,17 @@ function toggleVideoSubtitleTrack() {
     }
     const source = String(appState.cache?.subtitleSource || appState.tabState?.subtitleSource || "").toLowerCase();
     const rows = getCurrentSubtitleStateRows();
-    const cues = (source === "groq" || source === "whisper" || source === "custom_asr") ? buildPlaybackSubtitleCues(rows) : [];
+    const cues = (source === "groq" || source === "whisper") && !isNoTimestampSubtitleCache(appState.cache)
+        ? buildPlaybackSubtitleCues(rows) : [];
     if (!cues.length) {
         disableVideoSubtitleTrack();
         showToast("当前转录缺少可用时间戳，暂不能显示到视频中");
     } else {
         appState.videoSubtitleEnabled = true;
         if (!syncVideoSubtitleTrack(cues)) {
-            appState.videoSubtitleEnabled = false;
             showToast("未找到可用的视频播放器");
         } else {
-            window.postMessage({
-                type: "BILI_USE_PLUGIN_SUBTITLE_OVERLAY",
-                bvid: getBvidFromUrl(location.href),
-                p: getRoutePartId() || 1
-            }, "*");
+            notifyPluginSubtitleVisibility(true);
         }
     }
     subtitleUiCoordinator.renderedStateSignature = "";
@@ -9991,11 +10033,19 @@ function resolveVideoDurationMeta() {
     };
 }
 
-function jumpTo(sec) {
+async function jumpTo(sec) {
     const video = document.querySelector("video");
     if (!video) return;
     video.currentTime = Math.max(0, Number(sec) || 0);
-    video.play().catch(() => {});
+    try {
+        await video.play();
+    } catch (error) {
+        if (error?.name === "NotAllowedError") {
+            showToast("已跳转到指定时间，请点击播放器的播放按钮继续观看");
+        } else if (error?.name !== "AbortError") {
+            reportContentError?.(error, { task: "seek_playback", source: "content_playback" });
+        }
+    }
 }
 
 function getSegmentsForFloatWindow() {
@@ -11299,6 +11349,7 @@ function isTabStateForCurrentVideo() {
 }
 
 function getCurrentVideoTaskStatus(task) {
+    if (task === "summary" && appState.tabState?.summaryTaskFormat && appState.tabState.summaryTaskFormat !== currentSummaryFormat() && !hasLocalPendingTask(task)) return "idle";
     if (hasLocalPendingTask(task)) return "processing";
     if (!isTabStateForCurrentVideo()) return "idle";
     return appState.tabState?.taskStatus?.[task] || "idle";
@@ -11461,6 +11512,10 @@ function isCacheForCurrentRouteVideo(cache, targetBvid = "") {
 }
 
 function selectCacheDirectoryPart(cache, targetBvid = "", targetCid = 0) {
+    return globalThis.BilitatoPartCache.projectSummaryFormat(selectRawCachePart(cache, targetBvid, targetCid), currentSummaryFormat());
+}
+
+function selectRawCachePart(cache, targetBvid, targetCid) {
     if (!cache || typeof cache !== "object") return null;
     const bvid = normalizeBvidCase(cache.bvid || targetBvid || "");
     const cid = Number(targetCid || 0);
@@ -11984,6 +12039,10 @@ function handleExportSrt(buttonNode) {
     const rows = getSubtitleRowsForExport();
     if (!rows.length) {
         showToast("暂无 RAW 字幕");
+        return;
+    }
+    if (isNoTimestampSubtitleCache(appState.cache) || rows.some(row => row.noTimestamp)) {
+        showToast("当前字幕没有时间轴，无法导出 SRT，请复制纯文本");
         return;
     }
     const srt = buildSrtContent({ rows });
@@ -12721,6 +12780,7 @@ function onSidePanelMessage(message, sender, sendResponse) {
             return {};
         }
         if (command === "seek") {
+            assertPlayerIdentity(message);
             jumpTo(Number(message?.time || 0));
             return {};
         }
@@ -12752,6 +12812,12 @@ function onSidePanelMessage(message, sender, sendResponse) {
             await handleRegenerateGroqSubtitle("sidepanel");
             return {};
         }
+        if (command === "set-video-subtitle") {
+            assertPlayerIdentity(message);
+            if (appState.videoSubtitleEnabled !== message.enabled) toggleVideoSubtitleTrack();
+            if (message.enabled && !appState.videoSubtitleEnabled) throw new Error("请确认播放器已就绪且字幕有可用时间轴");
+            return {};
+        }
         if (command === "get-subtitle-options") {
             if (!hasAsrSubtitleTrack()) await refreshSubtitleOptionsForCurrentVideo().catch(() => {});
             const { options, activeId } = subtitleMenuState();
@@ -12760,6 +12826,7 @@ function onSidePanelMessage(message, sender, sendResponse) {
             return {
                 options,
                 activeId,
+                videoSubtitleEnabled: appState.videoSubtitleEnabled,
                 translationKey,
                 translatedRows: translationKey && translationKey !== message.translationKey ? session.rows : undefined,
                 translationStatus: session?.status || "",
@@ -12783,34 +12850,23 @@ function onSidePanelMessage(message, sender, sendResponse) {
             throw new Error("请在侧边栏选择音频流");
         }
         if (command === "get-streams") {
-            const bvid = normalizeBvidCase(resolveCurrentBvid() || "");
-            const info = await refreshPlayInfoNow(7000).catch(() => null);
-            if (!hasUsablePlayInfoForBvid(info, bvid)) {
-                throw new Error("暂未拿到可用媒体流，请稍后重试");
+            const routeKey = getSubtitleNavigationId();
+            const info = await refreshPlayInfoNow(7000, { force: true }).catch(() => null);
+            if (!isDownloadInfoCurrent(info, routeKey)) {
+                return { unavailable: true, error: "暂未拿到当前分 P 的媒体流，请重新获取" };
             }
             return {
+                routeKey,
                 title: cleanBilibiliTitle(document.title),
-                video: Array.isArray(info?.video) ? info.video : [],
-                audio: Array.isArray(info?.audio) ? info.audio : []
+                video: (info.video || []).map(group => ({
+                    ...group,
+                    streams: (group.streams || []).map(stream => ({ ...stream, urls: getStreamCandidateUrls(stream) }))
+                })),
+                audio: (info.audio || []).map(stream => ({ ...stream, urls: getStreamCandidateUrls(stream) }))
             };
         }
         if (command === "prepare-download") {
-            const kind = String(message?.kind || "");
-            const groupIndex = Number(message?.groupIndex || 0);
-            const streamIndex = Number(message?.streamIndex || 0);
-            const info = await refreshPlayInfoNow(7000, { force: true }).catch(() => null);
-            const stream = kind === "video"
-                ? info?.video?.[groupIndex]?.streams?.[streamIndex]
-                : info?.audio?.[streamIndex];
-            if (!stream) throw new Error("媒体流已变化，请重新打开下载菜单");
-            const url = await pickVerifiedDownloadUrl(stream);
-            if (!url) throw new Error("下载链接不可用，请刷新后重试");
-            const title = sanitizeDownloadFileName(cleanBilibiliTitle(document.title));
-            const desc = String(kind === "video" ? info?.video?.[groupIndex]?.desc || "" : stream?.desc || "").trim();
-            return {
-                url,
-                filename: `${title}${desc ? `_${desc}` : ""}.${kind === "video" ? "mp4" : "m4a"}`
-            };
+            return prepareDashDownload(message);
         }
         if (command === "refresh-cache") {
             await syncCacheFromBackground(resolveCurrentBvid(), {
@@ -12863,6 +12919,10 @@ function onSidePanelMessage(message, sender, sendResponse) {
 
 function onBackgroundMessage(message) {
     const action = String(message?.action || "");
+    if (action === "DOWNLOAD_TASK_UPDATE") {
+        dashDownloads.update(message.task);
+        return false;
+    }
     if (action === "DOWNLOAD_INTERRUPTED") {
         if (message.routeKey === getSubtitleNavigationId()) showToast(message.text, { durationMs: 6000 });
         return false;
@@ -12885,6 +12945,8 @@ function onBackgroundMessage(message) {
         return false;
     }
     if (action === "SHOW_TOAST") {
+        if (message.bvid && normalizeBvidCase(message.bvid) !== normalizeBvidCase(getBvidFromUrl(location.href))) return false;
+        if (message.cid && Number(message.cid) !== Number(getCurrentRouteCid())) return false;
         const text = String(message?.text || message?.message || "").trim();
         if (text) showToast(text, { durationMs: Number(message?.durationMs || 0) });
         return false;
@@ -13100,7 +13162,7 @@ function onBackgroundMessage(message) {
             || !!String(appState.cache?.summary || "").trim()
             || (Array.isArray(appState.cache?.segments) && appState.cache.segments.length > 0));
     appState.cache = acceptedCache
-        ? preserveCurrentPartSubtitle(acceptedCache, payloadBvid || routeBvid)
+        ? preserveCurrentPartSubtitle(globalThis.BilitatoPartCache.projectSummaryFormat(acceptedCache, currentSummaryFormat()), payloadBvid || routeBvid)
         : (keepCurrentCache ? appState.cache : null);
     if (appState.cache) {
         applyCacheSubtitleState(appState.cache, payloadBvid || routeBvid);
@@ -13236,10 +13298,10 @@ function toggleExportMenu(buttonNode) {
     }
 }
 
-function renderExportLoadingState(menuContainer, type) {
-    if (!menuContainer) return;
+async function loadDownloadMenu(menuContainer, type, request, retry) {
+    const route = getSubtitleNavigationId();
     const title = type === "audio" ? "正在获取音频流..." : "正在获取视频流...";
-    menuContainer.dataset.streamLoading = type === "audio" ? "audio" : "video";
+    menuContainer.dataset.streamLoading = "";
     menuContainer.innerHTML = `
         <div class="quality-list-header" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #eee;margin-bottom:4px;">
             <button class="back-btn" style="border:none;background:none;cursor:pointer;font-size:16px;padding:0 4px;">←</button>
@@ -13249,11 +13311,37 @@ function renderExportLoadingState(menuContainer, type) {
             正在拉取当前视频的最新播放地址，请稍候...
         </div>
     `;
-    menuContainer.querySelector(".back-btn")?.addEventListener("click", (e) => {
+    const loading = menuContainer.querySelector(".quality-list-body");
+    let timer;
+    menuContainer.querySelector(".back-btn").addEventListener("click", (e) => {
         e.stopPropagation();
-        menuContainer.dataset.streamLoading = "";
-        renderExportMainMenu(menuContainer);
+        renderDownloadPreviousMenu(menuContainer, type);
     });
+    let reason = "获取播放地址超时，请检查网络后重试。";
+    let result;
+    try {
+        result = await Promise.race([
+            request(),
+            new Promise(resolve => { timer = setTimeout(() => resolve(null), 9000); })
+        ]);
+    } catch (error) {
+        reason = error?.message || "获取播放地址失败，请重试。";
+    } finally {
+        clearTimeout(timer);
+    }
+    if (!menuContainer.isConnected || !menuContainer.contains(loading)) return null;
+    if (route !== getSubtitleNavigationId()) reason = "视频或分 P 已切换，请重新获取当前播放地址。";
+    else if (result) return result;
+    menuContainer.querySelector(".quality-list-header span").textContent = "未获取到播放地址";
+    loading.innerHTML = `
+        <div role="status">${escapeHtml(reason)}</div>
+        <button type="button" class="copy-option-btn" data-action="download-retry-streams">重新获取</button>
+    `;
+    loading.querySelector("button").addEventListener("click", event => {
+        event.stopPropagation();
+        retry(menuContainer, type);
+    });
+    return null;
 }
 
 function renderExportMainMenu(menuContainer) {
@@ -13271,6 +13359,7 @@ function renderExportMainMenu(menuContainer) {
         <button type="button" class="copy-option-btn" data-action="export-srt">导出字幕 (SRT)</button>
     `;
     
+    dashDownloads.bindMenu(menuContainer);
     menuContainer.querySelector('[data-action="export-srt"]').addEventListener("click", () => {
         closeExportMenu();
         handleExportSrt();
@@ -13308,14 +13397,14 @@ function renderVideoDownloadModeMenu(menuContainer) {
             <button type="button" class="download-mode-option" data-download-mode="quality">
                 <span class="download-mode-copy">
                     <strong>高清下载</strong>
-                    <small>高清 DASH 视频，可选编码，音频需单独下载</small>
+                    <small>可选画质、编码和音质，自动合并音视频</small>
                 </span>
                 <span class="download-mode-arrow">›</span>
             </button>
             <button type="button" class="download-mode-option" data-download-mode="compat">
                 <span class="download-mode-copy">
                     <strong>兼容下载</strong>
-                    <small>单文件 MP4，兼容性更好，通常最高 720P</small>
+                    <small>直接保存 MP4，清晰度有限，适合快速下载</small>
                 </span>
                 <span class="download-mode-arrow">›</span>
             </button>
@@ -13327,15 +13416,7 @@ function renderVideoDownloadModeMenu(menuContainer) {
     });
     menuContainer.querySelector('[data-download-mode="quality"]')?.addEventListener("click", async (event) => {
         event.stopPropagation();
-        renderExportLoadingState(menuContainer, "video");
-        const info = await refreshPlayInfoNow(7000, { force: true }).catch(() => null);
-        const pageBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
-        if (!hasUsablePlayInfoForBvid(info, pageBvid)) {
-            showToast("暂未拿到可用高清视频流，请稍后重试");
-            renderVideoDownloadModeMenu(menuContainer);
-            return;
-        }
-        renderQualityList(menuContainer, "video");
+        await loadDashQualityList(menuContainer, "video");
     });
     menuContainer.querySelector('[data-download-mode="compat"]')?.addEventListener("click", async (event) => {
         event.stopPropagation();
@@ -13360,15 +13441,61 @@ async function probeUrlInPage(url) {
     }
 }
 
-async function requestStreamDownload(url, filename, routeKey) {
-    if (routeKey !== getSubtitleNavigationId()) return;
-    showToast("正在准备下载，请选择保存位置");
-    const response = await chrome.runtime.sendMessage({
-        action: "DOWNLOAD_STREAM",
-        payload: { url, filename, routeKey }
-    });
-    if (routeKey !== getSubtitleNavigationId()) return;
-    if (!response?.ok) throw new Error(response?.error || "创建下载任务失败");
+const downloadUnavailableText = "下载链接不可用，请重新获取或换一个选项";
+const preparingDownloadText = "正在获取并校验媒体文件，完成后请选择保存位置";
+
+function isDownloadInfoCurrent(info, routeKey) {
+    const route = readVideoIdentity();
+    return routeKey === route.navigationId && !route.switching
+        && hasUsablePlayInfoForBvid(info, route.bvid)
+        && (!route.cid || !info._cid || Number(info._cid) === Number(route.cid))
+        && (!info._p || String(info._p) === String(route.tid));
+}
+
+function findDashStream(info, kind, quality, codecName, audioId) {
+    if (kind === "audio") return info.audio?.find(item => Number(item.id) === Number(audioId));
+    const group = info.video?.find(item => Number(item.quality) === Number(quality));
+    return group?.streams?.find(item => item.codecName === codecName);
+}
+
+async function prepareDashDownload({ kind, quality, codecName, audioId, routeKey }) {
+    if (routeKey !== getSubtitleNavigationId()) return { unavailable: true, error: "视频已切换，请重新打开下载菜单" };
+    const info = await refreshPlayInfoNow(7000, { force: true }).catch(() => null);
+    if (!isDownloadInfoCurrent(info, routeKey)) return { unavailable: true, error: downloadUnavailableText };
+    const group = info.video?.find(item => Number(item.quality) === Number(quality));
+    const stream = findDashStream(info, kind, quality, codecName, audioId);
+    const label = kind === "video" ? [group?.desc, codecName].filter(Boolean).join("_") : stream?.desc;
+    const prepared = await prepareMediaDownload(stream, label, kind, routeKey);
+    if (prepared.unavailable || kind !== "video") return prepared;
+    const tracks = [...(info.audio || [])].sort((a, b) => b.bandwidth - a.bandwidth);
+    const index = tracks.findIndex(track => Number(track.id) === Number(audioId));
+    if (index < 0) return { unavailable: true, error: "所选音轨已失效，请重新获取下载链接。" };
+    const candidates = tracks.slice(index).map(track => {
+        const urls = getStreamCandidateUrls(track);
+        const filename = sanitizeDownloadFileName(cleanBilibiliTitle(document.title) + "_" + track.desc) + ".m4a";
+        return { url: urls[0], urls, filename, id: track.id };
+    }).filter(track => track.url);
+    if (!candidates.length || routeKey !== getSubtitleNavigationId()) {
+        return { unavailable: true, error: "暂无可用音轨，请重新获取下载链接。" };
+    }
+    return { ...prepared, audio: candidates[0], audioFallbacks: candidates.slice(1) };
+}
+
+async function prepareMediaDownload(stream, label, kind, routeKey) {
+    const url = await pickVerifiedDownloadUrl(stream);
+    if (!url || routeKey !== getSubtitleNavigationId()) return { unavailable: true, error: downloadUnavailableText };
+    const urls = [url, ...getStreamCandidateUrls(stream).filter(candidate => candidate !== url)];
+    const title = cleanBilibiliTitle(document.title);
+    const filename = sanitizeDownloadFileName(label ? `${title}_${label}` : title) + (kind === "video" ? ".mp4" : ".m4a");
+    return { url, urls, filename, routeKey };
+}
+
+async function requestStreamDownload(prepared) {
+    if (prepared.routeKey !== getSubtitleNavigationId()) return;
+    showToast(preparingDownloadText);
+    const response = await chrome.runtime.sendMessage({ action: "DOWNLOAD_STREAM", payload: prepared });
+    if (prepared.routeKey !== getSubtitleNavigationId()) return;
+    if (!response?.ok && !response?.unavailable) throw new Error(response?.error || "创建下载任务失败");
     return response;
 }
 
@@ -13393,14 +13520,10 @@ function getDirectDownloadHostPriority(url) {
 }
 
 async function pickVerifiedDownloadUrl(stream) {
-    const candidates = getStreamCandidateUrls(stream);
-    let unknownCandidate = "";
-    for (const url of candidates) {
-        const status = await probeUrlInPage(url);
-        if (status === "ok") return url;
-        if (status === "unknown" && !unknownCandidate) unknownCandidate = url;
+    for (const url of getStreamCandidateUrls(stream)) {
+        if (await probeUrlInPage(url) === "ok") return url;
     }
-    return unknownCandidate;
+    return "";
 }
 
 function buildCompatIdentityPayload(type, qn) {
@@ -13419,33 +13542,18 @@ async function fetchCompatPlayUrl(type, qn = 0) {
         action: "GET_COMPAT_PLAYURL",
         payload: buildCompatIdentityPayload(type, qn)
     });
-    if (!response?.ok) throw new Error(response?.error || "获取兼容下载链接失败");
+    if (!response?.ok || response.unavailable) throw new Error(response?.error || "下载链接不可用，请重新获取");
     return response;
 }
 
 async function renderCompatQualityList(menuContainer, type) {
     if (!menuContainer) return;
-    const downloadRoute = getSubtitleNavigationId();
     if (!chrome.runtime?.id) {
         showToast("下载链接已经失效，请刷新页面后重试");
         return;
     }
-    renderExportLoadingState(menuContainer, type);
-    const pageBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
-    let compat;
-    try {
-        compat = await fetchCompatPlayUrl(type);
-    } catch (error) {
-        logDownload.error("download_compat_playurl_failed", {
-            task: "download",
-            bvid: pageBvid,
-            code: error?.code || "DOWNLOAD_COMPAT_PLAYURL_FAILED",
-            detail: { type, reason: error?.message || "获取兼容下载链接失败" }
-        });
-        notifyMappedError(error, "获取兼容下载链接失败: " + (error.message || ""));
-        renderDownloadPreviousMenu(menuContainer, type);
-        return;
-    }
+    const compat = await loadDownloadMenu(menuContainer, type, () => fetchCompatPlayUrl(type), renderCompatQualityList);
+    if (!compat) return;
     const title = type === "video" ? "选择清晰度" : "选择音频";
     const bodyHtml = type === "video"
         ? (Array.isArray(compat.qualities) ? compat.qualities : []).map((item) => `
@@ -13480,6 +13588,7 @@ async function renderCompatQualityList(menuContainer, type) {
             <span style="font-size:11px;color:#9499a0;">兼容模式</span>
         </div>
         <div class="quality-list-body" style="max-height:300px;overflow-y:auto;padding-top:4px;">
+            ${downloadAvailabilityNotice()}
             ${bodyHtml}
         </div>
     `;
@@ -13488,113 +13597,202 @@ async function renderCompatQualityList(menuContainer, type) {
         renderDownloadPreviousMenu(menuContainer, type);
     });
 
-    menuContainer.querySelectorAll(".compat-video-download-btn").forEach((btn) => {
-        btn.addEventListener("click", async (event) => {
-            event.stopPropagation();
-            const qn = Number(btn.dataset.qn || 0);
-            const originalText = btn.textContent;
-            btn.textContent = "准备中...";
-            btn.disabled = true;
-            try {
-                const startedAt = Date.now();
-                const fresh = await fetchCompatPlayUrl("video", qn);
-                const stream = fresh?.stream || null;
-                if (!stream?.url) throw new Error("未获取到该清晰度的 MP4 下载链接");
-                const urlToDownload = await pickVerifiedDownloadUrl(stream) || stream.url;
-                const safeTitle = sanitizeDownloadFileName(cleanBilibiliTitle(document.title));
-                const filename = `${safeTitle}_${stream.desc || qn}_兼容.mp4`;
-                logDownload.info("download_url_prepare_success", {
-                    task: "download",
-                    bvid: pageBvid,
-                    duration_ms: Date.now() - startedAt,
-                    detail: {
-                        asset_type: "video",
-                        download_mode: "compat_mp4",
-                        quality: stream.desc || "",
-                        quality_id: Number(stream.quality || qn || 0),
-                        has_url: !!urlToDownload,
-                        file_ext: "mp4"
-                    }
-                });
-                await requestStreamDownload(urlToDownload, filename, downloadRoute);
-            } catch (error) {
-                logDownload.error("download_url_prepare_failed", {
-                    task: "download",
-                    bvid: pageBvid,
-                    code: error?.code || "DOWNLOAD_COMPAT_FAILED",
-                    detail: {
-                        asset_type: "video",
-                        download_mode: "compat_mp4",
-                        quality_id: qn,
-                        reason: error.message || "下载失败"
-                    }
-                });
-                notifyMappedError(error, "下载失败: " + (error.message || ""));
-            } finally {
-                btn.textContent = originalText;
-                btn.disabled = false;
-            }
-        });
+    menuContainer.querySelector('[data-action="download-retry-streams"]').addEventListener("click", (event) => {
+        event.stopPropagation();
+        renderCompatQualityList(menuContainer, type);
     });
-
-    menuContainer.querySelectorAll(".compat-audio-download-btn").forEach((btn) => {
-        btn.addEventListener("click", async (event) => {
-            event.stopPropagation();
-            const index = Number(btn.dataset.index || 0);
-            const stream = Array.isArray(compat.streams) ? compat.streams[index] : null;
-            if (!stream?.url) return;
-            const originalText = btn.textContent;
-            btn.textContent = "准备中...";
-            btn.disabled = true;
-            try {
-                const urlToDownload = await pickVerifiedDownloadUrl(stream) || stream.url;
-                const safeTitle = sanitizeDownloadFileName(cleanBilibiliTitle(document.title));
-                const filename = `${safeTitle}_${stream.desc || "音频"}.m4a`;
-                await requestStreamDownload(urlToDownload, filename, downloadRoute);
-            } catch (error) {
-                notifyMappedError(error, "下载失败: " + (error.message || ""));
-            } finally {
-                btn.textContent = originalText;
-                btn.disabled = false;
-            }
-        });
+    bindDownloadOptions(menuContainer, type, async (btn, refresh) => {
+        if (type === "video") {
+            const qn = Number(btn.dataset.qn);
+            const result = !refresh && Number(compat.stream?.quality) === qn ? compat : await fetchCompatPlayUrl("video", qn);
+            const stream = result.stream;
+            return Number(stream?.quality) === qn ? stream : null;
+        }
+        const stream = compat.streams[Number(btn.dataset.index)];
+        if (!refresh) return stream;
+        const fresh = await fetchCompatPlayUrl("audio");
+        return fresh.streams?.find(item => item.id === stream.id && item.desc === stream.desc);
     });
 }
 
-function renderQualityList(menuContainer, type) {
-    if (!menuContainer) return;
-    const downloadRoute = getSubtitleNavigationId();
-    menuContainer.dataset.streamLoading = "";
-    if (!chrome.runtime?.id) {
-        showToast("下载链接已经失效，请刷新页面后重试");
-        return;
+function downloadAvailabilityNotice() {
+    return `
+        <div class="download-unavailable-notice" style="display:none;margin:0 10px 8px;padding:8px 10px;border:1px solid #ffd7e5;background:#fff5f8;color:#8a4158;border-radius:6px;font-size:12px;line-height:1.45;">
+            部分链接不可用，请换一个选项或
+            <button type="button" data-action="download-retry-streams" style="border:none;background:none;color:#b43e65;padding:0;font:inherit;text-decoration:underline;cursor:pointer;">重新获取</button>
+        </div>
+    `;
+}
+
+function bindDownloadOptions(menuContainer, type, getStream, dashInfo) {
+    const routeKey = getSubtitleNavigationId();
+    const buttons = Array.from(menuContainer.querySelectorAll(".codec-btn, .download-stream-btn, .compat-video-download-btn, .compat-audio-download-btn"));
+    const defaults = Array.from(menuContainer.querySelectorAll(".download-default-btn"));
+    const notice = menuContainer.querySelector(".download-unavailable-notice");
+    const isCurrent = (btn) => menuContainer.contains(btn) && menuContainer.isConnected && routeKey === getSubtitleNavigationId();
+    const setStatus = (btn, status) => {
+        btn.dataset.probeStatus = status;
+        btn.disabled = status !== "ok";
+        const suffix = status === "pending" ? "检测中…" : status === "busy" ? "准备中…" : "不可用";
+        btn.textContent = status === "ok" ? btn.dataset.label
+            : btn.classList.contains("codec-btn") ? `${btn.dataset.label} · ${suffix}` : suffix;
+        btn.title = status === "unavailable" ? downloadUnavailableText : btn.dataset.labelTitle;
+        btn.style.cssText = btn.dataset.enabledStyle;
+        if (btn.disabled) {
+            btn.style.cursor = "not-allowed";
+            btn.style.background = "#f5f5f5";
+            btn.style.borderColor = "#ccc";
+            btn.style.color = "#888";
+        }
+    };
+    let audioReady = !dashInfo;
+    let audioChecked = false;
+    function syncDashButton(btn) {
+        const status = btn.dataset.videoAvailable === "true"
+            ? audioReady ? "ok" : audioChecked ? "unavailable" : "pending"
+            : btn.dataset.videoAvailable === "false" ? "unavailable" : "pending";
+        setStatus(btn, status);
+        dashDownloads.bindButton(btn, btn.dataset.dashKey, status === "ok");
+        syncGroup(btn);
+        updateNotice();
     }
-    const pageBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
-    if (!hasUsablePlayInfoForBvid(appState.playInfo, pageBvid)) {
-        appState.isPlayInfoReady = false;
-        showToast("正在获取视频流，请稍候...");
-        refreshPlayInfoNow(7000)
-            .then((info) => {
-                if (!hasUsablePlayInfoForBvid(info, pageBvid)) {
-                    showToast("暂未拿到可用视频流，请稍后重试");
-                    renderDownloadPreviousMenu(menuContainer, type);
-                    return;
+    const syncGroup = (btn) => {
+        if (!btn.classList.contains("codec-btn")) return;
+        const main = defaults[Number(btn.dataset.group)];
+        const codecs = main.closest(".quality-group").querySelectorAll(".codec-btn");
+        if (Array.from(codecs).some(item => item.dataset.probeStatus === "busy")) {
+            setStatus(main, "busy");
+            return;
+        }
+        const first = Array.from(codecs).find(item => dashDownloads.getTask(item.dataset.dashKey)?.jobId)
+            || Array.from(codecs).find(item => item.dataset.probeStatus === "ok");
+        main.dataset.stream = first?.dataset.stream || "-1";
+        const checking = Array.from(codecs).some(item => item.dataset.probeStatus === "pending");
+        setStatus(main, first ? "ok" : checking ? "pending" : "unavailable");
+        if (dashInfo && first) dashDownloads.bindButton(main, first.dataset.dashKey, first.dataset.probeStatus === "ok");
+    };
+    const updateNotice = () => {
+        if (notice) notice.style.display = buttons.some(btn => btn.dataset.probeStatus === "unavailable") ? "block" : "none";
+    };
+    const download = async (event) => {
+        event.stopPropagation();
+        const target = event.currentTarget;
+        if (target.disabled || target.dataset.probeStatus !== "ok") return;
+        const btn = target.classList.contains("download-default-btn")
+            ? menuContainer.querySelector(`.codec-btn[data-group="${target.dataset.group}"][data-stream="${target.dataset.stream}"]`)
+            : target;
+        if (!btn || btn.disabled) return;
+        if (dashInfo) {
+            const group = dashInfo.video[Number(btn.dataset.group)];
+            const stream = group.streams[Number(btn.dataset.stream)];
+            const { audioId } = dashDownloads.selection();
+            await dashDownloads.start(btn.dataset.dashKey, () => prepareDashDownload({
+                kind: "video", quality: group.quality, codecName: stream.codecName, routeKey, audioId
+            }));
+            return;
+        }
+        let status = "ok";
+        setStatus(btn, "busy");
+        syncGroup(btn);
+        try {
+            let result;
+            if (isCurrent(btn)) {
+                const stream = await getStream(btn, true).catch(() => null);
+                if (!isCurrent(btn)) return;
+                const group = btn.closest(".quality-group")?.querySelector(".quality-desc")?.textContent;
+                const label = group ? [group, stream?.codecName].filter(Boolean).join("_")
+                    : type === "video" ? `${stream?.desc || btn.dataset.qn}_兼容` : stream?.desc;
+                const prepared = await prepareMediaDownload(stream, label, type, routeKey);
+                if (!isCurrent(btn)) return;
+                if (!prepared.unavailable) logDownload.info("download_url_prepare_success", {
+                    task: "download", bvid: getBvidFromUrl(location.href) || "",
+                    detail: { asset_type: type, quality: label, codec: stream?.codecName, has_url: true }
+                });
+                result = prepared.unavailable ? prepared : await requestStreamDownload(prepared);
+            }
+            if (result?.unavailable) {
+                status = "unavailable";
+                showToast(result.error || downloadUnavailableText);
+            }
+        } catch (error) {
+            if (isCurrent(btn)) notifyMappedError(error, "下载失败: " + (error.message || ""));
+        } finally {
+            if (menuContainer.contains(btn)) {
+                if (routeKey !== getSubtitleNavigationId()) {
+                    [...buttons, ...defaults].forEach(item => setStatus(item, "unavailable"));
+                    showToast("视频已切换，请重新打开下载菜单");
+                } else {
+                    setStatus(btn, status);
+                    syncGroup(btn);
                 }
-                renderQualityList(menuContainer, type);
-            })
-            .catch(() => {
-                showToast("暂未拿到可用视频流，请稍后重试");
-                renderDownloadPreviousMenu(menuContainer, type);
-            });
-        return;
+                updateNotice();
+            }
+        }
+    };
+    for (const btn of [...buttons, ...defaults]) {
+        btn.dataset.label = btn.textContent.trim();
+        btn.dataset.labelTitle = btn.title;
+        btn.dataset.enabledStyle = btn.style.cssText;
+        setStatus(btn, "pending");
+        btn.addEventListener("click", download);
     }
-    appState.isPlayInfoReady = true;
-    const streams = appState.playInfo[type] || [];
+    if (dashInfo) {
+        for (const btn of buttons) {
+            const group = dashInfo.video[Number(btn.dataset.group)];
+            const stream = group.streams[Number(btn.dataset.stream)];
+            const key = dashKey(getCurrentSubtitleRouteKey(), group.quality, stream.codecName);
+            dashDownloads.resetUnavailable(key);
+            dashDownloads.bindButton(btn, key, false);
+            syncGroup(btn);
+        }
+        dashDownloads.bindOptions(menuContainer.querySelector(".quality-list-body"), dashInfo.audio || [],
+            async track => !!await pickVerifiedDownloadUrl(track), (ready, checked) => {
+                audioReady = ready;
+                audioChecked = checked;
+                for (const btn of buttons) syncDashButton(btn);
+            });
+    }
+    const maxConcurrentProbes = 3;
+    const queue = buttons.slice();
+    const probeNext = async () => {
+        while (queue.length) {
+            const btn = queue.shift();
+            if (!isCurrent(btn)) return;
+            const stream = await getStream(btn, false).catch(() => null);
+            const url = await pickVerifiedDownloadUrl(stream);
+            if (!isCurrent(btn)) return;
+            if (dashInfo) {
+                btn.dataset.videoAvailable = String(!!url);
+                syncDashButton(btn);
+                dashDownloads.paint();
+            } else {
+                setStatus(btn, url ? "ok" : "unavailable");
+                syncGroup(btn);
+                updateNotice();
+            }
+        }
+    };
+    for (let i = 0; i < Math.min(maxConcurrentProbes, buttons.length); i++) probeNext();
+}
+
+async function loadDashQualityList(menuContainer, type) {
+    const routeKey = getSubtitleNavigationId();
+    const info = await loadDownloadMenu(menuContainer, type, async () => {
+        const fresh = await refreshPlayInfoNow(7000, { force: true });
+        if (!isDownloadInfoCurrent(fresh, routeKey)) throw new Error("暂未拿到当前分 P 的媒体流，请重新获取。");
+        return fresh;
+    }, loadDashQualityList);
+    if (info) renderQualityList(menuContainer, type, info);
+}
+
+function renderQualityList(menuContainer, type, info) {
+    const downloadRoute = getSubtitleNavigationId();
+    const streams = info[type] || [];
     if (!streams.length) {
         showToast(`未找到${type === "video" ? "视频" : "音频"}流`);
+        renderDownloadPreviousMenu(menuContainer, type);
         return;
     }
-    
     const title = type === "video" ? "选择清晰度" : "选择音频";
     const qualityTipHtml = type === "video" ? `
             <span class="download-quality-info" aria-label="下载提示" tabindex="0"
@@ -13602,7 +13800,7 @@ function renderQualityList(menuContainer, type) {
                 i
                 <span class="download-quality-tooltip"
                       style="display:none;position:absolute;left:50%;top:22px;transform:translateX(-50%);z-index:10000;width:220px;padding:8px 10px;border-radius:6px;background:#2f3238;color:#fff;font-size:12px;font-weight:400;line-height:1.45;box-shadow:0 6px 18px rgba(0,0,0,0.16);">
-                    请检查下载文件后缀，如为.htm请尝试其他编码或清晰度！
+                    灰色选项暂不可用。可换用其他编码、清晰度或重新获取链接。
                 </span>
             </span>` : "";
     
@@ -13663,11 +13861,7 @@ function renderQualityList(menuContainer, type) {
             ${qualityTipHtml}
         </div>
         <div class="quality-list-body" style="max-height:300px;overflow-y:auto;padding-top:4px;">
-            <div class="download-unavailable-notice" style="display:none;margin:0 10px 8px;padding:8px 10px;border:1px solid #ffd7e5;background:#fff5f8;color:#8a4158;border-radius:6px;font-size:12px;line-height:1.45;">
-                <div style="font-weight:600;margin-bottom:3px;">当前下载链接暂不可用</div>
-                <div style="color:#93586a;">可能是链接过期或站点拒绝，请重新获取后再试。</div>
-                <button type="button" data-action="download-retry-streams" style="margin-top:7px;border:1px solid #fb7299;background:#fb7299;color:#fff;border-radius:4px;padding:4px 8px;font-size:12px;cursor:pointer;">重新获取</button>
-            </div>
+            ${downloadAvailabilityNotice()}
             ${listHtml}
         </div>
     `;
@@ -13688,451 +13882,17 @@ function renderQualityList(menuContainer, type) {
     }
     menuContainer.querySelector('[data-action="download-retry-streams"]')?.addEventListener("click", async (e) => {
         e.stopPropagation();
-        menuContainer.dataset.expiredRefreshAttempted = "";
-        renderExportLoadingState(menuContainer, type);
-        const info = await refreshPlayInfoNow(7000, { force: true }).catch(() => null);
-        const pageBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
-        if (!hasUsablePlayInfoForBvid(info, pageBvid)) {
-            showToast("暂未拿到可用视频流，请稍后重试");
-            renderDownloadPreviousMenu(menuContainer, type);
-            return;
-        }
-        renderQualityList(menuContainer, type);
+        await loadDashQualityList(menuContainer, type);
     });
 
-    const isProbeTargetAlive = () => !!menuContainer && (panelShadowRoot ?? document).contains(menuContainer);
-    const probeSessionId = `probe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    menuContainer.dataset.probeSessionId = probeSessionId;
-
-    const setProbePending = (btn) => {
-        if (!btn) return;
-        if (!btn.dataset.probeOriginalText) btn.dataset.probeOriginalText = btn.textContent || "";
-        if (!btn.dataset.probeOriginalOpacity) btn.dataset.probeOriginalOpacity = btn.style.opacity || "";
-        if (!btn.dataset.probeOriginalCursor) btn.dataset.probeOriginalCursor = btn.style.cursor || "";
-        if (!btn.dataset.probeOriginalColor) btn.dataset.probeOriginalColor = btn.style.color || "";
-        if (!btn.dataset.probeOriginalBorderColor) btn.dataset.probeOriginalBorderColor = btn.style.borderColor || "";
-        if (!btn.dataset.probeOriginalBackground) btn.dataset.probeOriginalBackground = btn.style.background || "";
-        btn.dataset.probeStatus = "pending";
-        btn.disabled = true;
-        btn.textContent = "检测中…";
-        btn.style.opacity = "0.6";
-        btn.style.cursor = "not-allowed";
-    };
-
-    const applyProbeState = (btn, status) => {
-        if (!btn || !(panelShadowRoot ?? document).contains(btn)) return;
-        const originalText = btn.dataset.probeOriginalText || "下载";
-        if (status === "expired") {
-            btn.dataset.probeStatus = "expired";
-            btn.disabled = true;
-            btn.textContent = "不可用";
-            btn.style.opacity = "1";
-            btn.style.cursor = "not-allowed";
-            btn.style.color = "#999";
-            btn.style.borderColor = "#ccc";
-            btn.style.background = "#f5f5f5";
-            return;
-        }
-        if (status === "ok") {
-            btn.dataset.probeStatus = "ok";
-            btn.disabled = false;
-            btn.textContent = originalText;
-            btn.style.opacity = btn.dataset.probeOriginalOpacity || "1";
-            btn.style.cursor = "pointer";
-            btn.style.color = btn.dataset.probeOriginalColor || "";
-            btn.style.borderColor = btn.dataset.probeOriginalBorderColor || "";
-            btn.style.background = btn.dataset.probeOriginalBackground || "";
-            if (btn.classList.contains("download-default-btn") || btn.classList.contains("download-stream-btn")) {
-                btn.style.opacity = "1";
-                btn.style.color = "#fff";
-                btn.style.borderColor = "#fb7299";
-                btn.style.background = "#fb7299";
-            }
-            return;
-        }
-        btn.dataset.probeStatus = "unknown";
-        btn.disabled = true;
-        btn.textContent = "待刷新";
-        btn.style.opacity = "1";
-        btn.style.cursor = "not-allowed";
-        btn.style.color = "#999";
-        btn.style.borderColor = "#ccc";
-        btn.style.background = "#f5f5f5";
-    };
-
-    const addProbeTarget = (urlToButtons, url, btn) => {
-        const key = String(url || "").trim();
-        if (!key || !btn) return;
-        const list = urlToButtons.get(key) || [];
-        list.push(btn);
-        urlToButtons.set(key, list);
-    };
-
-    const refreshMenuWhenAllExpired = async () => {
-        if (menuContainer.dataset.expiredRefreshAttempted === "1") return false;
-        menuContainer.dataset.expiredRefreshAttempted = "1";
-        try {
-            const info = await refreshPlayInfoNow(7000, { force: true }).catch(() => null);
-            const pageBvid = normalizeBvidCase(getBvidFromUrl(location.href) || "");
-            if (!hasUsablePlayInfoForBvid(info, pageBvid)) {
-                updateUnavailableNotice();
-                return false;
-            }
-            renderQualityList(menuContainer, type);
-            return true;
-        } catch (_) {
-            updateUnavailableNotice();
-            return false;
-        }
-    };
-
-    const hasAnyUsableButton = () => {
-        const actionButtons = Array.from(menuContainer.querySelectorAll(".download-default-btn, .codec-btn, .download-stream-btn"));
-        return actionButtons.some((btn) => String(btn?.dataset?.probeStatus || "") === "ok");
-    };
-
-    const updateUnavailableNotice = () => {
-        const notice = menuContainer.querySelector(".download-unavailable-notice");
-        if (!notice) return;
-        const actionButtons = Array.from(menuContainer.querySelectorAll(".download-default-btn, .codec-btn, .download-stream-btn"));
-        const hasPending = actionButtons.some((btn) => String(btn?.dataset?.probeStatus || "") === "pending");
-        notice.style.display = actionButtons.length > 0 && !hasPending && !hasAnyUsableButton() ? "block" : "none";
-    };
-
-    const syncDefaultButtonState = (groupIndex) => {
-        if (type !== "video") return;
-        const defaultBtn = menuContainer.querySelector(`.download-default-btn[data-group="${groupIndex}"]`);
-        if (!defaultBtn) return;
-        const group = streams[groupIndex];
-        const streamList = Array.isArray(group?.streams) ? group.streams : [];
-        if (!streamList.length) {
-            applyProbeState(defaultBtn, "expired");
-            defaultBtn.dataset.stream = "-1";
-            return;
-        }
-        let firstOkIndex = -1;
-        let firstFallbackIndex = -1;
-        let hasPending = false;
-        for (let i = 0; i < streamList.length; i++) {
-            const codecBtn = menuContainer.querySelector(`.codec-btn[data-group="${groupIndex}"][data-stream="${i}"]`);
-            const status = String(codecBtn?.dataset?.probeStatus || "pending");
-            if (status === "pending") hasPending = true;
-            if (status === "ok" && firstOkIndex < 0) firstOkIndex = i;
-            if (status === "ok" && firstFallbackIndex < 0) firstFallbackIndex = i;
-        }
-        if (firstOkIndex >= 0) {
-            defaultBtn.dataset.stream = String(firstOkIndex);
-            applyProbeState(defaultBtn, "ok");
-            return;
-        }
-        if (firstFallbackIndex >= 0) {
-            defaultBtn.dataset.stream = String(firstFallbackIndex);
-            applyProbeState(defaultBtn, "unknown");
-            return;
-        }
-        if (hasPending) {
-            setProbePending(defaultBtn);
-            return;
-        }
-        defaultBtn.dataset.stream = "-1";
-        applyProbeState(defaultBtn, "expired");
-    };
-
-    const syncAllDefaultButtons = () => {
-        if (type !== "video") return;
-        const groups = appState.playInfo?.video || [];
-        groups.forEach((_, gIndex) => syncDefaultButtonState(gIndex));
-    };
-
-    const collectProbeTargets = () => {
-        const urlToButtons = new Map();
-        if (type === "video") {
-            const groups = appState.playInfo?.video || [];
-            groups.forEach((group, gIndex) => {
-                const streamList = Array.isArray(group?.streams) ? group.streams : [];
-                streamList.forEach((stream, sIndex) => {
-                    const urls = getStreamCandidateUrls(stream);
-                    if (!urls.length) return;
-                    const codecBtn = menuContainer.querySelector(`.codec-btn[data-group="${gIndex}"][data-stream="${sIndex}"]`);
-                    urls.forEach((url) => addProbeTarget(urlToButtons, url, codecBtn));
-                });
-            });
-            return urlToButtons;
-        }
-        const audioStreams = appState.playInfo?.audio || [];
-        audioStreams.forEach((stream, index) => {
-            const urls = getStreamCandidateUrls(stream);
-            if (!urls.length) return;
-            const btn = menuContainer.querySelector(`.download-stream-btn[data-index="${index}"]`);
-            urls.forEach((url) => addProbeTarget(urlToButtons, url, btn));
-        });
-        return urlToButtons;
-    };
-
-    const pendingButtons = menuContainer.querySelectorAll(".download-default-btn, .codec-btn, .download-stream-btn");
-    pendingButtons.forEach(setProbePending);
-    syncAllDefaultButtons();
-
-    const startProbeForCurrentMenu = async () => {
-        if (!isProbeTargetAlive() || menuContainer.dataset.probeSessionId !== probeSessionId) return;
-        const urlToButtons = collectProbeTargets();
-        if (!urlToButtons.size) {
-            pendingButtons.forEach((btn) => applyProbeState(btn, "unknown"));
-            return;
-        }
-
-        try {
-            await refreshPlayInfoNow(1500).catch(() => {});
-            if (!isProbeTargetAlive() || menuContainer.dataset.probeSessionId !== probeSessionId) return;
-            const freshUrlToButtons = collectProbeTargets();
-
-            const buttonStatuses = new Map();
-            const rememberStatus = (btn, status) => {
-                if (!btn) return;
-                const list = buttonStatuses.get(btn) || [];
-                list.push(status);
-                buttonStatuses.set(btn, list);
-            };
-            await Promise.all(
-                Array.from(freshUrlToButtons.entries()).map(async ([url, btnList]) => {
-                    const status = await probeUrlInPage(url);
-                    if (!isProbeTargetAlive() || menuContainer.dataset.probeSessionId !== probeSessionId) return;
-                    btnList.forEach((btn) => rememberStatus(btn, status));
-                })
-            );
-            const touchedGroups = new Set();
-            buttonStatuses.forEach((statuses, btn) => {
-                const finalStatus = statuses.includes("ok")
-                    ? "ok"
-                    : statuses.every((status) => status === "expired")
-                        ? "expired"
-                        : "unknown";
-                applyProbeState(btn, finalStatus);
-                const groupIndex = Number(btn?.dataset?.group);
-                if (Number.isFinite(groupIndex)) touchedGroups.add(groupIndex);
-            });
-            touchedGroups.forEach((gIndex) => syncDefaultButtonState(gIndex));
-
-            pendingButtons.forEach((btn) => {
-                if (btn.dataset.probeStatus === "pending") applyProbeState(btn, "unknown");
-            });
-            syncAllDefaultButtons();
-            updateUnavailableNotice();
-            if (!hasAnyUsableButton()) {
-                await refreshMenuWhenAllExpired();
-            }
-        } catch (_) {
-            if (!isProbeTargetAlive() || menuContainer.dataset.probeSessionId !== probeSessionId) return;
-            pendingButtons.forEach((btn) => applyProbeState(btn, "unknown"));
-            syncAllDefaultButtons();
-            updateUnavailableNotice();
-        }
-    };
-
-    startProbeForCurrentMenu();
-
-    // Trigger download helper
-    const triggerVideoDownload = async (btn, groupIndex, streamIndex) => {
-        const group = streams[groupIndex];
-        const stream = group?.streams?.[streamIndex];
-        if (!stream) return;
-        if (String(btn?.dataset?.probeStatus || "") !== "ok") {
-            showToast("下载链接未确认有效，请刷新后重试");
-            refreshMenuWhenAllExpired().catch(() => {});
-            return;
-        }
-
-        logDownload.info("download_option_selected", {
-            task: "download",
-            bvid: getBvidFromUrl(location.href) || "",
-            detail: {
-                asset_type: "video",
-                quality: group.desc || "",
-                quality_id: Number(group.quality || 0),
-                codec: stream.codecName || "",
-                has_video: true,
-                has_audio: true
-            }
-        });
-        const originalText = btn.textContent;
-        btn.textContent = "准备中...";
-        btn.disabled = true;
-        btn.style.opacity = "0.7";
-
-        try {
-            const prepareStartedAt = Date.now();
-            logDownload.info("download_url_prepare_start", {
-                task: "download",
-                bvid: getBvidFromUrl(location.href) || "",
-                detail: {
-                    asset_type: "video",
-                    quality: group.desc || "",
-                    codec: stream.codecName || ""
-                }
-            });
-            await refreshPlayInfoNow(7000, { force: true });
-            // Re-find the matching stream from fresh data
-            const freshGroups = appState.playInfo?.video || [];
-            // Find group by quality
-            const freshGroup = freshGroups.find(g => Number(g.quality) === Number(group.quality));
-            // Find stream by codecName (best effort matching)
-            const freshStream = freshGroup?.streams?.find(s => s.codecName === stream.codecName) 
-                || freshGroup?.streams?.[0]; // Fallback to first if codec gone
-
-            if (!freshStream) throw new Error("无法获取最新下载地址");
-            
-            const urlToDownload = await pickVerifiedDownloadUrl(freshStream);
-            if (!urlToDownload) throw new Error("下载链接不可用，请刷新后重试");
-            // Generate safe filename
-            const currentTitle = cleanBilibiliTitle(document.title);
-            const safeTitle = sanitizeDownloadFileName(currentTitle);
-            const filename = `${safeTitle}_${freshGroup.desc}_${freshStream.codecName}.mp4`;
-            if (!chrome.runtime?.id) {
-                showToast("下载链接已经失效，请刷新页面后重试");
-                return;
-            }
-            logDownload.info("download_url_prepare_success", {
-                task: "download",
-                bvid: getBvidFromUrl(location.href) || "",
-                duration_ms: Date.now() - prepareStartedAt,
-                detail: {
-                    asset_type: "video",
-                    quality: freshGroup.desc || group.desc || "",
-                    codec: freshStream.codecName || "",
-                    has_url: !!urlToDownload,
-                    url_host: (() => { try { return new URL(urlToDownload).hostname; } catch (_) { return ""; } })(),
-                    file_ext: "mp4"
-                }
-            });
-            
-            await requestStreamDownload(urlToDownload, filename, downloadRoute);
-        } catch (err) {
-            logDownload.error("download_url_prepare_failed", {
-                task: "download",
-                bvid: getBvidFromUrl(location.href) || "",
-                code: err?.code || "DOWNLOAD_URL_PREPARE_FAILED",
-                status: Number(err?.status || 0) || 0,
-                detail: {
-                    asset_type: "video",
-                    quality: group.desc || "",
-                    codec: stream.codecName || "",
-                    reason: err.message || "下载失败"
-                }
-            });
-            notifyMappedError({ ...err, code: err?.code || "DOWNLOAD_FAILED" }, "下载失败: " + (err.message || ""));
-        } finally {
-            btn.textContent = originalText;
-            btn.disabled = false;
-            btn.style.opacity = "1";
-        }
-    };
-
-    if (type === "video") {
-        menuContainer.querySelectorAll(".download-default-btn").forEach(btn => {
-            btn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                const groupIndex = parseInt(btn.dataset.group, 10);
-                const streamIndex = parseInt(btn.dataset.stream, 10);
-                if (!Number.isFinite(groupIndex) || !Number.isFinite(streamIndex) || streamIndex < 0) {
-                    refreshMenuWhenAllExpired().catch(() => {});
-                    return;
-                }
-                if (String(btn.dataset.probeStatus || "") !== "ok") {
-                    showToast("下载链接未确认有效，请刷新后重试");
-                    refreshMenuWhenAllExpired().catch(() => {});
-                    return;
-                }
-                triggerVideoDownload(btn, groupIndex, streamIndex);
-            });
-        });
-        menuContainer.querySelectorAll(".codec-btn").forEach(btn => {
-            btn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                if (String(btn.dataset.probeStatus || "") !== "ok") {
-                    showToast("下载链接未确认有效，请刷新后重试");
-                    refreshMenuWhenAllExpired().catch(() => {});
-                    return;
-                }
-                triggerVideoDownload(btn, parseInt(btn.dataset.group), parseInt(btn.dataset.stream));
-            });
-        });
-    } else {
-        // Audio handlers (legacy flat list)
-        menuContainer.querySelectorAll(".download-stream-btn").forEach(btn => {
-            btn.addEventListener("click", async (e) => {
-                e.stopPropagation();
-                if (String(btn.dataset.probeStatus || "") !== "ok") {
-                    showToast("下载链接未确认有效，请刷新后重试");
-                    refreshMenuWhenAllExpired().catch(() => {});
-                    return;
-                }
-                const index = parseInt(btn.dataset.index, 10);
-                const stream = streams[index];
-                if (!stream) return;
-                
-                const originalText = btn.textContent;
-                btn.textContent = "...";
-                btn.disabled = true;
-                
-                try {
-                    const prepareStartedAt = Date.now();
-                    logDownload.info("download_url_prepare_start", {
-                        task: "download",
-                        bvid: getBvidFromUrl(location.href) || "",
-                        detail: {
-                            asset_type: "audio",
-                            quality: stream.desc || "",
-                            codec: stream.codecName || ""
-                        }
-                    });
-                    await refreshPlayInfoNow(7000, { force: true });
-                    const freshAudio = appState.playInfo?.audio || [];
-                    const freshStream = freshAudio.find(a => a.id === stream.id) || freshAudio[index];
-                    
-                    if (!freshStream) throw new Error("无法获取最新音频地址");
-                    
-                    const currentTitle = cleanBilibiliTitle(document.title);
-                    const safeTitle = sanitizeDownloadFileName(currentTitle);
-                    const filename = `${safeTitle}_${freshStream.desc}.m4a`;
-                    if (!chrome.runtime?.id) {
-                        showToast("下载链接已经失效，请刷新页面后重试");
-                        return;
-                    }
-                    logDownload.info("download_url_prepare_success", {
-                        task: "download",
-                        bvid: getBvidFromUrl(location.href) || "",
-                        duration_ms: Date.now() - prepareStartedAt,
-                        detail: {
-                            asset_type: "audio",
-                            quality: freshStream.desc || "",
-                            codec: freshStream.codecName || "",
-                            has_url: !!freshStream.url,
-                            file_ext: "m4a"
-                        }
-                    });
-                    
-                    const urlToDownload = await pickVerifiedDownloadUrl(freshStream);
-                    if (!urlToDownload) throw new Error("音频下载链接不可用，请刷新后重试");
-                    await requestStreamDownload(urlToDownload, filename, downloadRoute);
-                } catch (err) {
-                    logDownload.error("download_url_prepare_failed", {
-                        task: "download",
-                        bvid: getBvidFromUrl(location.href) || "",
-                        code: err?.code || "DOWNLOAD_URL_PREPARE_FAILED",
-                        status: Number(err?.status || 0) || 0,
-                        detail: {
-                            asset_type: "audio",
-                            reason: err.message || "下载失败"
-                        }
-                    });
-                    notifyMappedError({ ...err, code: err?.code || "DOWNLOAD_FAILED" }, "失败: " + (err.message || ""));
-                } finally {
-                    btn.textContent = originalText;
-                    btn.disabled = false;
-                }
-            });
-        });
-    }
+    bindDownloadOptions(menuContainer, type, async (btn, refresh) => {
+        const group = streams[Number(btn.dataset.group)];
+        const stream = type === "video" ? group.streams[Number(btn.dataset.stream)] : streams[Number(btn.dataset.index)];
+        if (!refresh) return stream;
+        const info = await refreshPlayInfoNow(7000, { force: true }).catch(() => null);
+        if (!isDownloadInfoCurrent(info, downloadRoute)) return null;
+        return findDashStream(info, type, group?.quality, stream.codecName, stream.id);
+    }, type === "video" ? info : null);
 }
 
 async function refreshPlayInfoNow(timeoutMs = 7000, options = {}) {
@@ -14147,6 +13907,7 @@ async function refreshPlayInfoNow(timeoutMs = 7000, options = {}) {
             (Array.isArray(appState.playInfo.video) && appState.playInfo.video.length > 0)
         );
 
+    let refreshed = false;
     if (forceRefresh || !hasUsableStream) {
         appState.playInfo = null;
         appState.isPlayInfoReady = false;
@@ -14169,6 +13930,7 @@ async function refreshPlayInfoNow(timeoutMs = 7000, options = {}) {
                 && Number(info?._ts || 0) >= startWait
             );
             if (isRequestedRefresh && hasUsablePlayInfoForBvid(info, pageBvid)) {
+                refreshed = true;
                 appState.playInfo = normalizeIncomingPlayInfo(info);
                 appState.playInfoUpdatedAt = Date.now();
                 appState.isPlayInfoReady = true;
@@ -14189,7 +13951,7 @@ async function refreshPlayInfoNow(timeoutMs = 7000, options = {}) {
         }
     }
 
-    if (hasUsablePlayInfoForBvid(appState.playInfo, pageBvid)) {
+    if ((!forceRefresh || refreshed) && hasUsablePlayInfoForBvid(appState.playInfo, pageBvid)) {
         appState.isPlayInfoReady = true;
         logDownload.info("download_streams_parse_success", {
             task: "download",

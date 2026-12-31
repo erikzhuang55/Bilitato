@@ -4,6 +4,55 @@
   const STORAGE_KEY = "bilitato_last_seen_version";
 
   const RELEASE_NOTES = {
+    "1.7.0": {
+      title: "Bilitato 已更新至 v1.7.0",
+      displayVersion: "v1.7.0",
+      subtitle: "三种总结方式、全新思维导图，还有期待已久的音视频合并下载！",
+      groups: [
+        {
+          tag: "新增",
+          items: [
+            {
+              title: "三种总结方式",
+              desc: "脉络总结、问答总结、知识笔记，选择适合你的阅读方式，在设置中即可预览效果。",
+              highlight: true,
+            },
+            {
+              title: "思维导图",
+              desc: "一键梳理视频中的知识结构，支持放大浏览、原文定位、节点编辑及多种格式导出。",
+            },
+            {
+              title: "总结原文引用",
+              desc: "点击总结中的引用标记，随时回到对应字幕和视频位置，方便核对原文。",
+            },
+            {
+              title: "高清音视频合并下载",
+              desc: "自由选择清晰度、编码与音质，自动合并音视频，实时查看下载进度。",
+            },
+          ],
+        },
+        {
+          tag: "优化",
+          items: [
+            { title: "全面优化总结质量与长视频处理能力。", desc: "" },
+            { title: "新增每日调用统计和用量趋势图。", desc: "" },
+            { title: "新增术语解释等快捷提问。", desc: "" },
+            { title: "总结和思维导图均支持一键反馈。", desc: "" },
+            { title: "改善内嵌与侧边栏的使用体验。", desc: "" },
+          ],
+        },
+        {
+          tag: "修复",
+          items: [
+            { title: "修复部分多分 P 视频音轨获取异常。", desc: "", highlight: true },
+            { title: "修复下载到 HTM 文件及获取视频流卡住的问题。", desc: "" },
+            { title: "改善 B 站原生字幕与插件字幕的独立控制。", desc: "" },
+            { title: "修复部分长视频总结及分段生成异常。", desc: "" },
+          ],
+        },
+      ],
+      privacy: "感谢大家一直以来的反馈与支持！",
+    },
     "1.6.9": {
       title: "Bilitato 已更新至 v1.6.9",
       displayVersion: "v1.6.9",
@@ -1550,7 +1599,9 @@
 
   function buildReleasePageVersions(version) {
     const majorHistory = [];
-    if (version === "1.6.8") {
+    if (version === "1.7.0") {
+      majorHistory.push(version, "1.6.9", ...buildReleasePageVersions("1.6.8"));
+    } else if (version === "1.6.8") {
       majorHistory.push(version, ...buildReleasePageVersions("1.6.7"));
     } else if (version === "1.6.7") {
       majorHistory.push(version, ...buildReleasePageVersions("1.6.6"));

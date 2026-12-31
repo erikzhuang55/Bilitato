@@ -7,7 +7,7 @@ const injectSource = readFileSync(new URL("../inject.js", import.meta.url), "utf
 const staticRules = JSON.parse(readFileSync(new URL("../rules.json", import.meta.url), "utf8"));
 const ruleSource = backgroundSource.slice(
   backgroundSource.indexOf("function buildExactMediaUrlRegex"),
-  backgroundSource.indexOf("async function probeDownloadContentType")
+  backgroundSource.indexOf("async function mergeSettings")
 );
 const temporaryRuleSource = backgroundSource.slice(
   backgroundSource.indexOf("async function createTemporaryMediaHeaderRule"),
@@ -26,6 +26,8 @@ function downloadWorker(stored = {}, item = { state: "in_progress" }) {
   const tabMessage = vi.fn().mockResolvedValue(undefined);
   const panelMessage = vi.fn().mockResolvedValue(undefined);
   const removeRule = vi.fn().mockResolvedValue(undefined);
+  const prepare = vi.fn().mockResolvedValue({ blobUrl: "blob:verified" });
+  const release = vi.fn().mockResolvedValue(undefined);
   const download = vi.fn().mockResolvedValue(77);
   const search = vi.fn().mockResolvedValue([item]);
   const key = "activeDownloadHeaderRules";
@@ -33,7 +35,7 @@ function downloadWorker(stored = {}, item = { state: "in_progress" }) {
     chrome: {
       runtime: { getURL: path => "chrome-extension://test/" + path, sendMessage: panelMessage },
       tabs: { sendMessage: tabMessage },
-      downloads: { download, search },
+      downloads: { download, search, onChanged: { addListener: vi.fn(), removeListener: vi.fn() } },
       storage: { session: {
         get: async () => ({ [key]: stored }),
         set: async data => { stored = data[key]; }
@@ -46,14 +48,15 @@ function downloadWorker(stored = {}, item = { state: "in_progress" }) {
     getResolvedSettings: async () => ({}),
     getUrlMeta: () => ({ host: "test.bilivideo.com" }),
     getFileExtension: () => "mp4",
-    probeUrlStatusForTab: async () => "ok",
+    sendOffscreenMessage: prepare,
+    releaseDownloadBlob: release,
+    downloadUnavailable: () => ({ unavailable: true }),
     createTemporaryMediaHeaderRule: async () => 911002,
-    probeDownloadContentType: async () => ({ isHtml: false, status: 200 })
   };
   const handlers = backgroundSource.slice(backgroundSource.indexOf("function downloadInterruptionMessage"),
-    backgroundSource.indexOf("chrome.downloads.onChanged.addListener"));
+    backgroundSource.indexOf("\nchrome.downloads.onChanged.addListener"));
   const lifecycle = backgroundSource.slice(backgroundSource.indexOf("async function readStoredDownloadHeaderRules"),
-    backgroundSource.indexOf("async function probeDownloadContentType"));
+    backgroundSource.indexOf("async function mergeSettings"));
   const worker = Function(...Object.keys(context), `
     const downloadBindings = new Map();
     let downloadHeaderRulesHydrated = false;
@@ -62,10 +65,10 @@ function downloadWorker(stored = {}, item = { state: "in_progress" }) {
     async function start(msg, sender) { ${downloadMessageSource} }
     return { start, changed: handleOwnedDownloadChanged };
   `)(...Object.values(context));
-  const start = (sender = { tab: { id: 8 } }) => worker.start({
-    action: "DOWNLOAD_STREAM", tabId: 23, payload: { url: "https://test.bilivideo.com/video", routeKey: "video|2" }
+  const start = (sender = { tab: { id: 8 } }, payload = {}) => worker.start({
+    action: "DOWNLOAD_STREAM", tabId: 23, payload: { url: "https://test.bilivideo.com/video", routeKey: "video|2", ...payload }
   }, sender);
-  return { start, changed: worker.changed, tabMessage, panelMessage, removeRule, download, stored: () => stored };
+  return { start, changed: worker.changed, tabMessage, panelMessage, removeRule, download, prepare, release, api: context.chrome.downloads, stored: () => stored };
 }
 
 const interrupted = reason => ({ id: 77, state: { current: "interrupted" }, error: { current: reason } });
@@ -82,7 +85,8 @@ describe("browser download outcomes", () => {
       action: "DOWNLOAD_INTERRUPTED", routeKey: "video|2", text: expect.stringContaining("服务器拒绝")
     }));
     expect(worker.panelMessage).not.toHaveBeenCalled();
-    expect(worker.removeRule).toHaveBeenCalledTimes(1);
+    expect(worker.release).toHaveBeenCalledExactlyOnceWith("blob:verified");
+    expect(first.removeRule).toHaveBeenCalledTimes(1);
     expect(worker.stored()).toEqual({});
   });
 
@@ -159,26 +163,59 @@ describe("Bilibili media header rule", () => {
     expect(asrFetchSource).toContain('fallback: "page_fetch"');
   });
 
-  it("rejects HTML responses in the real download context", () => {
-    expect(downloadMessageSource).toContain("await probeDownloadContentType(url)");
-    expect(downloadMessageSource).toContain("responseMeta.isHtml");
-    expect(downloadMessageSource).toContain('DOWNLOAD_URL_EXPIRED');
+  it("handles unavailable links without a download or a thrown runtime error", async () => {
+    const worker = downloadWorker();
+    worker.prepare.mockResolvedValue({ unavailable: true });
+    await expect(worker.start()).resolves.toMatchObject({ unavailable: true });
+    await expect(worker.start(undefined, { filename: "bad.HTML" })).resolves.toMatchObject({ unavailable: true });
+    expect(worker.download).not.toHaveBeenCalled();
+    expect(worker.removeRule).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves only verified blobs and tries another CDN when the first response changed", async () => {
+    const worker = downloadWorker();
+    worker.prepare.mockResolvedValueOnce({ unavailable: true });
+    await worker.start(undefined, { urls: ["https://test.bilivideo.com/backup"], filename: "test.m4a" });
+    expect(worker.prepare).toHaveBeenCalledTimes(2);
+    expect(worker.download).toHaveBeenCalledExactlyOnceWith({
+      url: "blob:verified", filename: "test.m4a", conflictAction: "uniquify", saveAs: true
+    });
+    expect(worker.removeRule).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([["error.HTM", "video/mp4"], ["test.mp4", "text/html; charset=utf-8"], ["error.xhtml", ""]])("cancels only the owned unsafe filename %s before suggesting a save", async (filename, mime) => {
+    const worker = downloadWorker();
+    let listener;
+    worker.api.onDeterminingFilename = { addListener: fn => { listener = fn; }, removeListener: vi.fn() };
+    const unrelated = vi.fn(), suggested = vi.fn();
+    worker.api.cancel = vi.fn(async () => { expect(suggested).not.toHaveBeenCalled(); });
+    worker.download.mockImplementationOnce(async ({ url }) => {
+      listener({ url: "blob:someone-else", id: 43, filename, mime }, unrelated);
+      expect(listener({ url, id: 77, filename, mime }, suggested)).toBe(true);
+      return 77;
+    });
+    await expect(worker.start()).resolves.toMatchObject({ unavailable: true });
+    expect(unrelated).toHaveBeenCalledExactlyOnceWith();
+    expect(worker.api.cancel).toHaveBeenCalledExactlyOnceWith(77);
+    expect(suggested).toHaveBeenCalledExactlyOnceWith();
+    expect(worker.api.onDeterminingFilename.removeListener).toHaveBeenCalledWith(listener);
+    expect(worker.release).toHaveBeenCalledExactlyOnceWith("blob:verified");
   });
 
   it("lets Chrome uniquify the requested filename without intercepting unrelated downloads", () => {
-    expect(backgroundSource).not.toContain("chrome.downloads.onDeterminingFilename?.addListener");
     expect(downloadMessageSource).toContain('conflictAction: "uniquify"');
     expect(backgroundSource).toContain("const binding = downloadBindings.get(delta.id)");
     expect(backgroundSource).toContain("if (!binding) return;");
   });
 
-  it("binds each download to its own rule and removes it after completion or interruption", () => {
-    expect(downloadMessageSource).toContain("headerRuleId = await createTemporaryMediaHeaderRule(url)");
-    expect(downloadMessageSource).toContain("await rememberDownloadHeaderRule(downloadId, headerRuleId,");
-    expect(downloadMessageSource).toContain('removeTemporaryMediaHeaderRule(headerRuleId, { reason: "download_start_failed" })');
-    expect(backgroundSource).toContain("await releaseDownloadHeaderRule(delta.id, ruleId)");
-    expect(backgroundSource).toContain("DOWNLOAD_HEADER_RULE_STORAGE_KEY");
-    expect(ruleSource).toContain("mutateDownloadHeaderRules");
+  it("releases the verified blob when saving ends or the user cancels", async () => {
+    const worker = downloadWorker({}, { state: "complete" });
+    await worker.start();
+    expect(worker.release).toHaveBeenCalledExactlyOnceWith("blob:verified");
+    const cancelled = downloadWorker();
+    cancelled.download.mockRejectedValueOnce(new Error("User cancelled"));
+    await cancelled.start();
+    expect(cancelled.release).toHaveBeenCalledExactlyOnceWith("blob:verified");
   });
 
   it("requests fresh DASH signatures before preparing downloads", () => {
@@ -198,7 +235,7 @@ describe("Bilibili media header rule", () => {
     expect(contentSource).toContain("function getDirectDownloadHostPriority(url)");
     expect(contentSource).toContain('host.endsWith("akamaized.net") || host.includes("mirrorakam")');
     expect(contentSource).toContain('host.includes("mirrorcosov")');
-    expect(contentSource).toContain('status === "unknown" && !unknownCandidate');
-    expect(downloadMessageSource).toContain('if (status === "expired")');
+    expect(contentSource).not.toContain('status === "unknown" && !unknownCandidate');
+    expect(contentSource).not.toContain("pickVerifiedDownloadUrl(stream) || stream.url");
   });
 });

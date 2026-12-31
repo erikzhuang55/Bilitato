@@ -1,5 +1,5 @@
 import { isSiliconFlowAsrModelUnavailable, parseRetryAfterSeconds } from "./asrTranscription.js";
-import { resolveProviderRetryAfterMs } from "./provider429Retry.js";
+import { classifyProvider429Error, resolveProviderRetryAfterMs } from "./provider429Retry.js";
 
 export function normalizeHttpErrorCode(status) {
   const value = Number(status || 0);
@@ -66,7 +66,10 @@ export function createAsrHttpError(provider, status, detail = "", retryHeader = 
   return createAppError("ASR_PROVIDER_FAILED", `转录服务请求失败（HTTP ${status}），请检查转录设置后重试。`, meta);
 }
 
-export async function requestAsrResponse(url, init, { provider, signal, timeoutMs = 120000, tryNextRegion, onHeaders } = {}) {
+export async function requestAsrResponse(url, init, { provider, signal, timeoutMs = 120000, tryNextRegion, onHeaders, chunkIndex, chunkCount } = {}) {
+  const startedAt = Date.now();
+  let headersMs;
+  let responseStatus;
   const controller = new AbortController();
   const cancel = () => controller.abort("cancelled");
   if (signal?.aborted) cancel();
@@ -75,6 +78,8 @@ export async function requestAsrResponse(url, init, { provider, signal, timeoutM
   try {
     if (controller.signal.aborted) throw createAppError("ABORTED", "已停止转录");
     const response = await fetch(url, { ...init, signal: controller.signal });
+    headersMs = Date.now() - startedAt;
+    responseStatus = response.status;
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
       if (tryNextRegion?.(response.status, detail)) return null;
@@ -89,9 +94,23 @@ export async function requestAsrResponse(url, init, { provider, signal, timeoutM
     }
     return { data, headers: response.headers, status: response.status };
   } catch (error) {
-    if (controller.signal.reason === "timeout") {
-      throw createAppError("ASR_REQUEST_TIMEOUT", "转录请求超时，请稍后重试", { timeoutMs });
+    const timedOut = controller.signal.reason === "timeout";
+    if (timedOut) {
+      error = createAppError("ASR_REQUEST_TIMEOUT", "转录请求超时，请稍后重试", { timeoutMs });
     }
+    if (provider === "siliconflow" && error?.code === "ASR_REQUEST_TIMEOUT") {
+      error.asrTiming = {
+        timeout_phase: !timedOut ? "provider_http" : headersMs === undefined ? "awaiting_headers" : "response_body",
+        timeout_ms: timeoutMs,
+        provider_request_ms: Date.now() - startedAt,
+        response_headers_ms: headersMs,
+        response_status: responseStatus,
+        audio_bytes: init.body?.get?.("file")?.size,
+        chunk_index: chunkIndex,
+        chunk_count: chunkCount
+      };
+    }
+    if (timedOut) throw error;
     if (signal?.aborted) throw createAppError("ABORTED", "已停止转录");
     if (error?.name === "AbortError" || Number(error?.code) === 20 || /BodyStreamBuffer was aborted/i.test(error?.message)) {
       throw createAppError("ASR_STREAM_INTERRUPTED", "音频数据传输中断，请检查网络后重试");
@@ -121,13 +140,14 @@ export function inferErrorCode(error) {
     "UNKNOWN"
   ]);
   if (code && !genericCodes.has(code)) return code;
-  if (/(?:invalid|incorrect|wrong|bad|expired|missing)\s+(?:api\s*)?key|api\s*key\s+(?:is\s+)?(?:invalid|incorrect|wrong|expired|missing)|invalid_api_key|unauthorized api key|authentication.*(?:failed|invalid)|鉴权失败|认证失败|密钥.*(?:无效|错误|过期)|API\s*Key.*(?:无效|错误|过期|不正确)|令牌.*(?:无效|错误|过期)/i.test(message)) return "HTTP_401";
+  if (/(?:invalid|incorrect|wrong|bad|expired|missing)\s+(?:api\s*)?key|api\s*key\s+(?:is\s+)?(?:invalid|incorrect|wrong|expired|missing)|api\s*key\s+(?:is\s+)?not\s+valid|invalid_api_key|unauthorized api key|authentication.*(?:failed|invalid)|鉴权失败|认证失败|密钥.*(?:无效|错误|过期)|API\s*Key.*(?:无效|错误|过期|不正确)|令牌.*(?:无效|错误|过期)/i.test(message)) return "HTTP_401";
   if (/User location is not supported for the API use|location is not supported|unsupported.*location|地区.*不支持|所在地.*不支持/i.test(message)) return "API_LOCATION_UNSUPPORTED";
   if (/real-name verified|实名认证|实名.*验证|Please make sure your associated Aliyun account is real-name verified/i.test(message)) return "ALIYUN_REALNAME_REQUIRED";
-  if (/Invalid model id|模型 ID.*(?:无效|不存在|不支持)|模型名称.*(?:无效|不存在|不支持)/i.test(message)) return "INVALID_MODEL_ID";
+  if (/Invalid model id|supported API model names are .+?but you passed|模型 ID.*(?:无效|不存在|不支持)|模型名称.*(?:无效|不存在|不支持)/i.test(message)) return "INVALID_MODEL_ID";
   if (/Model is private|private model|没有权限使用这个模型|无权访问该模型|model.*forbidden|model.*denied/i.test(message)) return "MODEL_ACCESS_DENIED";
   if (/Groq.*(?:Forbidden|拒绝了当前网络请求)|ASR_GROQ_ACCESS_BLOCKED/i.test(message)) return "ASR_GROQ_ACCESS_BLOCKED";
   if (/(?:Groq|硅基流动|transcription|转录).*(?:403|forbidden|Illegal operation)|(?:403|forbidden|Illegal operation).*(?:Groq|硅基流动|transcription|转录)/i.test(message)) return "ASR_FORBIDDEN";
+  if (classifyProvider429Error(error) === "credit_balance_exhausted") return "HTTP_429_CREDIT_EXHAUSTED";
   if (/Insufficient Balance|余额不足|额度不足|balance.*insufficient/i.test(message)) return "HTTP_402_INSUFFICIENT_BALANCE";
   if (/402/i.test(message) && /free route|免费路由|route unavailable|模型配置不可用|当前模型配置不可用|provider.*unavailable/i.test(message)) return "HTTP_402_MODEL_UNAVAILABLE";
   if (/insufficient_quota|request_quota_exceeded|额度已用尽|配额已用尽|quota exceeded/i.test(message)) return "HTTP_429_INSUFFICIENT_QUOTA";

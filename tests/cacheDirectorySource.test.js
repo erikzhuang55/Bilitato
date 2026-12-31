@@ -23,6 +23,15 @@ function readFunctionWithContext(source, name, context) {
   return Function(...keys, `"use strict"; ${match[0]}; return ${name};`)(...keys.map((key) => context[key]));
 }
 
+const getSummaryFormat = readStandaloneFunction(backgroundSource, "getSummaryFormat");
+const scopeSummaryPatch = readStandaloneFunction(backgroundSource, "scopeSummaryPatch");
+function readContentCacheSelector(context) {
+  return readFunctionWithContext(contentSource, "selectCacheDirectoryPart", {
+    selectRawCachePart: readFunctionWithContext(contentSource, "selectRawCachePart", context),
+    currentSummaryFormat: () => "classic"
+  });
+}
+
 describe("cloud subtitle hydration", () => {
   it("keeps locally captured subtitles that arrive during the cloud read", async () => {
     const fetched = Promise.withResolvers();
@@ -33,6 +42,10 @@ describe("cloud subtitle hydration", () => {
       resolvePartContext: (bvid, context) => ({ bvid, ...context }),
       getCache: async () => cache,
       selectCachePart: (latest) => latest,
+      getSummaryFormat,
+      selectSummaryPart: readFunctionWithContext(backgroundSource, "selectSummaryPart", {
+        getSummaryFormat, selectCachePart: (latest) => latest
+      }),
       isSupabaseEnabled: () => true,
       shouldSkipCloudCacheRead: async () => false,
       hasTaskResult: readStandaloneFunction(backgroundSource, "hasTaskResult"),
@@ -273,6 +286,7 @@ it("uses the original subtitle version if the active part and cache change while
   let latest = initial;
   const run = readFunctionWithContext(backgroundSource, "runSingleTask", {
     customSessionSettings,
+    getSummaryFormat,
     resolvePartContext: (_, context) => ({ bvid, ...context, partKey: `${bvid}::${context.cid}` }),
     getCache: async () => structuredClone(latest),
     getPartCacheForContext: (cache) => cache,
@@ -303,7 +317,7 @@ it("uses the original subtitle version if the active part and cache change while
   latest = { bvid, cid: 43, updatedAt: 2, rawSubtitle: [{ text: "P2 字幕" }] };
   continueSummary.resolve();
   await expect(task).resolves.toBe("第一 P 总结");
-  expect(inputs).toEqual([{ cid: 42, subtitleSnapshot: initial }]);
+  expect(inputs).toMatchObject([{ cid: 42, subtitleSnapshot: { ...initial, summaryFormat: "classic" } }]);
   expect(writes).toMatchObject([{ cid: 42, summary: "第一 P 总结" }]);
 });
 
@@ -317,6 +331,7 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
     const attempts = [];
     const noop = () => {};
     const execute = readFunctionWithContext(backgroundSource, "executeTasksForTab", {
+      getSummaryFormat,
       getTabState: async () => ({ activeBvid: bvid, activeCid: cid }),
       normalizeBvid: (value) => value,
       resolvePartContext: () => identity,
@@ -480,7 +495,7 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
       createVideoCachePartKey: (bvid, cid) => `${bvid}::${cid}`,
       cloneData: structuredClone
     });
-    const contentRead = readFunctionWithContext(contentSource, "selectCacheDirectoryPart", {
+    const contentRead = readContentCacheSelector({
       normalizeBvidCase: (value) => String(value || "").toLowerCase(),
       getRoutePartId: () => "",
       getCurrentRoutePartCount: () => 0,
@@ -536,6 +551,7 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
     const directory = { ...p1, parts: { [`${bvid}::42`]: p1, [`${bvid}::43`]: { bvid, cid: 43 } } };
     const noop = () => {};
     const merge = readFunctionWithContext(backgroundSource, "mergeCacheByBvid", {
+      scopeSummaryPatch,
       normalizeBvid: (value) => value.toLowerCase(),
       getCache: async () => directory,
       cloneData: structuredClone,
@@ -577,6 +593,7 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
     const createVideoCachePartKey = (id, cid) => `${id}::${cid}`;
     const getCache = async () => cloneData(directory);
     const merge = readFunctionWithContext(backgroundSource, "mergeCacheByBvid", {
+      scopeSummaryPatch,
       normalizeBvid,
       getCache,
       cloneData,
@@ -684,7 +701,7 @@ describe("CID-scoped AI cache with legacy subtitle flow", () => {
   });
 
   it("uses confirmed single-part cache metadata while route CID is still unresolved", () => {
-    const selectCacheDirectoryPart = readFunctionWithContext(contentSource, "selectCacheDirectoryPart", {
+    const selectCacheDirectoryPart = readContentCacheSelector({
       normalizeBvidCase: (value) => String(value || "").toLowerCase(),
       getRoutePartId: () => "",
       getCurrentRoutePartCount: () => 0

@@ -95,7 +95,7 @@
         }
     }
 
-    function mount(container, map, { onSelect, onViewChange, selectedId, view } = {}) {
+    function mount(container, map, { onSelect, onViewChange, selectedId, view, initialCollapsed } = {}) {
         const dark = !!(container.closest('[data-theme="dark"]') || container.getRootNode().host?.closest('[data-theme="dark"]'));
         const svg = element("svg", { width: "100%", height: "100%", "aria-label": map.title });
         Object.assign(svg.style, {
@@ -106,7 +106,7 @@
         });
         const group = element("g", {}, svg);
         container.replaceChildren(svg);
-        const collapsed = new Set(view?.collapsed || []);
+        const collapsed = new Set(view?.collapsed || initialCollapsed || []);
         let scene = layout(map, collapsed);
         let { x = 0, y = 0, scale = 1 } = view || {};
         let drag, moved = false;

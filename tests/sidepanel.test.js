@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { runInNewContext } from "node:vm";
 import "../content/contentReleaseNotice.js";
 
 const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
@@ -92,6 +93,41 @@ describe("native side panel", () => {
     expect(sidepanel).toContain("openedDuringWideMode");
     expect(sidepanel).toContain('command: "get-player-layout"');
     expect(sidepanel).toContain("await setEmbeddedVisibleForTab(tab.id, true)");
+  });
+
+  it.each(["denied", "disconnected", "toolbar"])("keeps the embedded panel and suggests the toolbar when opening is %s", async (mode) => {
+    const sendMessage = vi.fn().mockResolvedValue({ ok: mode !== "denied", requiresToolbarAction: mode === "toolbar" });
+    if (mode === "disconnected") sendMessage.mockRejectedValue(new Error("Disconnected"));
+    const showToast = vi.fn();
+    const setEmbeddedPanelVisible = vi.fn();
+    const open = runInNewContext(
+      content.slice(content.indexOf("async function openSidePanelForWideMode"), content.indexOf("function syncWideSidePanelButton")) + "\nopenSidePanelForWideMode",
+      { chrome: { runtime: { sendMessage } }, showToast, setEmbeddedPanelVisible, wideSidePanelOpenPending: false }
+    );
+    await open({ automatic: true });
+    await open({ fromHeader: true });
+    expect(sendMessage.mock.calls.map(([message]) => message.reason)).toEqual(["wide_mode_toggle", "embedded_button"]);
+    expect(setEmbeddedPanelVisible).not.toHaveBeenCalled();
+    expect(showToast).toHaveBeenCalledTimes(2);
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining("工具栏"));
+  });
+
+  it("keeps the seek position and gives an actionable prompt when playback is denied", async () => {
+    const video = { play: vi.fn().mockRejectedValue(new DOMException("Blocked", "NotAllowedError")) };
+    const showToast = vi.fn();
+    const reportContentError = vi.fn();
+    const jumpTo = runInNewContext(
+      content.slice(content.indexOf("async function jumpTo("), content.indexOf("function getSegmentsForFloatWindow")) + "\njumpTo",
+      { document: { querySelector: () => video }, showToast, reportContentError }
+    );
+    await jumpTo(42);
+    expect(video.currentTime).toBe(42);
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining("播放按钮"));
+    expect(reportContentError).not.toHaveBeenCalled();
+    const error = new Error("Playback failed");
+    video.play.mockRejectedValueOnce(error);
+    await jumpTo(53);
+    expect(reportContentError).toHaveBeenCalledWith(error, expect.objectContaining({ task: "seek_playback" }));
   });
 
   it("checks database driven update availability without frequent polling", () => {
@@ -637,9 +673,8 @@ describe("native side panel", () => {
     expect(sidepanelHtml).toContain('content/contentReleaseNotice.js');
     expect(background).toContain("msg?.tabId || port?.sender?.tab?.id");
     expect(background).toContain("fetchBiliPlayUrlForTab");
-    expect(background).toContain("probeUrlStatusForTab");
-    expect(background).toContain("? await probeUrlStatusForTab(tabId, url)");
-    expect(background).toContain(": await probeUrlStatus(url)");
+    expect(background).toContain("fetchDownloadMedia(url, { probe: true })");
+    expect(background).toContain('action: "OFFSCREEN_DOWNLOAD_PREPARE"');
     expect(background).toContain('world: "MAIN"');
     expect(sidepanelCss).toContain(".cc-row:hover");
     expect(sidepanelCss).toContain(".chat-footer");
@@ -661,7 +696,7 @@ describe("native side panel", () => {
   it("refreshes the transcription entry immediately after an ASR key is saved", () => {
     expect(sidepanel).toContain('if (state.activePage !== "settings") render();');
     expect(sidepanel).toContain('state.activePage === "settings" && nav.dataset.nav !== "settings" && state.settingsSaveTimer');
-    expect(sidepanel).toContain('state.settings = changes.settings.newValue;');
+    expect(sidepanel).toContain('state.settings = { ...changes.settings.newValue, promptSettings: changes.settings.newValue.promptSettings || state.settings?.promptSettings }');
     expect(content).toContain('await (appState.pendingSettingsSave || saveSettingsFromPanel(true))');
     expect(content).toContain('"settings-groq-api-key": "groqApiKey"');
     expect(sidepanel).toContain('"setting-groq-key": "groqApiKey"');

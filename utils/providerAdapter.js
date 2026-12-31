@@ -426,6 +426,18 @@ function looksLikeHtmlResponse(value) {
     return /^\s*(?:<!doctype\s+html\b|<html\b)/i.test(String(value || ""));
 }
 
+async function providerErrorText(req, res) {
+    if (!req.hasCustomHeaders) return res.text();
+    // Do not expose echoed headers. Preserve only a recognized context error for the retry decision.
+    if (res.status === 400 || res.status === 422) {
+        const body = await res.text().catch(() => "");
+        if (/context_length_exceeded|maximum context length|prompt is too long|input tokens? exceed/i.test(body)) {
+            return "context_length_exceeded";
+        }
+    }
+    return "自定义接口请求失败";
+}
+
 function createInvalidProviderResponseError(req, response, rawResponse = "", requestStream = false) {
     const contentType = getResponseContentType(response);
     const isHtml = contentType.includes("text/html") || looksLikeHtmlResponse(rawResponse);
@@ -900,7 +912,7 @@ export async function callAI(providerKey, config, messages, signal, callbacks = 
     }
     if (typeof callbacks?.onResponseStart === "function") callbacks.onResponseStart();
     if (!res.ok) {
-        const errText = req.hasCustomHeaders ? "自定义接口请求失败" : await res.text();
+        const errText = await providerErrorText(req, res);
         if (req.isCustom && (getResponseContentType(res).includes("text/html") || looksLikeHtmlResponse(errText))) {
             throw createInvalidProviderResponseError(req, res, errText, false);
         }
@@ -1031,7 +1043,7 @@ export async function callAIStream(providerKey, config, messages, signal, onDelt
     }
     if (typeof callbacks?.onResponseHeaders === "function") callbacks.onResponseHeaders();
     if (!res.ok) {
-        const errText = req.hasCustomHeaders ? "自定义接口请求失败" : await res.text();
+        const errText = await providerErrorText(req, res);
         if (req.isCustom && (getResponseContentType(res).includes("text/html") || looksLikeHtmlResponse(errText))) {
             throw createInvalidProviderResponseError(req, res, errText, true);
         }

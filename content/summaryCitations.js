@@ -68,14 +68,12 @@
                 if (anchor === btn && preview.matches(":popover-open")) return;
                 anchor = btn;
                 label.textContent = title;
-                quote.textContent = rows.slice(startLine, Math.min(startLine + 5, endLine + 1))
-                    .map((_, i) => line(startLine + i)).join(" ") + (endLine - startLine >= 5 ? " …" : "");
-                locate.textContent = canLocate ? "查看字幕" : "展开中文原文";
-                locate.onclick = () => {
-                    if (canLocate) return jump(null);
-                    quote.textContent = rows.slice(startLine, endLine + 1).map((_, i) => line(startLine + i)).join(" ");
-                };
+                quote.textContent = rows.slice(startLine, endLine + 1).map(text).join(" ");
+                locate.hidden = !canLocate;
+                locate.textContent = "查看字幕";
+                locate.onclick = canLocate ? () => jump(null) : null;
                 if (!preview.matches(":popover-open")) preview.showPopover();
+                preview.scrollTop = 0;
                 const rect = btn.getBoundingClientRect();
                 const box = preview.getBoundingClientRect();
                 const left = Math.max(6, Math.min(rect.left - 12, window.innerWidth - box.width - 6));

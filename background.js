@@ -1,6 +1,9 @@
 import "./content/partCache.js";
+import { requestSummaryInput, isSummaryInputOverflow } from "./utils/summaryInput.js";
 import "./utils/mapBridge.js";
 import { createMindMapService } from "./utils/mindMapService.js";
+import "./content/usageStats.js";
+import { fetchDownloadMedia } from "./utils/mediaDownload.js";
 import SubtitleProcessor from "./utils/subtitleProcessor.js";
 import { robustJSONParse } from "./utils/jsonParse.js";
 import { callAI, callAIStream, customSessionSettings, normalizeCustomHeaders, isDeepSeekV4Model, PROVIDERS, resolveMaxOutputTokens, resolveProviderScopedModel } from "./utils/providerAdapter.js";
@@ -513,9 +516,20 @@ async function getUsageUserHash() {
     return sha256Hex(`usage:${userId}`);
 }
 
-function buildUsageEventMetadata(payload = {}) {
+function getSummaryFormat(settings = {}) {
+    const prompt = settings.promptSettings;
+    if (prompt?.mode === "custom") return "custom";
+    return ["qa", "notes"].includes(prompt?.guided?.format) ? prompt.guided.format : "classic";
+}
+
+function buildUsageEventMetadata(payload = {}, settings = {}) {
+    const summaryTask = /^task_/.test(payload.eventName) && /^summary(?:_segments(?:_merged)?)?$/.test(payload.featureName);
     return {
         ...(payload.metadata && typeof payload.metadata === "object" ? payload.metadata : {}),
+        ...(summaryTask ? {
+            summary_format: getSummaryFormat(settings),
+            summary_detail: settings.promptSettings?.guided?.detail || "normal"
+        } : {}),
         event_schema_version: 2,
         task_id: String(payload.taskId || "").trim() || undefined,
         tab_id: payload.tabId || undefined
@@ -549,7 +563,7 @@ async function sendClientUsageEvent(payload = {}, settingsInput = null) {
             userHash: await getUsageUserHash(),
             sessionId: USAGE_EVENT_SESSION_ID,
             extensionVersion: manifest.version || "",
-            metadata: buildUsageEventMetadata(payload)
+            metadata: buildUsageEventMetadata(payload, settings)
         });
     } catch (error) {
         logBackground.warn("usage_event_report_failed", {
@@ -1185,7 +1199,6 @@ const ASR_TASK_TIMEOUT_MS = 120000;
 const EFFICIENCY_TASK_TIMEOUT_MS = 120000;
 const EXPANDED_SEGMENTS_MAX_OUTPUT_TOKENS = 16384;
 const MAX_SUBTITLE_CHARS = 36000;
-const MAX_SEGMENTS_SUBTITLE_CHARS = 120000;
 const SILICONFLOW_AUDIO_TRANSCRIBE_URL = "https://api.siliconflow.cn/v1/audio/transcriptions";
 const GROQ_MAX_AUDIO_BYTES = 24 * 1024 * 1024;
 const SILICONFLOW_MAX_AUDIO_BYTES = 50 * 1024 * 1024;
@@ -2081,6 +2094,7 @@ chrome.runtime.onInstalled.addListener(async (details = {}) => {
 });
 
 chrome.tabs.onRemoved?.addListener((tabId) => {
+    for (const job of dashJobs.values()) if (job.tabId === tabId) cancelDash(job);
     abortTabOperations(tabId, "aborted");
     lastSubtitleSync.delete(tabId);
     void asrSummaryDiagnostics.remove(tabId);
@@ -2124,11 +2138,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return false;
     }
     if (msg?.action === "OFFSCREEN_CHUNK_AUDIO_PROGRESS") {
-        handleOffscreenChunkProgress(msg?.payload || {}).catch(() => {});
+        handleOffscreenChunkProgress(msg.payload || {})
+            .then(() => sendResponse({ ok: true }))
+            .catch(error => sendResponse({ ok: false, code: error?.code || "ABORTED" }));
+        return true;
+    }
+    if (msg?.action === "DOWNLOAD_PREPARING") {
         sendResponse({ ok: true });
         return false;
     }
-    if (/^OFFSCREEN_CHUNK_AUDIO/.test(String(msg?.action || ""))) return false;
+    if (msg.action === "OFFSCREEN_DOWNLOAD_PROGRESS") {
+        updateDashProgress(msg.payload);
+        sendResponse({ ok: true });
+        return false;
+    }
+    if (/^OFFSCREEN_(CHUNK_AUDIO|DOWNLOAD_)/.test(String(msg?.action || ""))) return false;
     handleMessage(msg, sender)
         .then((result) => sendResponse({ ok: true, ...result }))
         .catch((error) => {
@@ -2206,6 +2230,79 @@ function downloadInterruptionMessage(reason) {
     return "下载中断，请查看浏览器下载列表中的原因，刷新视频后重试。";
 }
 
+const pendingMediaNames = new Map();
+
+function checkMediaFilename(item, suggest) {
+    const pending = pendingMediaNames.get(item.url);
+    if (!pending) {
+        suggest();
+        return;
+    }
+    const mime = String(item.mime || "").split(";")[0].trim().toLowerCase();
+    const suffix = String(item.filename || "").trim().match(/\.([^.\\/]+)$/)?.[1]?.toLowerCase();
+    if ((suffix && !["mp4", "m4a"].includes(suffix)) || (mime && !["video/mp4", "audio/mp4"].includes(mime))) {
+        pending.blocked = true;
+        chrome.downloads.cancel(item.id).catch(error => {
+            pending.cancelError = error;
+        }).finally(() => {
+            pending.finish();
+            suggest();
+        });
+        return true;
+    }
+    suggest({ filename: pending.filename, conflictAction: "uniquify" });
+    pending.finish();
+}
+
+async function saveVerifiedMedia(options) {
+    const event = chrome.downloads.onDeterminingFilename;
+    const pending = { filename: options.filename, blocked: false };
+    let onFinished;
+    let timer;
+    const checked = new Promise(resolve => { pending.finish = resolve; });
+    if (event) {
+        if (!pendingMediaNames.size) event.addListener(checkMediaFilename);
+        pendingMediaNames.set(options.url, pending);
+    }
+    try {
+        const id = await chrome.downloads.download(options);
+        if (event && Number.isInteger(id)) {
+            onFinished = delta => {
+                if (delta.id === id && ["complete", "interrupted"].includes(delta.state?.current)) pending.finish();
+            };
+            chrome.downloads.onChanged.addListener(onFinished);
+            const [current] = await chrome.downloads.search({ id }).catch(() => []);
+            if (["complete", "interrupted"].includes(current?.state)) pending.finish();
+            timer = setTimeout(async () => {
+                try {
+                    const [item] = await chrome.downloads.search({ id });
+                    if (item?.state === "in_progress" && !item.filename) {
+                        pending.blocked = true;
+                        await chrome.downloads.cancel(id);
+                    }
+                } catch (error) {
+                    pending.cancelError = error;
+                } finally {
+                    pending.finish();
+                }
+            }, 5000);
+            await checked;
+        }
+        if (pending.cancelError) throw pending.cancelError;
+        return pending.blocked ? { unavailable: true } : { id };
+    } catch (error) {
+        if (pending.cancelError) throw pending.cancelError;
+        if (pending.blocked) return { unavailable: true };
+        if (/^user[ _]cancell?ed\.?$/i.test(error?.message || "")) return { cancelled: true };
+        throw error;
+    } finally {
+        clearTimeout(timer);
+        pendingMediaNames.delete(options.url);
+        if (onFinished) chrome.downloads.onChanged.removeListener(onFinished);
+        if (event && !pendingMediaNames.size) event.removeListener(checkMediaFilename);
+    }
+}
+
 async function handleOwnedDownloadChanged(delta) {
     const state = delta.state?.current;
     if (state !== "interrupted" && state !== "complete") return;
@@ -2236,6 +2333,7 @@ async function handleOwnedDownloadChanged(delta) {
         }
     } finally {
         await releaseDownloadHeaderRule(delta.id, ruleId);
+        await releaseDownloadBlob(binding.blobUrl);
     }
 }
 
@@ -2309,6 +2407,44 @@ function parseTranslatedLines(text, count) {
     return lines;
 }
 
+async function testModelScopeConnection(apiKey, model) {
+    if (typeof apiKey !== "string" || !apiKey.trim() || /[^\x21-\x7e]/.test(apiKey.trim())) {
+        return "请检查 ModelScope API Key，密钥中不能包含空格或中文。";
+    }
+    if (typeof model !== "string" || !model.trim()) return "请先选择或填写模型。";
+    try {
+        const response = await fetch(new URL("chat/completions", PROVIDERS.modelscope.baseUrl), {
+            method: "POST",
+            headers: { Authorization: `Bearer ${apiKey.trim()}`, "Content-Type": "application/json" },
+            body: JSON.stringify({
+                model: model.trim(), messages: [{ role: "user", content: "Reply OK." }], max_tokens: 8, stream: false
+            }),
+            redirect: "error",
+            signal: AbortSignal.timeout(20000)
+        });
+        if (response.status === 401) return "密钥验证失败，请检查或重新生成 ModelScope Token。";
+        const body = await response.json().catch(() => null);
+        const message = String(body?.error?.message || body?.message || "");
+        if (response.status === 403) {
+            if (/bind your Alibaba Cloud/i.test(message)) return "请先在 ModelScope 绑定阿里云账号，再重新测试。";
+            if (/real.name|实名认证/i.test(message)) return "请先完成阿里云账号实名认证，再重新测试。";
+            if (/verify your email|email verification/i.test(message)) return "请先在 ModelScope 账号设置中验证邮箱。";
+            if (/account security|complete your profile/i.test(message)) return "请先在 ModelScope 账号设置中完善资料。";
+            return "当前账号没有调用权限，请检查模型权限或切换模型。";
+        }
+        if (response.status === 402 || /quota|insufficient balance|额度不足/i.test(message)) {
+            return "调用额度不足，请检查 ModelScope 余额或刷新额度。";
+        }
+        if (response.status === 429) return "请求过于频繁，请稍后再试。";
+        if (response.status === 400 || response.status === 404) return "当前模型无法调用，请检查模型 ID 或切换模型。";
+        if (!response.ok) return "ModelScope 暂时无法响应，请稍后再试。";
+        if (!body?.choices?.[0]?.message) return "ModelScope 返回异常，请稍后再试或切换模型。";
+        return "测试通过，当前密钥和模型可以调用。";
+    } catch (error) {
+        return error?.name === "TimeoutError" ? "连接超时，请检查网络后重试。" : "无法连接 ModelScope，请检查网络或代理设置。";
+    }
+}
+
 const mapService = createMindMapService({
     storage: chrome.storage.local,
     identity: payload => resolvePartContext(payload.bvid, payload),
@@ -2363,10 +2499,49 @@ function scheduleAutomaticMap(tabId, identity) {
     });
 }
 
+const qualityFeedback = new Map();
+
 async function handleMessage(msg, sender) {
+    if (msg.action === "SUMMARY_FEEDBACK_STATUS") {
+        return { sent: qualityFeedback.get(msg.revision)?.sent === true };
+    }
+    if (msg.action === "MIND_MAP_FEEDBACK" || msg.action === "SUMMARY_FEEDBACK") {
+        const { revision, rating, reason = "" } = msg;
+        const summary = msg.action === "SUMMARY_FEEDBACK";
+        const revisionPattern = summary ? /^[a-f0-9]{64}$/ : /^[0-9a-f-]{36}$/i;
+        const reasons = ["", "brief", "missing", "structure", "facts", "terms", "references"];
+        if (summary) {
+            reasons.push("long", "repetitive", "style");
+            if (!["classic", "qa", "notes", "custom"].includes(msg.format)
+                || !["embedded", "sidepanel"].includes(msg.surface)) throw new Error("总结反馈无效");
+        }
+        if (typeof revision !== "string" || !revisionPattern.test(revision) || !["helpful", "unhelpful"].includes(rating)
+            || !reasons.includes(reason) || (rating === "helpful" && reason)) throw new Error("反馈无效");
+        const existing = qualityFeedback.get(revision);
+        if (existing) return existing;
+        const featureName = summary ? "summary" : "mindmap";
+        const report = sendClientUsageEvent({
+            eventName: featureName + "_feedback", featureName, status: "success",
+            metadata: summary ? { summary_format: msg.format, surface: msg.surface, rating, reason }
+                : { map_revision: revision, rating, reason }
+        });
+        qualityFeedback.set(revision, report);
+        const result = await report;
+        if (!result.sent) qualityFeedback.delete(revision);
+        else {
+            qualityFeedback.set(revision, result);
+            if (qualityFeedback.size > 200) qualityFeedback.delete(qualityFeedback.keys().next().value);
+        }
+        return result;
+    }
     if (msg.action === "MIND_MAP") {
         const tabId = sender.tab && !sender.url?.startsWith(chrome.runtime.getURL("")) ? sender.tab.id : msg.tabId;
-        return { state: await mapService.handle(tabId, msg.payload) };
+        const state = await mapService.handle(tabId, msg.payload);
+        if (qualityFeedback.get(state?.revision)?.sent) state.feedbackSent = true;
+        return { state };
+    }
+    if (msg.action === "TEST_MODELSCOPE_CONNECTION") {
+        return { message: await testModelScopeConnection(msg.apiKey, msg.model) };
     }
     if (msg.action === "OPEN_SIDE_PANEL") {
         const tabId = Number(msg.tabId || sender?.tab?.id || 0);
@@ -2396,11 +2571,16 @@ async function handleMessage(msg, sender) {
         });
         return {};
     }
+    if ((msg.action === "DOWNLOAD_STREAM" && msg.payload?.dash) ||
+        ["GET_DOWNLOAD_TASKS", "CANCEL_DOWNLOAD", "RETRY_DOWNLOAD_MERGE", "SAVE_DOWNLOAD_SEPARATELY"].includes(msg.action)) {
+        const tabId = sender.url === chrome.runtime.getURL("sidepanel.html") ? msg.tabId : sender.tab?.id;
+        return handleDashRequest(tabId, msg.action, msg.payload || {});
+    }
     if (msg.action === "DOWNLOAD_STREAM") {
         const { url, filename } = msg.payload || {};
         const sidePanel = sender.url === chrome.runtime.getURL("sidepanel.html");
         const tabId = sidePanel ? msg.tabId : sender.tab?.id || msg.tabId;
-        if (!url) throw new Error("URL is required");
+        if (!url) return downloadUnavailable();
         const settings = await getResolvedSettings();
         const startedAt = Date.now();
         const urlMeta = getUrlMeta(url);
@@ -2418,55 +2598,44 @@ async function handleMessage(msg, sender) {
             }
         });
 
-        let headerRuleId = null;
-        let headerRuleBoundToDownload = false;
+        let blobUrl;
+        let bound = false;
         try {
-            const status = tabId
-                ? await probeUrlStatusForTab(tabId, url)
-                : await probeUrlStatus(url);
-            if (status === "expired") {
-                const error = createAppError(
-                    "DOWNLOAD_URL_UNVERIFIED",
-                    "下载链接已失效，请刷新后重试"
-                );
-                error.status = status;
-                throw error;
-            }
-            headerRuleId = await createTemporaryMediaHeaderRule(url);
-            const responseMeta = await probeDownloadContentType(url);
-            if (responseMeta && (
-                responseMeta.isHtml
-                || responseMeta.status === 401
-                || responseMeta.status === 403
-                || responseMeta.status >= 400
-            )) {
-                const error = createAppError(
-                    "DOWNLOAD_URL_EXPIRED",
-                    responseMeta.isHtml
-                        ? "下载地址返回了网页而不是媒体文件，请刷新后重试"
-                        : `下载地址请求失败：HTTP ${responseMeta.status}`
-                );
-                error.status = responseMeta.status;
-                throw error;
-            }
             const requestedFilename = filename || "download.mp4";
-            const downloadId = await chrome.downloads.download({
-                url,
+            if (!/\.(mp4|m4a)$/i.test(requestedFilename)) return downloadUnavailable();
+            const urls = Array.isArray(msg.payload.urls) ? msg.payload.urls : [];
+            for (const candidate of new Set([url, ...urls])) {
+                const ruleId = await createTemporaryMediaHeaderRule(candidate);
+                try {
+                    const result = await sendOffscreenMessage({
+                        action: "OFFSCREEN_DOWNLOAD_PREPARE",
+                        payload: { url: candidate, audio: /\.m4a$/i.test(requestedFilename) }
+                    });
+                    if (result?.unavailable) continue;
+                    if (!result?.blobUrl?.startsWith("blob:")) throw new Error("无法准备下载文件，请重试");
+                    blobUrl = result.blobUrl;
+                    break;
+                } finally {
+                    await removeTemporaryMediaHeaderRule(ruleId, { reason: "download_prepared" });
+                }
+            }
+            if (!blobUrl) return downloadUnavailable();
+            const saved = await saveVerifiedMedia({
+                url: blobUrl,
                 filename: requestedFilename,
                 conflictAction: "uniquify",
                 saveAs: true
-            }).catch((error) => {
-                if (/^user[ _]cancell?ed\.?$/i.test(error?.message || "")) return null;
-                throw error;
             });
-            if (downloadId === null) return { success: false, cancelled: true };
+            if (saved.unavailable) return downloadUnavailable();
+            if (saved.cancelled) return { success: false, cancelled: true };
+            const downloadId = saved.id;
             if (!Number.isInteger(downloadId)) {
                 throw new Error(chrome.runtime.lastError?.message || "浏览器未返回下载任务 ID");
             }
-            await rememberDownloadHeaderRule(downloadId, headerRuleId, {
-                tabId, sidePanel, routeKey: msg.payload?.routeKey || ""
+            await rememberDownloadHeaderRule(downloadId, null, {
+                tabId, sidePanel, blobUrl, routeKey: msg.payload?.routeKey || ""
             });
-            headerRuleBoundToDownload = true;
+            bound = true;
             // A small response or a 403 may finish before download() returns its ID.
             const [item] = await chrome.downloads.search({ id: downloadId }).catch(() => []);
             if (item && ["complete", "interrupted"].includes(item.state)) {
@@ -2508,22 +2677,28 @@ async function handleMessage(msg, sender) {
             });
             throw error;
         } finally {
-            if (headerRuleId && !headerRuleBoundToDownload) {
-                await removeTemporaryMediaHeaderRule(headerRuleId, { reason: "download_start_failed" });
-            }
+            if (!bound) await releaseDownloadBlob(blobUrl);
         }
     }
     if (msg.action === "PROBE_URL") {
         const url = String(msg?.payload?.url || "").trim();
-        if (!url) return { status: "unknown" };
-        const tabId = Number(msg.tabId || sender.tab?.id || 0);
-        const status = tabId ? await probeUrlStatusForTab(tabId, url) : await probeUrlStatus(url);
-        return { status };
+        if (!url) return { status: "expired" };
+        const ruleId = await createTemporaryMediaHeaderRule(url);
+        try {
+            return await fetchDownloadMedia(url, { probe: true });
+        } finally {
+            await removeTemporaryMediaHeaderRule(ruleId, { reason: "download_probed" });
+        }
     }
     if (msg.action === "GET_COMPAT_PLAYURL") {
         if (!sender.tab?.id && !msg.tabId) throw new Error("tabId 缺失");
-        const result = await getCompatPlayUrlForTab(msg.tabId || sender.tab.id, msg.payload || {});
-        return result;
+        try {
+            return await getCompatPlayUrlForTab(msg.tabId || sender.tab.id, msg.payload || {});
+        } catch (error) {
+            if (["DOWNLOAD_PLAYURL_API_FAILED", "DOWNLOAD_PLAYINFO_MISSING"].includes(error?.code)
+                || /^B站播放接口(请求超时|加载失败)/.test(error?.message)) return downloadUnavailable();
+            throw error;
+        }
     }
     if (msg.action === "LOG_ENTRY") {
         if (msg.entry && typeof msg.entry === "object") {
@@ -2739,6 +2914,19 @@ async function handleMessage(msg, sender) {
     if (msg.action === "GET_CLOUD_CACHE_READ_PREFS") {
         return { cloudCachePrefs: await getCloudCacheReadPrefs(msg.bvid) };
     }
+    if (msg.action === "SET_SUMMARY_FORMAT") {
+        if (!["classic", "qa", "notes"].includes(msg.format)) throw new Error("不支持的总结方式");
+        const promptSettings = await getPromptSettingsFromSync();
+        if (promptSettings.mode === "custom") throw new Error("请先切换到简单模式");
+        const tab = await getTabState(tabId);
+        const bvid = normalizeBvid(msg.bvid);
+        const cid = Number(msg.cid || tab?.activeCid || 0);
+        if (!tabId || !bvid || normalizeBvid(tab?.activeBvid) !== bvid || cid !== Number(tab.activeCid || 0)) throw new Error("视频已切换，请重试");
+        const defaultFormat = getSummaryFormat({ promptSettings });
+        await updateTabState(tabId, { summaryChoice: { bvid: bvid.toLowerCase(), cid, defaultFormat, format: msg.format } }, tab.subtitleNavigationId);
+        const { cache, tabState } = await handleMessage({ ...msg, action: "GET_CACHE", skipCloud: true }, sender);
+        return { cache, tabState };
+    }
     if (msg.action === "GET_BOOTSTRAP") {
         if (!tabId) return { tabState: null, cache: null };
         let tabState = await getTabState(tabId);
@@ -2752,12 +2940,12 @@ async function handleMessage(msg, sender) {
         }
         tabState = await getTabState(tabId);
         const rawCache = tabState?.activeBvid ? await getCache(tabState.activeBvid) : null;
-        const cache = selectCachePart(rawCache, {
+        const cache = selectSummaryPart(rawCache, {
             bvid: tabState?.activeBvid || "",
             cid: Number(tabState?.activeCid || 0),
             tid: String(tabState?.activeTid || ""),
             partCount: Number(tabState?.activePartCount || 0)
-        });
+        }, settings, tabState);
         const feedback = await fetchFeedbackState(settings, { force: !!msg.refreshFeedback }).catch(() => ({ rows: [], unreadCount: 0, enabled: false }));
         const cloudCachePrefs = await getCloudCacheReadPrefs(tabState?.activeBvid, settings);
         logPartScopeDiagnostic("ui_cache_response", {
@@ -2784,12 +2972,12 @@ async function handleMessage(msg, sender) {
                 });
             }
             const rawCache = bvid ? await getCache(bvid) : null;
-            const cache = selectCachePart(rawCache, {
+            const cache = selectSummaryPart(rawCache, {
                 bvid,
                 cid: Number(tabState?.activeCid || 0),
                 tid: String(tabState?.activeTid || ""),
                 partCount: Number(tabState?.activePartCount || 0)
-            });
+            }, settings, tabState);
             logPartScopeDiagnostic("ui_cache_response", {
                 channel: "get_cache_active",
                 requestedBvid: bvid,
@@ -2811,12 +2999,12 @@ async function handleMessage(msg, sender) {
             await hydrateCloudCacheIfNeeded(expected, CLOUD_CACHE_KEYS, settings, cacheContext);
         }
         const rawCache = await getCache(expected);
-        const cache = selectCachePart(rawCache, {
+        const cache = selectSummaryPart(rawCache, {
             bvid: expected,
             cid: cacheContext.cid,
             tid: cacheContext.tid,
             partCount: cacheContext.partCount
-        });
+        }, settings, tabState);
         logPartScopeDiagnostic("ui_cache_response", {
             channel: "get_cache_explicit",
             requestedBvid: expected,
@@ -3344,7 +3532,7 @@ async function fetchBiliPlayUrlForTab(tabId, identity, options = {}) {
     }
     const params = {
         otype: "json",
-        platform: "html5",
+        platform: options.platform || "html5",
         cid: String(cid),
         fnver: "0",
         high_quality: "1",
@@ -3445,6 +3633,7 @@ async function getCompatPlayUrlForTab(tabId, payload = {}) {
     const qn = Number(payload?.qn || 0);
     const identity = await getCurrentBiliVideoIdentity(tabId, payload);
     const data = await fetchBiliPlayUrlForTab(tabId, identity, {
+        platform: type === "audio" ? "web" : "html5",
         fnval: type === "audio" ? 16 : 1,
         qn: type === "video" ? (qn || 80) : 0
     });
@@ -3466,38 +3655,180 @@ async function getCompatPlayUrlForTab(tabId, payload = {}) {
     return { ok: true, type, ...result };
 }
 
-async function probeUrlStatusForTab(tabId, url) {
-    try {
-        const results = await chrome.scripting.executeScript({
-            target: { tabId },
-            world: "MAIN",
-            func: async (target) => {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 4000);
-                try {
-                    const response = await fetch(target, {
-                        method: "GET",
-                        headers: { Range: "bytes=0-0" },
-                        credentials: "omit",
-                        cache: "no-store",
-                        signal: controller.signal
-                    });
-                    const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-                    if (contentType.includes("text/html") || response.status === 401 || response.status === 403) return "expired";
-                    if (response.ok || response.status === 206) return "ok";
-                    return "unknown";
-                } catch (_) {
-                    return "unknown";
-                } finally {
-                    clearTimeout(timeoutId);
-                }
-            },
-            args: [url]
-        });
-        return String(results?.[0]?.result || "unknown");
-    } catch (_) {
-        return "unknown";
+const dashJobs = new Map();
+
+function publishDash(job, stage, patch = {}) {
+    const { task, tabId } = job;
+    Object.assign(task, { stage }, patch);
+    const message = { action: "DOWNLOAD_TASK_UPDATE", task, tabId };
+    chrome.tabs.sendMessage(tabId, message).catch(() => {});
+    chrome.runtime.sendMessage(message).catch(() => {});
+}
+
+function updateDashProgress({ jobId, track, loaded, total, percent }) {
+    const job = dashJobs.get(jobId);
+    if (!job || job.cancelled) return;
+    const { task } = job;
+    if (track === "merge") {
+        if (task.stage === "merging") publishDash(job, "merging", { percent });
+        return;
     }
+    if (task.stage !== "downloading" || !["video", "audio"].includes(track)) return;
+    task[track] = { loaded, total };
+    const bytes = task.video.loaded + (task.audio?.loaded || 0);
+    const size = task.video.total + (task.audio?.total || 0);
+    publishDash(job, "downloading", {
+        speed: bytes * 1000 / Math.max(1, Date.now() - job.start),
+        percent: task.video.total && (!task.audio || task.audio.total) ? Math.floor(bytes * 100 / size) : undefined
+    });
+}
+
+function cancelDash(job) {
+    job.cancelled = true;
+    if (job.task.stage === "merge_failed") return finishDash(job, "cancelled");
+    if (job.downloadId != null) chrome.downloads.cancel(job.downloadId).catch(() => {});
+    chrome.runtime.sendMessage({ action: "OFFSCREEN_DOWNLOAD_CANCEL", payload: { jobId: job.task.jobId } }).catch(() => {});
+}
+
+function finishDash(job, stage, error = "") {
+    clearTimeout(job.expiry);
+    clearInterval(job.keepAlive);
+    dashJobs.delete(job.task.jobId);
+    for (const url of job.blobs) releaseDownloadBlob(url);
+    publishDash(job, stage, { error, percent: stage === "complete" ? 100 : undefined });
+    return { success: stage === "complete", cancelled: stage === "cancelled", unavailable: stage === "unavailable", stage, error };
+}
+
+async function fetchDashTrack(job, track, sources) {
+    for (const source of sources) {
+        if (track === "audio" && source !== job.payload.audio) {
+            publishDash(job, "downloading", { audioId: source.id, note: "所选音轨不可用，已切换到较低码率" });
+        }
+        for (const url of new Set([source.url, ...(source.urls || [])])) {
+            if (job.cancelled) return;
+            const ruleId = await createTemporaryMediaHeaderRule(url);
+            try {
+                if (job.cancelled) return;
+                const result = await sendOffscreenMessage({
+                    action: "OFFSCREEN_DOWNLOAD_PREPARE",
+                    payload: { jobId: job.task.jobId, url, track, audio: track === "audio", merge: !!job.payload.audio }
+                });
+                if (result?.error) throw new Error(result.error);
+                if (result?.blobUrl?.startsWith("blob:")) {
+                    job.blobs.add(result.blobUrl);
+                    return { url: result.blobUrl, filename: source.filename };
+                }
+            } finally {
+                await removeTemporaryMediaHeaderRule(ruleId, { reason: "download_prepared" });
+            }
+        }
+    }
+}
+
+async function saveDashFile(job, file) {
+    if (job.cancelled) return;
+    if (!/\.(mp4|m4a)$/i.test(file.filename)) throw new Error("下载文件名无效");
+    const saved = await saveVerifiedMedia({
+        url: file.url, filename: file.filename, conflictAction: "uniquify", saveAs: true
+    });
+    if (saved.unavailable) { job.unavailable = true; return; }
+    if (saved.cancelled) { job.cancelled = true; return; }
+    if (!Number.isInteger(saved.id)) throw new Error("无法保存媒体文件，请重试");
+    job.downloadId = saved.id;
+    if (job.cancelled) await chrome.downloads.cancel(saved.id).catch(() => {});
+    while (!job.cancelled) {
+        const [item] = await chrome.downloads.search({ id: saved.id });
+        if (item?.state === "complete") break;
+        if (item?.state !== "in_progress") {
+            const error = downloadInterruptionMessage(item?.error || "");
+            if (error) throw new Error(error);
+            job.cancelled = true;
+            break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    job.downloadId = null;
+}
+
+async function runDash(job, separate = false) {
+    const { payload, task } = job;
+    clearTimeout(job.expiry);
+    clearInterval(job.keepAlive);
+    try {
+        if (!job.video) {
+            publishDash(job, "downloading");
+            const results = await Promise.allSettled([
+                fetchDashTrack(job, "video", [payload]),
+                payload.audio && fetchDashTrack(job, "audio", [payload.audio, ...(payload.audioFallbacks || [])])
+            ]);
+            if (job.cancelled) return finishDash(job, "cancelled");
+            for (const result of results) if (result.status === "rejected") throw result.reason;
+            job.video = results[0].value;
+            job.audio = results[1].value;
+            if (!job.video || (payload.audio && !job.audio)) return finishDash(job, job.video ? "failed" : "unavailable",
+                job.video ? "音轨不可用，请更换码率或重新获取下载链接" : downloadUnavailable().error);
+        }
+        let files = [job.video];
+        if (job.audio && separate) files.push(job.audio);
+        else if (job.audio) {
+            publishDash(job, "merging", { percent: undefined, error: "" });
+            const result = await sendOffscreenMessage({
+                action: "OFFSCREEN_DOWNLOAD_MERGE",
+                payload: { jobId: task.jobId, videoUrl: job.video.url, audioUrl: job.audio.url }
+            });
+            if (result?.blobUrl?.startsWith("blob:")) {
+                job.blobs.add(result.blobUrl);
+                files = [{ url: result.blobUrl, filename: job.video.filename }];
+            } else throw new Error(result?.error || "音视频合并失败，请重试或分别保存");
+        }
+        if (job.cancelled) return finishDash(job, "cancelled");
+        publishDash(job, "saving", { percent: undefined, error: "" });
+        for (const file of files) {
+            await saveDashFile(job, file);
+            if (job.unavailable) return finishDash(job, "unavailable", downloadUnavailable().error);
+        }
+        return finishDash(job, job.cancelled ? "cancelled" : "complete");
+    } catch (e) {
+        if (job.cancelled) return finishDash(job, "cancelled");
+        if (task.stage !== "merging") return finishDash(job, "failed", e.message);
+        publishDash(job, "merge_failed", { error: e.message, percent: undefined });
+        job.keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(), 20000);
+        job.expiry = setTimeout(() => finishDash(job, "failed", "音视频已过期，请重新下载"), 120000);
+        return { success: false, stage: "merge_failed", error: e.message };
+    }
+}
+
+function handleDashRequest(tabId, action, payload) {
+    if (!Number.isInteger(tabId)) return downloadUnavailable();
+    const jobs = [...dashJobs.values()].filter(job => job.tabId === tabId);
+    if (action === "GET_DOWNLOAD_TASKS") return { tasks: jobs.map(job => job.task) };
+    if (action === "DOWNLOAD_STREAM") {
+        if (!payload.url || !payload.key) return downloadUnavailable();
+        const active = jobs.find(job => job.task.key === payload.key);
+        if (active) return active.promise;
+        const task = { jobId: crypto.randomUUID(), key: payload.key, audioId: payload.audio?.id || 0,
+            video: { loaded: 0, total: 0 }, audio: payload.audio ? { loaded: 0, total: 0 } : undefined };
+        const job = { tabId, payload, task, blobs: new Set(), start: Date.now() };
+        dashJobs.set(task.jobId, job);
+        return job.promise = runDash(job);
+    }
+    const job = jobs.find(job => job.task.jobId === payload.jobId);
+    if (!job) return downloadUnavailable();
+    if (action === "CANCEL_DOWNLOAD") {
+        cancelDash(job);
+        return { cancelled: true };
+    }
+    if (job.task.stage !== "merge_failed") return job.promise;
+    return job.promise = runDash(job, action === "SAVE_DOWNLOAD_SEPARATELY");
+}
+
+function downloadUnavailable() {
+    return { success: false, unavailable: true, error: "下载链接不可用，请重新获取或切换清晰度后重试" };
+}
+
+async function releaseDownloadBlob(blobUrl) {
+    if (!blobUrl) return;
+    await chrome.runtime.sendMessage({ action: "OFFSCREEN_DOWNLOAD_RELEASE", blobUrl }).catch(() => {});
 }
 
 function buildExactMediaUrlRegex(url) {
@@ -3610,7 +3941,7 @@ async function hydrateDownloadHeaderRules() {
     for (const [downloadId, value] of Object.entries(stored)) {
         const id = Number(downloadId || 0);
         const binding = typeof value === "number" ? { ruleId: value } : value;
-        if (id && binding && (binding.ruleId || binding.tabId)) {
+        if (id && binding && (binding.ruleId || binding.tabId || binding.blobUrl)) {
             downloadBindings.set(id, binding);
         }
     }
@@ -3646,92 +3977,6 @@ async function releaseDownloadHeaderRule(downloadId, ruleId) {
     }
 }
 
-async function probeDownloadContentType(url) {
-    const target = String(url || "").trim();
-    if (!target) return null;
-    const tryFetch = async (method, headers) => {
-        const response = await fetch(target, {
-            method,
-            headers: headers || undefined,
-            redirect: "follow",
-            cache: "no-store",
-            credentials: "omit"
-        });
-        return response;
-    };
-    try {
-        const res = await tryFetch("GET", { Range: "bytes=0-0" });
-        if (res.type === "opaque") return null;
-        const ct = String(res.headers.get("content-type") || "").toLowerCase();
-        return { isHtml: ct.includes("text/html") || ct.includes("application/xhtml+xml"), contentType: ct, status: res.status };
-    } catch (_) {
-        try {
-            const res = await tryFetch("HEAD");
-            if (res.type === "opaque") return null;
-            const ct = String(res.headers.get("content-type") || "").toLowerCase();
-            return { isHtml: ct.includes("text/html") || ct.includes("application/xhtml+xml"), contentType: ct, status: res.status };
-        } catch (_) {
-            return null;
-        }
-    }
-}
-
-async function probeUrlStatus(url) {
-    const target = String(url || "").trim();
-    if (!target) return "unknown";
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-    try {
-        const htmlExtReg = /\.(s?html?|xhtml|mhtml)(?:$|[?#])/i;
-        const isHtmlLikeResponse = (res) => {
-            const ct = String(res.headers.get("content-type") || "").toLowerCase();
-            const cd = String(res.headers.get("content-disposition") || "").toLowerCase();
-            const finalUrl = String(res.url || "").toLowerCase();
-            if (
-                ct.includes("text/html")
-                || ct.includes("application/xhtml+xml")
-                || ct.includes("text/xhtml")
-                || ct.includes("application/html")
-            ) return true;
-            if (htmlExtReg.test(finalUrl)) return true;
-            if (htmlExtReg.test(cd)) return true;
-            return false;
-        };
-        const evaluate = (res) => {
-            if (isHtmlLikeResponse(res)) return "expired";
-            if (res.status === 401 || res.status === 403) return "expired";
-            if (res.ok || res.status === 206) return "ok";
-            return "unknown";
-        };
-        const baseInit = {
-            method: "GET",
-            headers: { Range: "bytes=0-0" },
-            referrer: "https://www.bilibili.com/",
-            referrerPolicy: "strict-origin-when-cross-origin",
-            redirect: "follow",
-            cache: "no-store",
-            credentials: "omit",
-            signal: controller.signal
-        };
-        try {
-            const res = await fetch(target, {
-                ...baseInit,
-                headers: {
-                    ...baseInit.headers,
-                    Referer: "https://www.bilibili.com/"
-                }
-            });
-            return evaluate(res);
-        } catch (_) {
-            const res = await fetch(target, baseInit);
-            return evaluate(res);
-        }
-    } catch (_) {
-        return "unknown";
-    } finally {
-        clearTimeout(timeoutId);
-    }
-}
 
 async function mergeSettings(patch) {
     const { settings } = await chrome.storage.local.get(["settings"]);
@@ -3922,7 +4167,7 @@ class ContentProvider {
         const cid = Number(payload?.cid || tabState?.activeCid || 0);
         const tid = payload?.tid || tabState?.activeTid || null;
         const navigationId = payload?.navigationId || tabState?.subtitleNavigationId || "";
-        const scope = { navigationId, bvid, cid };
+        const scope = { navigationId, bvid, cid, tid };
         const updateProgressState = (patch) => updateTabState(tabId, patch, navigationId);
         const notifyProgress = (status) => notifyTranscribeStatus(tabId, { ...scope, ...status });
         const title = String(payload?.title || "").trim();
@@ -4136,12 +4381,18 @@ class ContentProvider {
                 operationController.signal,
                 { provider: asrProvider, model: asrModel, runId: asrRunId }
             );
+            const checkTranscriptionRoute = async () => {
+                if (operationController.signal.aborted) throw createUserAbortedError();
+                await assertTaskRoute(tabId, bvid, { ...scope, entry: payload.entry }, "transcribe");
+                if (operationController.signal.aborted) throw createUserAbortedError();
+            };
             const audioBlob = audioFetchResult.blob;
             const selectedAudioUrl = audioFetchResult.url;
             await updateProgressState({ transcriptionProgress: 56, updatedAt: Date.now() });
             await notifyProgress({ stage: "prepare_upload", level: "info", text: `下载完成，正在准备上传到 ${asrDisplayName}...`, progress: 56 });
             const audioFetchMs = Date.now() - audioFetchStartedAt;
             const audioDigest = await summarizeAudioBlob(audioBlob);
+            await checkTranscriptionRoute();
             assertAsrAudioNotReused(bvid, audioDigest, {
                 runId: asrRunId,
                 provider: asrProvider,
@@ -4259,6 +4510,7 @@ class ContentProvider {
                 durationMs: Date.now() - asrRequestStartedAt
             });
             if (!rows.length) throw createAppError("ASR_EMPTY_RESPONSE", "转录返回为空，未生成可用字幕");
+            await checkTranscriptionRoute();
             diagnosticPhase = "cache_write";
             const stored = await handleSubtitleCaptured(tabId, {
                 bvid,
@@ -4310,6 +4562,10 @@ class ContentProvider {
                     audio_sha256: audioDigest.audio_sha256
                 }
             });
+            queueBackgroundOperation("local_asr_usage", () => globalThis.BilitatoUsage.save({
+                task: "asr", model: asrModel, ms: Date.now() - asrRequestStartedAt,
+                seconds: transcription.meta?.durationSec || transcription.data?.duration || transcription.data?.usage?.seconds
+            }));
             await reportFeatureUsage("transcribe", bvid, normalizedSettings, {
                 tokens: 0,
                 latencyMs: Math.max(0, Date.now() - startedAt),
@@ -4344,6 +4600,7 @@ class ContentProvider {
             attachSentryContext(error, {
                 asr_stage: diagnosticPhase,
                 ...(error?.timeoutMs ? { timeout_phase: "provider_transcription", timeout_ms: error.timeoutMs } : {}),
+                ...error?.asrTiming,
                 task: "transcribe",
                 task_id: taskId,
                 tabId,
@@ -4520,8 +4777,25 @@ class ContentProvider {
             throw createAppError("ASR_FILE_TOO_LARGE", `该文件大小超出限制（>=${limitMb}MB），目前暂不支持`);
         }
         const reader = response.body?.getReader?.();
+        const validate = async (blob) => {
+            if (signal?.aborted) throw createUserAbortedError();
+            if (!skipSizeCheck && blob.size >= maxBytes) {
+                const limitMb = Math.floor(maxBytes / 1024 / 1024);
+                throw createAppError("ASR_FILE_TOO_LARGE", `该文件大小超出限制（>=${limitMb}MB），目前暂不支持`);
+            }
+            const range = await this.validateAudioResponse(blob, {
+                contentType: response.headers.get("content-type"),
+                contentLength: total,
+                contentEncoding: response.headers.get("content-encoding"),
+                contentRange: response.headers.get("content-range")
+            }, "ASR_AUDIO_FETCH_FAILED");
+            if ((response.status === 206 && !range) || (range && (range.start !== 0 || range.total !== blob.size))) {
+                throw createAppError("ASR_AUDIO_FETCH_FAILED", "音轨下载不完整，请重试");
+            }
+        };
         if (!reader) {
             const blob = await response.blob();
+            await validate(blob);
             if (!skipSizeCheck) await notifyTranscribeStatus(tabId, { stage: "download", level: "info", text: "下载进度：100%", progress: 55, bvid });
             return blob;
         }
@@ -4550,8 +4824,36 @@ class ContentProvider {
             }
         }
         const blob = new Blob(chunks, { type: response.headers.get("content-type") || "application/octet-stream" });
+        await validate(blob);
         if (!skipSizeCheck) await notifyTranscribeStatus(tabId, { stage: "download", level: "info", text: "下载进度：100%", progress: 55, bvid });
         return blob;
+    }
+
+    static async validateAudioResponse(body, headers, code) {
+        const size = body.size ?? body.byteLength;
+        const type = String(headers.contentType || "").split(";")[0].trim().toLowerCase();
+        const length = Number(headers.contentLength || 0);
+        if (!size || (length > 0 && (!headers.contentEncoding || headers.contentEncoding === "identity") && length !== size)) {
+            throw createAppError(code, "音轨数据为空或下载不完整，请重试");
+        }
+        if (type === "text/html" || type === "application/json" || type.endsWith("+json")) {
+            throw createAppError(code, "音轨地址返回了网页或错误信息，请重试");
+        }
+        const prefix = body instanceof Blob ? await body.slice(0, 512).arrayBuffer() : body.subarray(0, 512);
+        const text = new TextDecoder().decode(prefix).trimStart();
+        if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b|\{\s*["}]|\[\s*[{\]"])/i.test(text)) {
+            throw createAppError(code, "音轨地址返回了网页或错误信息，请重试");
+        }
+        if (!headers.contentRange) return null;
+        const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(headers.contentRange);
+        const start = Number(match?.[1]);
+        const end = Number(match?.[2]);
+        const total = match?.[3] === "*" ? null : Number(match?.[3]);
+        if (!match || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end - start + 1 !== size
+            || (total !== null && (!Number.isSafeInteger(total) || end >= total))) {
+            throw createAppError(code, "音轨分块范围异常，请重试");
+        }
+        return { start, end, total };
     }
 
     static async fetchResourceToBlobFromTab(url, tabId, bvid = "", skipSizeCheck = false, maxBytes = GROQ_MAX_AUDIO_BYTES, signal = null) {
@@ -4562,9 +4864,10 @@ class ContentProvider {
         let loaded = 0;
         let mime = "application/octet-stream";
         let completed = false;
+        let total = null;
         for (let index = 0; index < ASR_PAGE_FETCH_MAX_CHUNKS; index += 1) {
             if (signal?.aborted) throw createUserAbortedError();
-            const start = index * ASR_PAGE_FETCH_CHUNK_BYTES;
+            const start = loaded;
             const end = start + ASR_PAGE_FETCH_CHUNK_BYTES - 1;
             const results = await chrome.scripting.executeScript({
                 target: { tabId: Number(tabId) },
@@ -4581,8 +4884,9 @@ class ContentProvider {
                             signal: controller.signal
                         });
                         const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+                        const contentRange = response.headers.get("content-range");
                         if (response.status === 416) {
-                            return { ok: true, status: 416, byteLength: 0, contentType, dataBase64: "" };
+                            return { ok: true, status: 416, contentRange };
                         }
                         if (!(response.ok || response.status === 206)) {
                             return { ok: false, status: response.status, byteLength: 0, contentType, reason: `HTTP ${response.status}` };
@@ -4600,6 +4904,9 @@ class ContentProvider {
                             status: response.status,
                             byteLength: bytes.length,
                             contentType,
+                            contentRange,
+                            contentLength: response.headers.get("content-length"),
+                            contentEncoding: response.headers.get("content-encoding"),
                             dataBase64: btoa(binary)
                         };
                     } catch (error) {
@@ -4616,6 +4923,7 @@ class ContentProvider {
                 },
                 args: [{ targetUrl: url, rangeStart: start, rangeEnd: end }]
             });
+            if (signal?.aborted) throw createUserAbortedError();
             const result = results?.[0]?.result;
             if (!result?.ok) {
                 const error = createAppError(
@@ -4627,6 +4935,11 @@ class ContentProvider {
                 throw error;
             }
             if (result.status === 416) {
+                const match = /^bytes\s+\*\/(\d+)$/i.exec(result.contentRange || "");
+                if (!loaded || (total !== null && loaded !== total)
+                    || (result.contentRange && (!match || Number(match[1]) !== loaded))) {
+                    throw createAppError("ASR_PAGE_AUDIO_FETCH_FAILED", "音轨下载提前结束，请重试");
+                }
                 completed = true;
                 break;
             }
@@ -4635,6 +4948,17 @@ class ContentProvider {
             const bytes = new Uint8Array(binary.length);
             for (let offset = 0; offset < binary.length; offset += 1) bytes[offset] = binary.charCodeAt(offset);
             if (!bytes.length) throw createAppError("ASR_PAGE_AUDIO_EMPTY_CHUNK", "页面返回了空音轨分块");
+            const range = await this.validateAudioResponse(bytes, result, "ASR_PAGE_AUDIO_FETCH_FAILED");
+            if (result.status === 200) {
+                if (loaded || range) throw createAppError("ASR_PAGE_AUDIO_FETCH_FAILED", "音轨分块请求返回了重复数据，请重试");
+            } else {
+                if (result.status !== 206 || bytes.length > ASR_PAGE_FETCH_CHUNK_BYTES
+                    || (range && (range.start !== start || (total !== null && range.total !== null && range.total !== total)))
+                    || (total !== null && loaded + bytes.length > total)) {
+                    throw createAppError("ASR_PAGE_AUDIO_FETCH_FAILED", "音轨分块位置或大小异常，请重试");
+                }
+                total = range?.total ?? total;
+            }
             chunks.push(bytes);
             loaded += bytes.length;
             mime = String(result.contentType || mime || "application/octet-stream");
@@ -4642,7 +4966,7 @@ class ContentProvider {
                 const limitMb = Math.floor(maxBytes / 1024 / 1024);
                 throw createAppError("ASR_FILE_TOO_LARGE", `该文件大小超出限制（>=${limitMb}MB），目前暂不支持`);
             }
-            if (result.status === 200 || bytes.length < ASR_PAGE_FETCH_CHUNK_BYTES) {
+            if (result.status === 200 || loaded === total || (!range && total === null && bytes.length < ASR_PAGE_FETCH_CHUNK_BYTES)) {
                 completed = true;
                 break;
             }
@@ -4892,6 +5216,7 @@ class ContentProvider {
                 progress: 68,
                 bvid
             });
+            if (signal?.aborted) throw createUserAbortedError();
             const chunkResult = await requestOffscreenChunkTranscriptionAll({
                 ...options.scope,
                 sessionId: chunkSessionId,
@@ -4989,6 +5314,7 @@ class ContentProvider {
                 progress: 68,
                 bvid
             });
+            if (signal?.aborted) throw createUserAbortedError();
             const chunkResult = await requestOffscreenChunkTranscriptionAll({
                 ...options.scope,
                 sessionId: chunkSessionId,
@@ -5316,6 +5642,7 @@ async function handleSubtitleCaptured(tabId, payload, asrDiagnostic = null) {
                 subtitleUrl: String(payload?.subtitleUrl || existingPart?.subtitleUrl || ""),
                 ...(clearDerived ? {
                     summary: "",
+                    summaryVariants: {},
                     segments: [],
                     rumors: [],
                     history: []
@@ -5371,6 +5698,7 @@ async function handleSubtitleCaptured(tabId, payload, asrDiagnostic = null) {
         processedHash,
         ...(clearDerived ? {
             summary: "",
+            summaryVariants: {},
             segments: [],
             rumors: [],
             history: []
@@ -5451,7 +5779,11 @@ async function pushSubtitleSyncToTab(tabId, bvid, cache, reason, navigationId = 
     lastSubtitleSync.set(tabId, delivery);
     try {
         const action = reason === "duplicate" ? "UPDATE_STATE" : "SUBTITLE_READY";
-        const safeCache = normalizeCacheForUI(cache, normalizedBvid);
+        const promptSettings = await getPromptSettingsFromSync();
+        const safeCache = normalizeCacheForUI(
+            globalThis.BilitatoPartCache.projectSummaryFormat(cache, getSummaryFormat({ promptSettings })),
+            normalizedBvid
+        );
         await chrome.tabs.sendMessage(tabId, {
             action,
             bvid: normalizedBvid,
@@ -5629,6 +5961,12 @@ function selectCachePart(cache = {}, context = {}) {
     return null;
 }
 
+function selectSummaryPart(directory, context, settings, tabState) {
+    const part = selectCachePart(directory, context);
+    const promptSettings = globalThis.BilitatoPartCache.videoPrompt(settings?.promptSettings, tabState, context.bvid, context.cid);
+    return part ? globalThis.BilitatoPartCache.projectSummaryFormat(part, getSummaryFormat({ promptSettings })) : null;
+}
+
 function getPartCacheForContext(cache = {}, bvid = "", context = {}) {
     const identity = resolvePartContext(bvid, context);
     const selected = selectCachePart(cache, identity);
@@ -5707,7 +6045,7 @@ function recordAsrSummaryCacheSelection(tabId, bvid, context, cache, rawCache) {
     });
 }
 
-async function assertTaskRoute(tabId, bvid, context) {
+async function assertTaskRoute(tabId, bvid, context, task = "summary") {
     if (!context?.navigationId) return;
     const current = await chrome.tabs.sendMessage(tabId, {
         action: "SIDE_PANEL_CONTENT_ACTION", command: "get-video-identity"
@@ -5719,7 +6057,7 @@ async function assertTaskRoute(tabId, bvid, context) {
             : current?.tid && String(current.tid) !== String(context.tid || 1) ? "PART_CHANGED"
             : current?.navigationId === context.navigationId && !current.switching ? "IDENTITY_CONFLICT" : "NAVIGATION_CANCELLED";
         await recordIdentityRecovery(tabId, {
-            task: "summary", entry: context.entry, result, bvid, cid: context.cid, tid: context.tid,
+            task, entry: context.entry, result, bvid, cid: context.cid, tid: context.tid,
             currentBvid: current?.bvid, currentPart: current?.tid, pageCid: current?.cid,
             playerCid: current?.playerCid, navigationChanged: current?.navigationId !== context.navigationId
         });
@@ -5748,7 +6086,13 @@ async function executeTasksForTab(tabId, tasks, force, taskContext = {}, request
         activeCid: Number(tabState?.activeCid || 0),
         activeTid: String(tabState?.activeTid || "")
     });
-    const resolvedSettings = settingsOverride || await getResolvedSettings();
+    let resolvedSettings = settingsOverride || await getResolvedSettings();
+    if (tasks.includes("summary")) {
+        resolvedSettings = { ...resolvedSettings, promptSettings: globalThis.BilitatoPartCache.videoPrompt(
+            resolvedSettings.promptSettings, tabState, requestIdentity.bvid, requestIdentity.cid) };
+        taskContext.summaryFormat = getSummaryFormat(resolvedSettings);
+        requestIdentity.summaryFormat = taskContext.summaryFormat;
+    }
     const hydrateTasks = [...new Set([
         ...tasks,
         ...(tasks.some((task) => ["summary", "segments", "rumors"].includes(task)) ? ["subtitle"] : [])
@@ -5803,11 +6147,15 @@ async function executeTasksForTab(tabId, tasks, force, taskContext = {}, request
 async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {}) {
     settings = customSessionSettings(settings);
     const identity = resolvePartContext(bvid, taskContext);
+    if (task === "summary") identity.summaryFormat = getSummaryFormat(settings);
     if (!force) {
         await hydrateCloudCacheIfNeeded(bvid, [task], settings, identity);
     }
     const rawCache = await getCache(bvid);
-    const cache = getPartCacheForContext(rawCache, bvid, identity);
+    const part = getPartCacheForContext(rawCache, bvid, identity);
+    const cache = task === "summary" && part
+        ? globalThis.BilitatoPartCache.projectSummaryFormat(part, identity.summaryFormat)
+        : part;
     if (task === "summary" && taskContext.asrSummaryDiagnosticId) {
         await recordAsrSummaryCacheSelection(tabId, bvid, taskContext, cache, rawCache);
     }
@@ -5825,7 +6173,7 @@ async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {
         throw error;
     }
     if (!force && cache?.[task]) return cache[task];
-    const key = `${identity.partKey || bvid}|${task}|${cache.rawHash || ""}|${cache.updatedAt || 0}`;
+    const key = `${identity.partKey || bvid}|${task}|${identity.summaryFormat || ""}|${cache.rawHash || ""}|${cache.updatedAt || 0}`;
     const startedAt = Date.now();
     const taskId = String(taskContext?.sentryTaskId || "").trim() || createUsageTaskId(task);
     const usageTaskContext = {
@@ -5857,6 +6205,7 @@ async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {
             tid: identity.tid,
             partCount: identity.partCount,
             [task]: result,
+            ...(task === "summary" ? { summaryFormat: identity.summaryFormat } : {}),
             ...buildTaskSourcePatch([task], "local"),
             updatedAt: Date.now()
         });
@@ -5926,11 +6275,13 @@ async function runSingleTask(tabId, bvid, task, force, settings, taskContext = {
 
 async function runSummarySegmentsTasks(tabId, bvid, force, settings, taskContext = {}) {
     const identity = resolvePartContext(bvid, taskContext);
+    identity.summaryFormat = getSummaryFormat(settings);
     if (!force) {
         await hydrateCloudCacheIfNeeded(bvid, ["summary", "segments"], settings, identity);
     }
     const rawCache = await getCache(bvid);
-    const cache = getPartCacheForContext(rawCache, bvid, identity);
+    const part = getPartCacheForContext(rawCache, bvid, identity);
+    const cache = part ? globalThis.BilitatoPartCache.projectSummaryFormat(part, identity.summaryFormat) : null;
     if (taskContext.asrSummaryDiagnosticId) {
         await recordAsrSummaryCacheSelection(tabId, bvid, taskContext, cache, rawCache);
     }
@@ -5950,7 +6301,7 @@ async function runSummarySegmentsTasks(tabId, bvid, force, settings, taskContext
             segments: { ok: true, data: cache.segments, error: null }
         };
     }
-    const key = `${identity.partKey || bvid}|summary_segments|${cache.rawHash || ""}|${cache.updatedAt || 0}`;
+    const key = `${identity.partKey || bvid}|summary_segments|${identity.summaryFormat}|${cache.rawHash || ""}|${cache.updatedAt || 0}`;
     const startedAt = Date.now();
     const taskId = String(taskContext?.sentryTaskId || "").trim() || createUsageTaskId("summary_segments_merged");
     const usageTaskContext = {
@@ -5966,6 +6317,7 @@ async function runSummarySegmentsTasks(tabId, bvid, force, settings, taskContext
         cid: identity.cid,
         tid: identity.tid,
         partCount: identity.partCount,
+        summaryFormat: identity.summaryFormat,
         summaryDraft: null,
         updatedAt: Date.now()
     });
@@ -6011,7 +6363,7 @@ async function runSummarySegmentsTasks(tabId, bvid, force, settings, taskContext
         scheduleAutomaticMap(tabId, identity);
     }
     const cloudPatch = {};
-    if (results?.summary?.ok) cloudPatch.summary = results.summary.data;
+    if (results?.summary?.ok && identity.summaryFormat === "classic") cloudPatch.summary = results.summary.data;
     if (results?.segments?.ok) cloudPatch.segments = results.segments.data;
     if (Object.keys(cloudPatch).length) {
         const summarySettings = getSettingsForTaskResult(settings, usageTaskContext, "summary");
@@ -6392,12 +6744,67 @@ async function runChatForPort(port, msg) {
     }
 }
 
+function summaryRequestTimeout(prompt, task) {
+    return task === "summary_segments_merged" || prompt.length > 36000 ? EFFICIENCY_TASK_TIMEOUT_MS : TASK_TIMEOUT_MS;
+}
+
+async function requestFullSubtitle(settings, prompt, subtitle, options, onDelta) {
+    const { component, taskContext, bvid, tabId } = options;
+    const controller = new AbortController();
+    const unregister = registerTabAbortController(tabId, controller);
+    const cache = taskContext?.subtitleSnapshot || {};
+    const send = async (task, content, primary) => {
+        if (controller.signal.aborted) throw createUserAbortedError();
+        const messages = [{ role: "user", content }];
+        const timeout = summaryRequestTimeout(content, task);
+        const requestOptions = { ...options, component: task, fullSubtitle: true };
+        const response = primary && onDelta
+            ? await callAIWithTimeoutStream(settings, messages, timeout, onDelta, null, requestOptions)
+            : await callAIWithTimeout(settings, messages, timeout, requestOptions);
+        if (controller.signal.aborted) throw createUserAbortedError();
+        return response;
+    };
+    try {
+        const result = await requestSummaryInput({
+            component, prompt, subtitle, send,
+            onSplit: text => {
+                if (!tabId) return;
+                const notice = { action: "SHOW_TOAST", text, tabId, bvid, cid: taskContext?.cid, durationMs: 6000 };
+                void chrome.tabs.sendMessage(tabId, notice).catch(() => {});
+                void chrome.runtime.sendMessage(notice).catch(() => {});
+            },
+            isTruncated: response => isOutputLengthFinishReason(response.responseMeta),
+            parseSegments: (text, merged) => {
+                const json = merged ? extractProtocolSection(text, "<<<SEGMENTS_START>>>", "<<<SEGMENTS_END>>>").content : text;
+                return getSegmentCandidateList(parseSegmentsJSON(json, settings));
+            },
+            readSummary: (text, merged) => sanitizeSummaryOutput(merged
+                ? extractProtocolSection(text, "<<<SUMMARY_START>>>", "<<<SUMMARY_END>>>").content : text),
+            makeSummaryPrompt: (notes, ids) => buildPrompt({
+                type: "summary",
+                subtitle: ids.map(id => `#${id} 可引用`).join("\n") + "\n【各段笔记】\n" + notes,
+                mode: settings.promptSettings?.mode || "guided",
+                guided: settings.promptSettings?.guided || {},
+                customPrompts: settings.promptSettings?.custom || {},
+                taskContext: { ...taskContext, noSubtitleTimestamps: isNoTimestampSubtitleCache(cache) }
+            }) + "\n汇总各段笔记，删除重复，保留原始引用；引用只可复制笔记已有的〔#编号〕，禁止使用笔记序号。"
+        });
+        if (component === "summary" && isOutputLengthFinishReason(result.responseMeta)
+            && !shouldDisableDeepSeekV4ThinkingForRetry(settings, result)) {
+            throw createSummaryTruncatedError({ settings, bvid, source: "summary_output_limit", aiRes: result });
+        }
+        return result;
+    } finally {
+        unregister();
+    }
+}
+
 async function requestTaskResult(bvid, task, settings, taskContext = {}) {
     const cache = taskContext.subtitleSnapshot || getPartCacheForContext(await getCache(bvid), bvid, taskContext);
     if (!cache) throw createMissingSubtitleError();
     const subtitlePayloadOptions = task === "segments"
         ? { purpose: "segments", mode: "quality" }
-        : { purpose: "general" };
+        : { purpose: task === "summary" ? "summary" : "general" };
     const subtitleText = getSubtitlePayload(cache, subtitlePayloadOptions);
     if (task === "summary") await recordAsrSummaryTaskStage(taskContext.tabId, bvid, taskContext, "summary_payload", {
         subtitleChars: subtitleText.length
@@ -6507,12 +6914,10 @@ async function requestTaskResult(bvid, task, settings, taskContext = {}) {
             });
         }
     }
-    let aiRes = await callAIWithTimeout(settings, [{ role: "user", content: prompt }], TASK_TIMEOUT_MS, {
-        tabId: taskContext.tabId,
-        taskContext,
-        component: task,
-        bvid
-    });
+    const options = { tabId: taskContext.tabId, taskContext, component: task, bvid };
+    let aiRes = task === "summary" || task === "segments"
+        ? await requestFullSubtitle(settings, prompt, segmentPromptPlan?.subtitleText || subtitleText, options)
+        : await callAIWithTimeout(settings, [{ role: "user", content: prompt }], TASK_TIMEOUT_MS, options);
     logAI.info("ai_request_success", {
         bvid,
         task,
@@ -6776,7 +7181,7 @@ function isLikelyContextTooLongError(error) {
 
 function isOutputLengthFinishReason(responseMeta = {}) {
     const reason = String(responseMeta?.finishReason || "").trim().toLowerCase();
-    return ["length", "max_tokens", "max_output_tokens", "max_tokens_reached", "token_limit"].includes(reason);
+    return ["length", "max_tokens", "max_output_tokens", "max_tokens_reached", "token_limit", "max_completion_tokens"].includes(reason);
 }
 
 function getDeepSeekV4RetryDiagnostics(response = {}) {
@@ -6819,6 +7224,7 @@ function buildDeepSeekV4RetrySettings(settings = {}, response = {}) {
 function isLikelyTruncatedSegmentOutput(text, metrics = {}, responseMeta = {}) {
     const value = String(text || "").trim();
     if (isOutputLengthFinishReason(responseMeta)) return true;
+    if (responseMeta?.chunked) return false;
     const outputTokens = Number(metrics?.outputTokens || metrics?.output_tokens || 0);
     const maxOutputTokens = Number(metrics?.maxOutputTokens || 4096);
     if (outputTokens >= Math.max(1, maxOutputTokens - 96)) return true;
@@ -7014,6 +7420,13 @@ function createSummaryTruncatedError({ settings, bvid, mode, source, aiRes } = {
     );
 }
 
+function requireCompleteSummary(aiRes, streamedText = "") {
+    if (isOutputLengthFinishReason(aiRes.responseMeta)) {
+        throw createAppError("SUMMARY_OUTPUT_TRUNCATED", "总结输出被截断，请缩短总结或更换模型");
+    }
+    return sanitizeSummaryOutput(aiRes.text || streamedText);
+}
+
 async function retryEmptySummaryOnce({ settings, prompt, tabId, bvid, mode, requestStream = false, taskContext = {}, initialAIResponse = null, initialDurationMs = 0 }) {
     const retrySettings = buildDeepSeekV4RetrySettings(settings, initialAIResponse);
     const thinkingDisabledForRetry = retrySettings !== settings;
@@ -7038,10 +7451,10 @@ async function retryEmptySummaryOnce({ settings, prompt, tabId, bvid, mode, requ
         let streamedSummaryText = "";
         const messages = [{ role: "user", content: prompt }];
         const aiRes = requestStream
-            ? await callAIWithTimeoutStream(requestSettings, messages, TASK_TIMEOUT_MS, (delta) => {
+            ? await callAIWithTimeoutStream(requestSettings, messages, summaryRequestTimeout(prompt, "summary"), (delta) => {
                 streamedSummaryText += String(delta || "");
             }, null, { tabId, taskContext, component: "summary", bvid, ...requestOptions })
-            : await callAIWithTimeout(requestSettings, messages, TASK_TIMEOUT_MS, {
+            : await callAIWithTimeout(requestSettings, messages, summaryRequestTimeout(prompt, "summary"), {
                 tabId,
                 taskContext,
                 component: "summary",
@@ -7050,7 +7463,7 @@ async function retryEmptySummaryOnce({ settings, prompt, tabId, bvid, mode, requ
             });
         return {
             aiRes,
-            summaryText: sanitizeSummaryOutput(aiRes.text || streamedSummaryText)
+            summaryText: requireCompleteSummary(aiRes, streamedSummaryText)
         };
     };
     if (!thinkingDisabledForRetry && isModelScopeStoppedEmptySummary(settings, initialAIResponse)) {
@@ -7086,7 +7499,7 @@ async function retryEmptySummaryOnce({ settings, prompt, tabId, bvid, mode, requ
                 }
             );
             if (fallbackResult) {
-                const summaryText = sanitizeSummaryOutput(fallbackResult.text);
+                const summaryText = requireCompleteSummary(fallbackResult);
                 await recordSummaryRetryDebugState(tabId, {
                     status: "recovered",
                     stage: "recovered",
@@ -7279,8 +7692,8 @@ async function ensureOffscreenDocument() {
             if (chrome.offscreen?.createDocument) {
                 await chrome.offscreen.createDocument({
                     url: OFFSCREEN_DOCUMENT_PATH,
-                    reasons: ["WORKERS"],
-                    justification: "Use ffmpeg workers to split oversized audio before Groq transcription"
+                    reasons: ["WORKERS", "BLOBS"],
+                    justification: "Split audio with FFmpeg and create verified media blobs for downloads"
                 });
                 return;
             }
@@ -7454,7 +7867,7 @@ async function requestOffscreenGroqChunkTranscription(payload = {}) {
         throw createAppError(
             response?.code || "ASR_CHUNKING_FAILED",
             response?.error || "音轨切片失败，请稍后重试",
-            { status: response?.status, retryAfterSec: response?.retryAfterSec }
+            { status: response?.status, retryAfterSec: response?.retryAfterSec, asrTiming: response?.asrTiming }
         );
     }
     return response.result || {};
@@ -7479,6 +7892,7 @@ async function handleOffscreenChunkProgress(payload = {}) {
     const chunkCount = Math.max(chunkIndex, Number(payload?.chunkCount || chunkIndex));
     if (!tabId || !bvid) return;
     const navigationId = String(payload.navigationId || "");
+    await assertTaskRoute(tabId, bvid, payload, "transcribe");
     const progress = 62 + Math.min(24, Math.round((chunkIndex / Math.max(1, chunkCount)) * 24));
     const rangeText = `${formatPlaybackTime(Number(payload?.startSec || 0))}-${formatPlaybackTime(Number(payload?.endSec || 0))}`;
     await updateTabState(tabId, { transcriptionProgress: progress, updatedAt: Date.now() }, navigationId);
@@ -7567,7 +7981,7 @@ async function recordAsrChunkingDebugState(tabId, diagnostics = null, navigation
 
 function buildPrimarySegmentsPrompt({ settings, cache, subtitleText, mode, guided, customPrompts, taskContext, promptTaskContext, forceFull = false }) {
     if (!forceFull && shouldUseCompactSegmentsFirst(settings)) {
-        const compactSubtitle = buildCompactSegmentsSubtitlePayload(cache, MAX_SEGMENTS_SUBTITLE_CHARS) || subtitleText;
+        const compactSubtitle = buildCompactSegmentsSubtitlePayload(cache) || subtitleText;
         return {
             prompt: buildCompactSegmentsPrompt({ subtitle: compactSubtitle, taskContext: promptTaskContext }),
             subtitleText: compactSubtitle,
@@ -7582,7 +7996,7 @@ function buildPrimarySegmentsPrompt({ settings, cache, subtitleText, mode, guide
 }
 
 async function retrySegmentsWithCompactPrompt({ tabId, bvid, cache, settings, taskContext, mode, originalError, disableModelFallback = false }) {
-    const compactSubtitle = buildCompactSegmentsSubtitlePayload(cache, MAX_SEGMENTS_SUBTITLE_CHARS);
+    const compactSubtitle = buildCompactSegmentsSubtitlePayload(cache);
     if (!compactSubtitle) throw originalError || createSegmentsParseError("");
     const promptTaskContext = { ...taskContext, noSubtitleTimestamps: isNoTimestampSubtitleCache(cache) };
     const compactPrompt = buildCompactSegmentsPrompt({ subtitle: compactSubtitle, taskContext: promptTaskContext });
@@ -7598,7 +8012,7 @@ async function retrySegmentsWithCompactPrompt({ tabId, bvid, cache, settings, ta
             prompt_chars: compactPrompt.length
         }
     });
-    const aiRes = await callAIWithTimeout(settings, [{ role: "user", content: compactPrompt }], TASK_TIMEOUT_MS, {
+    const aiRes = await requestFullSubtitle(settings, compactPrompt, compactSubtitle, {
         tabId,
         taskContext,
         component: "segments",
@@ -7660,7 +8074,7 @@ async function retrySegmentsWithCompactPrompt({ tabId, bvid, cache, settings, ta
             purpose: "segments",
             mode,
             payload_chars: compactSubtitle.length,
-            max_chars: MAX_SEGMENTS_SUBTITLE_CHARS,
+            max_chars: null,
             no_timestamp: isNoTimestampSubtitleCache(cache),
             raw_count: Array.isArray(cache?.rawSubtitle) ? cache.rawSubtitle.length : 0,
             processed_count: Array.isArray(cache?.processedSubtitle) ? cache.processedSubtitle.length : 0
@@ -7804,7 +8218,7 @@ async function retrySegmentsWithPrimaryPrompt({
             compact_segments: !!segmentPromptPlan.compact
         }
     });
-    const aiRes = await callAIWithTimeout(settings, [{ role: "user", content: segmentPromptPlan.prompt }], TASK_TIMEOUT_MS, { tabId, taskContext, component: "segments", bvid });
+    const aiRes = await requestFullSubtitle(settings, segmentPromptPlan.prompt, segmentPromptPlan.subtitleText, { tabId, taskContext, component: "segments", bvid });
     const parsed = isLikelyTruncatedSegmentOutput(aiRes.text, aiRes.metrics, aiRes.responseMeta)
         ? null
         : parseSegmentsJSON(aiRes.text, settings);
@@ -8199,7 +8613,9 @@ async function setTaskStatusMap(tabId, statusMap, lastError = "", errorMap = {},
         const partState = getTaskStateForPart(current, identity);
         const taskStatus = { ...partState.taskStatus };
         const taskErrors = { ...partState.taskErrors };
-        const tasks = Object.keys(statusMap || {}).filter((task) => !options.onlyProcessing || taskStatus[task] === "processing");
+        const tasks = Object.keys(statusMap || {}).filter((task) =>
+            (!options.onlyProcessing || taskStatus[task] === "processing")
+            && (task !== "summary" || isCurrentSummaryTask(partState, partContext)));
         if (!tasks.length) return;
         for (const task of tasks) {
             const status = statusMap[task];
@@ -8217,7 +8633,7 @@ async function setTaskStatusMap(tabId, statusMap, lastError = "", errorMap = {},
                 delete taskErrors[task];
             }
         }
-        await writeTaskStateForPart(tabId, current, identity, { taskStatus, taskErrors, taskRetryState: partState.taskRetryState, lastError });
+        await writeTaskStateForPart(tabId, current, identity, { ...partState, taskStatus, taskErrors, lastError });
     });
 }
 
@@ -8238,7 +8654,9 @@ async function finalizeSummarySegmentsTaskState(tabId, bvid, results, partContex
         }
     }
     if (Object.keys(statusMap).length) {
-        await setTaskStatusMap(tabId, statusMap, lastError, errorMap, resolvePartContext(bvid, partContext));
+        await setTaskStatusMap(tabId, statusMap, lastError, errorMap, {
+            ...resolvePartContext(bvid, partContext), summaryFormat: partContext.summaryFormat
+        });
         await flushTabStateNow(tabId);
     }
 }
@@ -8263,6 +8681,8 @@ async function applySummarySegmentsResults(tabId, bvid, results, options = {}) {
     let lastError = "";
 
     if (summaryResult) {
+        cachePatch.summaryFormat = options.taskContext?.summaryFormat || "classic";
+        identity.summaryFormat = cachePatch.summaryFormat;
         if (summaryResult.ok) {
             cachePatch.summary = String(summaryResult.data || "");
             cachePatch.summaryDraft = null;
@@ -8305,7 +8725,7 @@ async function applySummarySegmentsResults(tabId, bvid, results, options = {}) {
 async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskContext = {}) {
     const cache = taskContext.subtitleSnapshot || getPartCacheForContext(await getCache(bvid), bvid, taskContext);
     if (!cache) throw createMissingSubtitleError();
-    const summarySubtitleOptions = { purpose: "general" };
+    const summarySubtitleOptions = { purpose: "summary" };
     const segmentsSubtitleOptions = { purpose: "segments", mode: "quality" };
     const summarySubtitleText = getSubtitlePayload(cache, summarySubtitleOptions);
     const segmentsSubtitleText = getSubtitlePayload(cache, segmentsSubtitleOptions);
@@ -8320,6 +8740,7 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
     const guided = settings.promptSettings?.guided || {};
     const customPrompts = settings.promptSettings?.custom || {};
     const results = createSummarySegmentsResult();
+    const draftKey = `${SUMMARY_DRAFT_STORAGE_PREFIX}${normalizeBvid(bvid)}::${taskContext.summaryFormat}`;
     function writeStreamingSummaryPartial(text, state, forceWrite = false) {
         const value = sanitizeSummaryOutput(text);
         if (!value) return;
@@ -8328,6 +8749,7 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
         state.lastText = value;
         const draft = {
             taskId: String(taskContext?.usageTaskId || taskContext?.sentryTaskId || ""),
+            summaryFormat: taskContext.summaryFormat,
             attempt: 1,
             text: value,
             updatedAt: now,
@@ -8339,6 +8761,7 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
             state.lastNotifyAt = now;
             const message = {
                 action: "SUMMARY_STREAM_UPDATE",
+                summaryFormat: draft.summaryFormat,
                 bvid: draft.bvid,
                 cid: draft.cid,
                 tid: draft.tid,
@@ -8349,7 +8772,7 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
         }
         if (!forceWrite && now - Number(state.lastPersistAt || 0) >= SUMMARY_DRAFT_PERSIST_INTERVAL_MS) {
             state.lastPersistAt = now;
-            const key = `${SUMMARY_DRAFT_STORAGE_PREFIX}${draft.bvid}`;
+            const key = draftKey;
             void chrome.storage.local.set({ [key]: draft }).catch((error) => {
                 logCache.debug("summary_draft_persist_failed", {
                     key,
@@ -8363,13 +8786,15 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
         if (!normalizedBvid) return;
         const message = {
             action: "SUMMARY_STREAM_CLEAR",
+            summaryFormat: taskContext.summaryFormat,
+            taskId: String(taskContext?.usageTaskId || taskContext?.sentryTaskId || ""),
             bvid: normalizedBvid,
             cid: Number(taskContext.cid || 0),
             tid: String(taskContext.tid || "")
         };
         void chrome.tabs.sendMessage(tabId, message).catch(() => {});
         void chrome.runtime.sendMessage(message).catch(() => {});
-        void chrome.storage.local.remove(`${SUMMARY_DRAFT_STORAGE_PREFIX}${normalizedBvid}`).catch(() => {});
+        void chrome.storage.local.remove(draftKey).catch(() => {});
     }
     const summaryExists = !force && String(cache?.summary || "").trim();
     const segmentsExists = !force && Array.isArray(cache?.segments) && cache.segments.length > 0;
@@ -8417,12 +8842,12 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
                 });
                 let streamedSummaryText = "";
                 const partialState = { lastNotifyAt: 0, lastPersistAt: 0, lastText: "" };
-                let aiRes = await callAIWithTimeoutStream(settings, [{ role: "user", content: summaryPrompt }], TASK_TIMEOUT_MS, (delta) => {
+                let aiRes = await requestFullSubtitle(settings, summaryPrompt, summarySubtitleText, { tabId, taskContext, component: "summary", bvid }, (delta) => {
                     const chunk = String(delta || "");
                     if (!chunk) return;
                     streamedSummaryText += chunk;
                     writeStreamingSummaryPartial(streamedSummaryText, partialState, false);
-                }, null, { tabId, taskContext, component: "summary", bvid });
+                });
                 let summaryText = sanitizeSummaryOutput(aiRes.text || streamedSummaryText);
                 if (!summaryText || shouldDisableDeepSeekV4ThinkingForRetry(settings, aiRes)) {
                     const retried = await retryEmptySummaryOnce({
@@ -8530,7 +8955,7 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
                     mode: "quality",
                     message: segmentPromptPlan.compact ? "保守 Prompt 主请求生成中" : "原 Prompt 主请求生成中"
                 }, "开始 quality 分段主请求", { resetEvents: true });
-                const aiRes = await callAIWithTimeout(settings, [{ role: "user", content: segmentsPrompt }], TASK_TIMEOUT_MS, { tabId, taskContext, component: "segments", bvid });
+                const aiRes = await requestFullSubtitle(settings, segmentsPrompt, effectiveSegmentsSubtitleText, { tabId, taskContext, component: "segments", bvid });
                 initialAttemptDurationMs = aiRes.metrics?.latencyMs || 0;
                 await recordSegmentsDebugState(tabId, {
                     status: "running",
@@ -8631,7 +9056,7 @@ async function runSummarySegmentsInQuality(tabId, bvid, force, settings, taskCon
                             purpose: "segments",
                             mode: "quality",
                             payload_chars: effectiveSegmentsSubtitleText.length,
-                            max_chars: MAX_SEGMENTS_SUBTITLE_CHARS,
+                            max_chars: null,
                             no_timestamp: isNoTimestampSubtitleCache(cache),
                             raw_count: Array.isArray(cache?.rawSubtitle) ? cache.rawSubtitle.length : 0,
                             processed_count: Array.isArray(cache?.processedSubtitle) ? cache.processedSubtitle.length : 0
@@ -8801,7 +9226,7 @@ async function runSummarySegmentsInEfficiency(tabId, bvid, force, settings, task
                 pref_mode: settings.prefMode || ""
             }
         });
-        const aiRes = await callAIWithTimeoutStream(settings, [{ role: "user", content: prompt }], EFFICIENCY_TASK_TIMEOUT_MS, (delta) => {
+        const aiRes = await requestFullSubtitle(settings, prompt, subtitleText, { tabId, taskContext, component: "summary_segments_merged", bvid }, (delta) => {
             if (!firstChunkMs) {
                 firstChunkMs = Date.now() - requestStartedAt;
                 logAI.info("ai_first_chunk", {
@@ -8824,9 +9249,12 @@ async function runSummarySegmentsInEfficiency(tabId, bvid, force, settings, task
             summaryApplied = true;
             results.summary = { ok: true, data: summaryText, error: null };
             summaryApplyPromise = applySummarySegmentsResults(tabId, bvid, { summary: results.summary }, { keepProcessingTasks: ["segments"], taskContext });
-        }, null, { tabId, taskContext, component: "summary_segments_merged", bvid });
+        });
         await summaryApplyPromise;
-        const fullText = String(streamBuffer || aiRes.text || "");
+        const fullText = String(aiRes.responseMeta?.chunked ? aiRes.text : streamBuffer || aiRes.text || "");
+        if (isOutputLengthFinishReason(aiRes.responseMeta) && !extractProtocolSection(fullText, "<<<SUMMARY_START>>>", "<<<SUMMARY_END>>>").found) {
+            throw createSummaryTruncatedError({ settings, bvid, mode: "efficiency", source: "merged_summary_output_limit", aiRes });
+        }
         logAI.debug("ai_stream_buffer_summary", {
             bvid,
             task: "summary_segments_merged",
@@ -9054,7 +9482,7 @@ async function runSummarySegmentsInEfficiency(tabId, bvid, force, settings, task
                         merged_output_chars: fullText.length
                     }
                 });
-                const fallbackRes = await callAIWithTimeout(settings, [{ role: "user", content: fallbackPrompt }], TASK_TIMEOUT_MS, { tabId, taskContext, component: "segments", bvid });
+                const fallbackRes = await requestFullSubtitle(settings, fallbackPrompt, subtitleText, { tabId, taskContext, component: "segments", bvid });
                 fallbackRecoveryMetrics = fallbackRes.metrics || {};
                 const parsed = isLikelyTruncatedSegmentOutput(fallbackRes.text, fallbackRes.metrics, fallbackRes.responseMeta)
                     ? null
@@ -9329,12 +9757,11 @@ function formatSubtitleClock(totalSeconds) {
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-function buildIndexedRawSubtitlePayload(cache, maxChars = MAX_SUBTITLE_CHARS) {
+function buildIndexedRawSubtitlePayload(cache) {
     const raw = Array.isArray(cache?.rawSubtitle) ? cache.rawSubtitle : [];
     if (!raw.length) return "";
     const noTimestamp = isNoTimestampSubtitleCache(cache);
     const lines = [];
-    let usedChars = 0;
     for (let index = 0; index < raw.length; index += 1) {
         const item = raw[index] || {};
         const content = String(item.content ?? item.text ?? "").replace(/\s+/g, " ").trim();
@@ -9348,9 +9775,7 @@ function buildIndexedRawSubtitlePayload(cache, maxChars = MAX_SUBTITLE_CHARS) {
                 : `[${formatSubtitleClock(start)}]`;
             line = `#${index} ${time} ${content}`;
         }
-        if (usedChars + line.length + 1 > maxChars) break;
         lines.push(line);
-        usedChars += line.length + 1;
     }
     return lines.join("\n");
 }
@@ -9448,28 +9873,17 @@ function buildRawAdEvidencePayload(cache, maxChars = 8000) {
     return lines.join("\n").slice(0, maxChars);
 }
 
-function buildCompactSegmentsSubtitlePayload(cache, maxChars = MAX_SEGMENTS_SUBTITLE_CHARS) {
-    const raw = Array.isArray(cache?.rawSubtitle) ? cache.rawSubtitle : [];
-    if (!raw.length) return "";
+function buildCompactSegmentsSubtitlePayload(cache) {
+    const raw = getChineseSubtitleCache(cache)?.rawSubtitle;
+    if (!Array.isArray(raw) || !raw.length) return "";
     const lines = [];
-    let usedChars = 0;
     for (let index = 0; index < raw.length; index += 1) {
         const item = raw[index] || {};
-        const content = String(item.content ?? item.text ?? "").trim().replace(/\s+/g, " ").slice(0, 56);
+        const content = String(item.content ?? item.text ?? "").trim().replace(/\s+/g, " ");
         if (!content) continue;
-        const line = `#${index} ${content}`;
-        if (usedChars + line.length + 1 > maxChars) {
-            const lastIndex = raw.length - 1;
-            if (index < lastIndex) {
-                const last = raw[lastIndex] || {};
-                const lastContent = String(last.content ?? last.text ?? "").trim().replace(/\s+/g, " ").slice(0, 56);
-                if (lastContent) lines.push(`#${lastIndex} ${lastContent}`);
-            }
-            break;
-        }
-        lines.push(line);
-        usedChars += line.length + 1;
+        lines.push(`#${index} ${content}`);
     }
+    if (!lines.length) return "";
     return [
         "【分段与广告逐句字幕（极简）】",
         "说明：每行开头 #数字 是 line_id。请只用这些 line_id 输出 start_line/end_line；不要逐句分段。",
@@ -9479,7 +9893,7 @@ function buildCompactSegmentsSubtitlePayload(cache, maxChars = MAX_SEGMENTS_SUBT
 
 function getSegmentsSubtitlePayload(cache, options = {}) {
     const mode = String(options?.mode || "efficiency");
-    const indexedRawText = buildIndexedRawSubtitlePayload(cache, MAX_SEGMENTS_SUBTITLE_CHARS);
+    const indexedRawText = buildIndexedRawSubtitlePayload(cache);
     if (indexedRawText) {
         if (isNoTimestampSubtitleCache(cache)) {
             return [
@@ -9487,20 +9901,21 @@ function getSegmentsSubtitlePayload(cache, options = {}) {
                 "说明：每行开头的 #数字 是 line_id。本字幕没有真实 start/end 秒数，禁止把所有行当作 00:00；普通分段和广告识别都必须基于 line_id。",
                 "输出时 start_line/end_line/ad_start_line/ad_end_line 必须来自这些 #编号；start/end 可填写对应行号作为兼容字段，系统会按 line_id 生成无时间轴分段。",
                 indexedRawText
-            ].join("\n").slice(0, MAX_SEGMENTS_SUBTITLE_CHARS);
+            ].join("\n");
         }
         return [
             "【分段与广告逐句字幕】",
             "说明：每行开头的 #数字 是 line_id。普通分段和广告识别都必须基于这些逐句字幕；广告段必须输出 ad_start_line/ad_end_line，值必须来自这些 #编号。",
             indexedRawText
-        ].join("\n").slice(0, MAX_SEGMENTS_SUBTITLE_CHARS);
+        ].join("\n");
     }
-    return buildRawSubtitlePayload(cache, MAX_SEGMENTS_SUBTITLE_CHARS);
+    return buildProcessedSubtitlePayload(cache, Infinity);
 }
 
 function getSubtitlePayload(cache, options = {}) {
     const aiCache = getChineseSubtitleCache(cache);
     if (options?.purpose === "segments") return getSegmentsSubtitlePayload(aiCache, options);
+    if (options?.purpose === "summary") return buildIndexedRawSubtitlePayload(aiCache) || buildProcessedSubtitlePayload(aiCache, Infinity);
     const processedText = buildProcessedSubtitlePayload(aiCache);
     if (processedText) return processedText;
     return buildRawSubtitlePayload(aiCache);
@@ -9512,13 +9927,13 @@ function getSubtitlePayloadMeta(cache, text, options = {}) {
     const mode = String(options?.mode || "");
     const noTimestamp = isNoTimestampSubtitleCache(cache);
     const adEvidenceText = options?.purpose === "segments" ? buildRawAdEvidencePayload(cache, 8000) : "";
-    const maxChars = options?.purpose === "segments" ? MAX_SEGMENTS_SUBTITLE_CHARS : MAX_SUBTITLE_CHARS;
+    const maxChars = ["summary", "segments"].includes(options?.purpose) ? null : MAX_SUBTITLE_CHARS;
     const payloadLines = String(text || "").split("\n");
     const indexedLines = payloadLines
-        .map((line) => String(line || "").match(/^#(\d+)\s+\[([^\]]+)\]/))
+        .map((line) => String(line || "").match(/^#(\d+)\s+(?:\[([^\]]+)\])?/))
         .filter(Boolean);
     const lastIndexedLine = indexedLines.length ? indexedLines[indexedLines.length - 1] : null;
-    const source = options?.purpose === "segments"
+    const source = options?.purpose === "summary" && indexedLines.length ? "raw_indexed_summary" : options?.purpose === "segments"
         ? (rawCount ? "raw_indexed_full_segments_diagnostic" : "none")
         : (processedCount ? "processed" : (rawCount ? "raw_indexed" : "none"));
     return {
@@ -9535,7 +9950,7 @@ function getSubtitlePayloadMeta(cache, text, options = {}) {
         indexed_line_count: indexedLines.length,
         last_indexed_line_id: lastIndexedLine ? Number(lastIndexedLine[1]) : null,
         last_indexed_time: lastIndexedLine ? String(lastIndexedLine[2] || "") : "",
-        truncated: String(text || "").length >= maxChars
+        truncated: maxChars !== null && String(text || "").length >= maxChars
     };
 }
 
@@ -10130,6 +10545,7 @@ async function runAIRequestWith429Backoff(settings, options, runAttempt) {
     }, {
         delaysMs: isGeminiRetryAfterFlow ? [0] : (isModelScopeRetryFlow ? [2000] : undefined),
         shouldRetry: (error) => {
+            if (classifyProvider429Error(error) === "credit_balance_exhausted") return false;
             if (provider === "modelscope" && shouldUseImmediateModelScopeFallback(error)) return false;
             if (isGeminiRetryAfterFlow) return resolveProviderRetryAfterMs(error) > 0;
             return true;
@@ -10232,6 +10648,7 @@ async function callAIWithTimeout(settings, messages, timeoutMs, options = {}) {
         return await runRequest(settings);
     } catch (error) {
         options.mapSignal?.throwIfAborted();
+        if (options.fullSubtitle && isSummaryInputOverflow(error)) throw error;
         const fallbackResult = await tryModelScopeFallback(settings, options, error, (fallbackSettings) => {
             options.mapProgress?.(error.code === "AI_RESPONSE_TIMEOUT"
                 ? "主模型响应超时，正在使用备用模型" : "主模型暂不可用，正在使用备用模型");
@@ -10308,6 +10725,7 @@ async function callAIWithTimeoutOnce(settings, messages, timeoutMs, options = {}
         const requestTiming = timing.snapshot();
         const latencyMs = requestTiming.providerRequestMs || 0;
         const tokenInfo = resolveTokenInfo(res.usage, res.text, messages);
+        recordLocalModelUsage(options.component, settings.model, res.usage, latencyMs);
         const rateLimitInfo = resolveRateLimitInfo(settings, res.headers);
         void rememberModelScopeRateLimit(settings, rateLimitInfo);
         logAI.debug("provider_response", {
@@ -10410,6 +10828,7 @@ async function callAIWithTimeoutStream(settings, messages, timeoutMs, onDelta, e
         return await runRequest(settings);
     } catch (error) {
         if (emittedChars > 0 || externalController?.signal?.aborted) throw error;
+        if (options.fullSubtitle && isSummaryInputOverflow(error)) throw error;
         const fallbackResult = await tryModelScopeFallback(settings, options, error, (fallbackSettings) => runRequest(
             fallbackSettings,
             { ...options, disableModelFallback: true, disableProvider429Retry: true }
@@ -10538,6 +10957,7 @@ async function callAIWithTimeoutStreamOnce(settings, messages, timeoutMs, onDelt
         const requestTiming = timing.snapshot();
         const latencyMs = requestTiming.providerRequestMs || 0;
         const tokenInfo = resolveTokenInfo(res.usage, res.text, messages);
+        recordLocalModelUsage(options.component, settings.model, res.usage, latencyMs);
         const rateLimitInfo = resolveRateLimitInfo(settings, res.headers);
         void rememberModelScopeRateLimit(settings, rateLimitInfo);
         logAI.debug("provider_response", {
@@ -10669,6 +11089,10 @@ function getModelScopeDailyRequestLimit(model) {
     return limits[key] || null;
 }
 
+function recordLocalModelUsage(task, model, usage, ms) {
+    queueBackgroundOperation("local_model_usage", () => globalThis.BilitatoUsage.save({ task, model, usage, ms }));
+}
+
 function buildRequestMetrics(settings, tokenInfo, latencyMs, rateLimitInfo = null, task) {
     const provider = String(settings?.provider || "");
     const model = String(settings?.model || "");
@@ -10764,11 +11188,16 @@ function createIdleTaskStatus() {
     return { summary: "idle", segments: "idle", rumors: "idle", chat: "idle" };
 }
 
+function isCurrentSummaryTask(partState, context) {
+    return !context.summaryFormat || !partState.summaryTaskFormat || context.summaryFormat === partState.summaryTaskFormat;
+}
+
 function getTaskStateForPart(tabState = {}, context = {}) {
     const identity = resolvePartContext(context?.bvid || tabState?.activeBvid || "", context);
     const stored = identity.partKey && tabState?.taskStateByPart?.[identity.partKey];
     if (stored && typeof stored === "object") {
         return {
+            summaryTaskFormat: stored.summaryTaskFormat || "",
             taskStatus: { ...createIdleTaskStatus(), ...(stored.taskStatus || {}) },
             taskErrors: { ...(stored.taskErrors || {}) },
             taskRetryState: { ...(stored.taskRetryState || {}) },
@@ -10782,6 +11211,7 @@ function getTaskStateForPart(tabState = {}, context = {}) {
     });
     const isActivePart = identity.partKey && identity.partKey === activePartKey;
     return {
+        summaryTaskFormat: isActivePart ? tabState?.summaryTaskFormat || "" : "",
         taskStatus: isActivePart ? { ...createIdleTaskStatus(), ...(tabState?.taskStatus || {}) } : createIdleTaskStatus(),
         taskErrors: isActivePart ? { ...(tabState?.taskErrors || {}) } : {},
         taskRetryState: isActivePart ? { ...(tabState?.taskRetryState || {}) } : {},
@@ -10826,6 +11256,11 @@ async function setTaskStatus(tabId, tasks, status, lastError = "", partContext =
         const taskStatus = { ...partState.taskStatus };
         const taskErrors = { ...partState.taskErrors };
         const taskRetryState = { ...partState.taskRetryState };
+        if (tasks.includes("summary")) {
+            if (status === "processing") partState.summaryTaskFormat = partContext.summaryFormat || "classic";
+            else if (status === "idle") partState.summaryTaskFormat = "";
+            else if (!isCurrentSummaryTask(partState, partContext)) return;
+        }
         tasks.forEach((task) => {
             taskStatus[task] = status;
             if (status === "error" || status === "timeout") {
@@ -10842,7 +11277,7 @@ async function setTaskStatus(tabId, tasks, status, lastError = "", partContext =
                 delete taskRetryState[task];
             }
         });
-        await writeTaskStateForPart(tabId, current, identity, { taskStatus, taskErrors, taskRetryState, lastError });
+        await writeTaskStateForPart(tabId, current, identity, { ...partState, taskStatus, taskErrors, taskRetryState, lastError });
     });
 }
 
@@ -10956,6 +11391,7 @@ async function updateTabState(tabId, patch, navigationId = "") {
                     taskRetryState: {},
                     lastError: ""
                 };
+        merged.summaryTaskFormat = projected.summaryTaskFormat || "";
         merged.taskStatus = projected.taskStatus;
         merged.taskErrors = projected.taskErrors;
         merged.taskRetryState = projected.taskRetryState;
@@ -11031,7 +11467,7 @@ async function getCache(bvid) {
 }
 
 const DERIVED_PART_CACHE_FIELDS = [
-    "summary", "summaryDraft", "segments", "rumors", "history", "metrics",
+    "summary", "summaryVariants", "summaryDraft", "segments", "rumors", "history", "metrics",
     "summaryCacheSource", "segmentsCacheSource", "rumorsCacheSource",
     "summaryModel", "segmentsModel", "rumorsModel",
     "summaryUpdatedAt", "segmentsUpdatedAt", "rumorsUpdatedAt"
@@ -11155,6 +11591,8 @@ function buildDerivedCacheClearPatch(cache = {}) {
             {
                 ...(part || {}),
                 summary: "",
+                summaryVariants: {},
+                summaryDraft: null,
                 segments: [],
                 rumors: null,
                 history: [],
@@ -11286,6 +11724,19 @@ function buildQuotaSafeCacheFallback(current = {}, merged = {}) {
     };
 }
 
+function scopeSummaryPatch(current, patch) {
+    const { summaryFormat, ...next } = patch;
+    if (!["qa", "notes", "custom"].includes(summaryFormat)) return next;
+    const variants = current.summaryVariants || {};
+    const variant = { ...variants[summaryFormat] };
+    for (const field of ["summary", "summaryDraft", "summaryCacheSource", "summaryModel", "summaryUpdatedAt"]) {
+        if (!Object.hasOwn(next, field)) continue;
+        variant[field] = next[field];
+        delete next[field];
+    }
+    return { ...next, summaryVariants: { ...variants, [summaryFormat]: variant } };
+}
+
 async function mergeCacheByBvid(bvid, patchOrBuild) {
     const normalized = normalizeBvid(bvid);
     if (!normalized) return {};
@@ -11331,7 +11782,7 @@ async function mergeCacheByBvid(bvid, patchOrBuild) {
         if (patchIdentity.partKey) {
             const partKey = patchIdentity.partKey;
             const currentPart = parts[partKey] && typeof parts[partKey] === "object" ? parts[partKey] : {};
-            const partPatch = getPartCacheFields(patch);
+            const partPatch = scopeSummaryPatch(currentPart, getPartCacheFields(patch));
             const currentRootCid = Number(current?.cid || 0);
             const inheritedRootSubtitle = (hasSubtitlePatch || patchIdentity.pendingSinglePart)
                 && currentRootCid === patchCid
@@ -11770,10 +12221,11 @@ async function hydrateCloudCacheIfNeeded(bvid, tasks, settings, partContext = {}
         return { hydratedTasks: [], cache: null };
     }
     const rawCache = await getCache(bvid);
-    const current = selectCachePart(rawCache, identity) || {};
+    const current = selectSummaryPart(rawCache, identity, settings) || {};
     if (!isSupabaseEnabled(settings)) return { hydratedTasks: [], cache: current };
     if (await shouldSkipCloudCacheRead(bvid, settings)) return { hydratedTasks: [], cache: current };
-    const requestedTasks = Array.isArray(tasks) ? tasks : [];
+    const requestedTasks = (Array.isArray(tasks) ? tasks : [])
+        .filter((task) => task !== "summary" || getSummaryFormat(settings) === "classic");
     const missingTasks = requestedTasks.filter((task) => !hasTaskResult(current, task));
     logPartScopeDiagnostic("cloud_hydrate_decision", {
         bvid: identity.bvid,
@@ -11808,7 +12260,7 @@ async function hydrateCloudCacheIfNeeded(bvid, tasks, settings, partContext = {}
             };
         });
         const latest = merged || await getCache(bvid);
-        const cache = selectCachePart(latest, resolvedIdentity) || {};
+        const cache = selectSummaryPart(latest, resolvedIdentity, settings) || {};
         if (!hydratedTasks.length) return { hydratedTasks, cache };
         logCache.info("cloud_cache_backfill", { bvid: normalizeBvid(bvid), tasks: hydratedTasks });
         return { hydratedTasks, cache };
@@ -12024,6 +12476,8 @@ async function persistCloudFeaturePatch(bvid, settings, patch, partContext = {})
     const identity = resolvePartContext(bvid, partContext);
     if (!identity.bvid || !(identity.cid > 0)) return false;
     const filteredPatch = filterCloudFeaturePatch(patch || {});
+    if (getSummaryFormat(settings) !== "classic") delete filteredPatch.summary;
+    if (!Object.keys(filteredPatch).length) return false;
     const rawCache = await getCache(bvid);
     const cache = getPartCacheForContext(rawCache, bvid, identity) || {};
     const title = String(cache?.title || "").trim();
@@ -12179,6 +12633,9 @@ async function promotePendingSinglePartCache(bvid, cid) {
         DERIVED_PART_CACHE_FIELDS.forEach((field) => {
             if (Object.prototype.hasOwnProperty.call(pendingPart, field)) promotedPart[field] = cloneData(pendingPart[field]);
         });
+        if (pendingPart.summaryVariants || resolvedPart.summaryVariants) {
+            promotedPart.summaryVariants = { ...resolvedPart.summaryVariants, ...pendingPart.summaryVariants };
+        }
         delete promotedPart.pendingSinglePart;
         delete promotedPart.partCount;
         parts[resolvedKey] = promotedPart;

@@ -239,6 +239,30 @@ describe("contentErrorReporter", () => {
     delete globalThis.window;
   });
 
+  it("ignores only the unattributed Firefox playback policy rejection", async () => {
+    const handlers = {};
+    const sendMessage = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("window", { addEventListener: (name, handler) => { handlers[name] = handler; } });
+    vi.stubGlobal("chrome", { runtime: { getURL: () => "moz-extension://bilitato-id/", sendMessage } });
+    try {
+      vi.resetModules();
+      await import("../content/contentErrorReporter.js");
+      const blocked = {
+        name: "NotAllowedError",
+        message: "The play method is not allowed by the user agent or the platform in the current context, possibly because the user denied permission."
+      };
+      handlers.unhandledrejection({ reason: blocked });
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      handlers.unhandledrejection({ reason: { ...blocked, stack: "jumpTo@moz-extension://bilitato-id/content.js:4:1" } });
+      handlers.unhandledrejection({ reason: { ...blocked, message: "Clipboard access denied" } });
+      handlers.error({ error: blocked });
+      expect(sendMessage).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps plugin COLS errors and throttles page-only COLS errors locally", async () => {
     const handlers = {};
     vi.stubGlobal("window", { addEventListener: (name, handler) => { handlers[name] = handler; } });

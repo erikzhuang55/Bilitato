@@ -47,5 +47,30 @@
         return next;
     }
 
-    globalThis.BilitatoPartCache = { matchesPart, mergePart, preserveSubtitle };
+    function projectSummaryFormat(part, format = "classic") {
+        if (!part || part.summaryFormat === format) return part;
+        const raw = part.summaryFormat
+            ? part.parts?.[String(part.bvid).toLowerCase() + "::" + (part.cid || "single-pending")]
+            : part;
+        const source = format === "classic" ? raw : part.summaryVariants?.[format];
+        return {
+            ...part, summaryFormat: format,
+            summary: source?.summary || "",
+            summaryCacheSource: source?.summaryCacheSource || "",
+            summaryDraft: source?.summaryDraft || null,
+            summaryModel: source?.summaryModel || "",
+            summaryUpdatedAt: source?.summaryUpdatedAt || 0,
+            summaryUpvotes: source?.summaryUpvotes || 0,
+            summaryDownvotes: source?.summaryDownvotes || 0
+        };
+    }
+
+    function videoPrompt(prompt, tab, bvid = tab?.activeBvid, cid = tab?.activeCid) {
+        const choice = tab?.summaryChoice;
+        if (!choice || prompt?.mode === "custom" || choice.defaultFormat !== (prompt?.guided?.format || "classic")
+            || choice.bvid !== String(bvid || "").toLowerCase() || choice.cid !== Number(cid || 0)) return prompt;
+        return { ...prompt, guided: { ...prompt?.guided, format: choice.format } };
+    }
+
+    globalThis.BilitatoPartCache = { matchesPart, mergePart, preserveSubtitle, projectSummaryFormat, videoPrompt };
 })();

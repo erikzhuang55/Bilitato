@@ -902,16 +902,12 @@ button {
     height: 60%;
     min-height: 80px;
     flex-shrink: 0;
-    overflow: hidden;
+    overflow: hidden auto;
     display: flex;
     flex-direction: column;
 }
 
 .summary-result-text {
-    min-height: 0;
-    flex: 1;
-    overflow-y: auto;
-    overscroll-behavior-y: contain;
     color: #2f3542;
     font-size: 14px;
     line-height: 1.6;
@@ -2197,6 +2193,14 @@ button {
     display: flex;
     flex-direction: column;
     gap: 4px;
+}
+
+.copy-option-menu.dash-menu {
+    width: min(260px, calc(100vw - 64px));
+}
+
+.dash-menu .dash-actions:not(:empty) {
+    justify-content: flex-end;
 }
 
 .copy-option-btn {

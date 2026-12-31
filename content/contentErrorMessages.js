@@ -111,6 +111,13 @@
             action: "retry",
             presentation: "panel"
         },
+        HTTP_429_CREDIT_EXHAUSTED: {
+            title: "账号额度已用尽",
+            message: "请在服务商的账单页面检查余额并充值，或在设置中切换到有额度的服务商后重试。",
+            actionText: "去设置",
+            action: "goto-setup-guide",
+            presentation: "panel"
+        },
         HTTP_429_INSUFFICIENT_QUOTA: {
             title: "模型额度已用尽",
             message: "当前模型的调用额度已经用完，请换个模型试试，或检查账单与配额设置。",
@@ -340,6 +347,42 @@
             actionText: "重试分段",
             action: "retry",
             secondaryActionText: "切换模型",
+            secondaryAction: "goto-setup-guide",
+            presentation: "panel"
+        },
+        SUBTITLE_REQUEST_LIMIT: {
+            title: "字幕请求超过服务商限制",
+            message: "请缩短提示词或切换额度更高的模型后重试。",
+            actionText: "去设置",
+            action: "goto-setup-guide",
+            secondaryActionText: "重试",
+            secondaryAction: "retry",
+            presentation: "panel"
+        },
+        SUMMARY_CONTEXT_TOO_LONG: {
+            title: "字幕超过模型容量",
+            message: "当前模型无法处理完整字幕。请切换到支持更长上下文的模型后重试。",
+            actionText: "去设置",
+            action: "goto-setup-guide",
+            secondaryActionText: "重试",
+            secondaryAction: "retry",
+            presentation: "panel"
+        },
+        SUMMARY_OUTPUT_TRUNCATED: {
+            title: "总结输出被截断",
+            message: "模型达到输出上限，未能写完总结。请降低详略程度或切换支持更长输出的模型。",
+            actionText: "去设置",
+            action: "goto-setup-guide",
+            secondaryActionText: "重试",
+            secondaryAction: "retry",
+            presentation: "panel"
+        },
+        SEGMENTS_INCOMPLETE_CHUNK: {
+            title: "长视频分段不完整",
+            message: "部分章节无法对应到原字幕。请重新生成，若仍失败可更换模型。",
+            actionText: "重试",
+            action: "retry",
+            secondaryActionText: "去设置",
             secondaryAction: "goto-setup-guide",
             presentation: "panel"
         },
@@ -577,15 +620,17 @@
             "UNKNOWN"
         ]);
         if (code && !genericCodes.has(code)) return code;
+        if (/^(当前服务商每分钟上限为|本次请求超过当前服务商的单次请求大小限制)/.test(message)) return "SUBTITLE_REQUEST_LIMIT";
         if (/Please bind your Alibaba Cloud account before use/i.test(message)) return "MODELSCOPE_ALIYUN_BIND_REQUIRED";
         if (provider === "modelscope" && /email verification|verify your email/i.test(message)) return "MODELSCOPE_EMAIL_REQUIRED";
-        if (/(?:invalid|incorrect|wrong|bad|expired|missing)\s+(?:api\s*)?key|api\s*key\s+(?:is\s+)?(?:invalid|incorrect|wrong|expired|missing)|invalid_api_key|unauthorized api key|authentication.*(?:failed|invalid)|鉴权失败|认证失败|密钥.*(?:无效|错误|过期)|API\s*Key.*(?:无效|错误|过期|不正确)|令牌.*(?:无效|错误|过期)/i.test(message)) return "HTTP_401";
+        if (/(?:invalid|incorrect|wrong|bad|expired|missing)\s+(?:api\s*)?key|api\s*key\s+(?:is\s+)?(?:invalid|incorrect|wrong|expired|missing)|api\s*key\s+(?:is\s+)?not\s+valid|invalid_api_key|unauthorized api key|authentication.*(?:failed|invalid)|鉴权失败|认证失败|密钥.*(?:无效|错误|过期)|API\s*Key.*(?:无效|错误|过期|不正确)|令牌.*(?:无效|错误|过期)/i.test(message)) return "HTTP_401";
         if (/User location is not supported for the API use|location is not supported|unsupported.*location|地区.*不支持|所在地.*不支持/i.test(message)) return "API_LOCATION_UNSUPPORTED";
         if (/real-name verified|实名认证|实名.*验证|Please make sure your associated Aliyun account is real-name verified/i.test(message)) return "ALIYUN_REALNAME_REQUIRED";
-        if (/Invalid model id|模型 ID.*(?:无效|不存在|不支持)|模型名称.*(?:无效|不存在|不支持)/i.test(message)) return "INVALID_MODEL_ID";
+        if (/Invalid model id|supported API model names are .+?but you passed|模型 ID.*(?:无效|不存在|不支持)|模型名称.*(?:无效|不存在|不支持)/i.test(message)) return "INVALID_MODEL_ID";
         if (/Model is private|private model|没有权限使用这个模型|无权访问该模型|model.*forbidden|model.*denied/i.test(message)) return "MODEL_ACCESS_DENIED";
         if (/Groq.*(?:Forbidden|拒绝了当前网络请求)|ASR_GROQ_ACCESS_BLOCKED/i.test(message)) return "ASR_GROQ_ACCESS_BLOCKED";
         if (/(?:Groq|硅基流动|transcription|转录).*(?:403|forbidden|Illegal operation)|(?:403|forbidden|Illegal operation).*(?:Groq|硅基流动|transcription|转录)/i.test(message)) return "ASR_FORBIDDEN";
+        if (/no\s+(?:more\s+)?credits?\b|credit(?:s)?\s+(?:balance\s+)?(?:exhausted|depleted)/i.test(message)) return "HTTP_429_CREDIT_EXHAUSTED";
         if (/Insufficient Balance|余额不足|额度不足|balance.*insufficient/i.test(message)) return "HTTP_402_INSUFFICIENT_BALANCE";
         if (/402/i.test(message) && /free route|免费路由|route unavailable|模型配置不可用|当前模型配置不可用|provider.*unavailable/i.test(message)) return "HTTP_402_MODEL_UNAVAILABLE";
         if (/insufficient_quota|request_quota_exceeded|额度已用尽|配额已用尽|quota exceeded/i.test(message)) return "HTTP_429_INSUFFICIENT_QUOTA";
@@ -637,6 +682,7 @@
             ...base,
             rawMessage: String(errorInput?.message || errorInput || "")
         };
+        if (code === "SUBTITLE_REQUEST_LIMIT" && view.rawMessage) view.message = view.rawMessage;
         if (code === "UNKNOWN" && context?.surface === "panel") {
             view.presentation = "panel";
         }

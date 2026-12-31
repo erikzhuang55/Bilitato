@@ -1,10 +1,30 @@
 import { describe, expect, it } from "vitest";
 import "../content/contentUtils.js";
 import "../content/contentErrorMessages.js";
+import { createHttpError, inferErrorCode, serializeAppError } from "../utils/appError.js";
 
 const messages = globalThis.BilitatoContentErrorMessages;
 
 describe("contentErrorMessages", () => {
+  it.each([
+    ["gemini", 400, "API key not valid. Please pass a valid API key.", "HTTP_401", "API Key 无效", "API Key"],
+    ["custom", 400, "The supported API model names are deepseek-flash, deepseek-pro, but you passed deepseek.", "INVALID_MODEL_ID", "模型 ID 不可用", "模型 ID"],
+    ["openai", 429, "You have no credits remaining. Add credits to continue using the API.", "HTTP_429_CREDIT_EXHAUSTED", "账号额度已用尽", "充值"]
+  ])("guides %s users from the provider error to settings and retry", (provider, status, message, code, title, hint) => {
+    const error = createHttpError(status, `API Error ${status}: ${JSON.stringify({
+      error: { message, code: status === 429 ? "insufficient_quota" : "invalid_request_error" }
+    })}`);
+    const serialized = serializeAppError(error);
+    const view = messages.mapErrorToView(serialized, "请求失败", { provider, surface: "panel" });
+    const html = messages.renderErrorPanel(view, "run-summary");
+    expect(view).toMatchObject({ code, title, action: "goto-setup-guide", secondaryAction: "retry" });
+    expect(html).toContain(hint);
+    expect(html).toContain('data-action="goto-setup-guide"');
+    expect(html).toContain('data-action="run-summary"');
+    expect(inferErrorCode(error)).toBe(code);
+    expect(messages.mapErrorToView({ code, message: "API Error" }, "请求失败", { provider }).title).toBe(title);
+  });
+
   it("maps http auth errors to settings guidance", () => {
     const view = messages.mapErrorToView({ code: "HTTP_401", message: "API Error 401" });
 
@@ -215,6 +235,18 @@ describe("contentErrorMessages", () => {
       presentation: "panel"
     });
     expect(html).toContain("字幕内容过长");
+    expect(html).toContain('data-action="goto-setup-guide"');
+    expect(html).toContain('data-action="run-summary"');
+  });
+
+  it.each([
+    ["SUMMARY_OUTPUT_TRUNCATED", "总结输出被截断"],
+    ["SUMMARY_CONTEXT_TOO_LONG", "字幕超过模型容量"],
+    ["SEGMENTS_INCOMPLETE_CHUNK", "长视频分段不完整"]
+  ])("provides model settings and a retry for %s", (code, title) => {
+    const view = messages.mapErrorToView({ code });
+    expect(view.title).toBe(title);
+    const html = messages.renderErrorPanel(view, "run-summary");
     expect(html).toContain('data-action="goto-setup-guide"');
     expect(html).toContain('data-action="run-summary"');
   });

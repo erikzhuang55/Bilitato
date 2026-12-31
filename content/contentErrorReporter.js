@@ -79,6 +79,11 @@
         if (isClearlyThirdPartyExtensionError([context.script_source, normalized.stack].join("\n"), context)) return false;
         if (isUnattributedBlobWorkerError(normalized, context)) return false;
         if (isUnattributedFirefoxDomError(normalized, context)) return false;
+        if (context.source === "content_unhandled_rejection" && !normalized.stack
+            && normalized.name === "NotAllowedError"
+            && normalized.message === "The play method is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.") {
+            return false;
+        }
         if (isUnattributedGenericRejection(normalized, context)) return false;
         if (isKnownPageRuntimeNoise(normalized, context)) return false;
         return !IGNORED_ERROR_PATTERNS.some((pattern) => pattern.test(normalized.message));

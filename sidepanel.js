@@ -1,4 +1,11 @@
 const UI_BASE = "assets/ui";
+const { createDashDownloads, dashKey } = globalThis.BilitatoContentDownload;
+const dashDownloads = createDashDownloads({
+    root: () => document,
+    scope: () => getBvid().toLowerCase() + "|" + (Number(state.tabState?.activeTid || state.cache?.tid) || 1),
+    send: (action, payload) => chrome.runtime.sendMessage({ action, tabId: state.tabId, payload }),
+    notify: text => showToast(text, 5000)
+});
 const DEFAULT_GROQ_ASR_BASE_URL = "https://api.groq.com/openai/v1";
 const DEFAULT_SILICONFLOW_ASR_BASE_URL = "https://api.siliconflow.cn/v1";
 const DEFAULT_MIMO_ASR_BASE_URL = "https://api.xiaomimimo.com/v1";
@@ -24,6 +31,7 @@ const state = {
     providers: {},
     settingsUiOptions: { providerModels: {}, freeQuotaProviders: [] },
     subtitleOptions: [],
+    videoSubtitleEnabled: false,
     translationKey: "",
     translationStatus: "",
     failedLanguage: "",
@@ -107,6 +115,13 @@ function getActiveCid() {
     return Number(state.cache?.cid || 0);
 }
 
+function getPlayerIdentity() {
+    return {
+        bvid: getBvid(), cid: getActiveCid(), tid: Number(state.tabState?.activeTid || state.cache?.tid || 1),
+        navigationId: state.tabState?.subtitleNavigationId
+    };
+}
+
 function getActivePartKey() {
     const bvid = getBvid().toLowerCase();
     const cid = getActiveCid();
@@ -152,15 +167,6 @@ function isCacheForActiveVideo(cache, tabState) {
         bvid: tabState?.activeBvid, cid: tabState?.activeCid,
         tid: tabState?.activeTid, partCount: tabState?.activePartCount
     });
-}
-
-function getLatestMetricText() {
-    const metrics = Array.isArray(state.cache?.metrics) ? state.cache.metrics : [];
-    const latest = metrics[metrics.length - 1];
-    if (!latest) return "暂无调用指标";
-    const latency = Number.isFinite(Number(latest.latencyMs)) ? `${(Number(latest.latencyMs) / 1000).toFixed(2)}s` : "-";
-    const tokens = Number(latest.tokens || 0);
-    return [`用时 ${latency}`, `Tokens ${tokens}`].join(" · ");
 }
 
 function normalizeChatReasoningEffort(value) {
@@ -336,6 +342,7 @@ function clearPanelPart() {
     state.restoredChatId = "";
     state.chatGuideHidden = false;
     state.subtitleOptions = [];
+    state.videoSubtitleEnabled = false;
     state.translationKey = "";
     state.translatedRows = null;
     state.translationStatus = "";
@@ -345,6 +352,8 @@ function clearPanelPart() {
     state.activeBvid = "";
     state.activePartKey = "";
     state.tabState = null;
+    state.streams = null;
+    closeActionMenu();
     state.cache = null;
 }
 
@@ -455,13 +464,17 @@ async function refreshPanelState({ quiet, hydrate, refreshFeedback }) {
                 console.log("[PART_SCOPE_DIAG]", { ...diagnostic, ts: Date.now() });
             }
         }
-        if ((state.activePartKey && state.activePartKey !== nextPartKey)
-            || (state.activeBvid && state.activeBvid.toLowerCase() !== nextBvid.toLowerCase())) {
-            clearPanelPart();
-        }
+        const partChanged = (state.activePartKey && state.activePartKey !== nextPartKey)
+            || (state.activeBvid && state.activeBvid.toLowerCase() !== nextBvid.toLowerCase());
+        if (partChanged) clearPanelPart();
         state.activeBvid = nextBvid;
         state.activePartKey = nextPartKey;
         state.tabState = result.tabState || null;
+        dashDownloads.restore();
+        if (state.streams && !isCurrentDownloadMenu(state.streams)) {
+            state.streams = null;
+            closeActionMenu();
+        }
         const nextCache = isCacheForActiveVideo(result.cache, state.tabState) ? result.cache : null;
         state.cache = nextCid > 0 && isCacheForActiveVideo(state.cache, state.tabState)
             ? globalThis.BilitatoPartCache.preserveSubtitle(nextCache, state.cache)
@@ -483,12 +496,20 @@ async function refreshPanelState({ quiet, hydrate, refreshFeedback }) {
             state.initialized = true;
         }
         state.providers = result.providers || {};
+        if (partChanged) {
+            state.renderSignature = "";
+            state.asrError = null;
+            state.error = "";
+            state.errorCode = "";
+            render();
+        }
         const settingsUiOptions = await contentAction("get-settings-ui-options").catch(() => state.settingsUiOptions);
         if (refreshId !== stateRefreshId) return;
         const subtitleOptionState = await contentAction("get-subtitle-options", { translationKey: state.translationKey }).catch(() => null);
         if (refreshId !== stateRefreshId) return;
         state.settingsUiOptions = settingsUiOptions;
         state.subtitleOptions = Array.isArray(subtitleOptionState?.options) ? subtitleOptionState.options : [];
+        state.videoSubtitleEnabled = subtitleOptionState?.videoSubtitleEnabled === true;
         const translationKey = subtitleOptionState?.translationKey || "";
         if (translationKey !== state.translationKey) {
             state.translatedRows = subtitleOptionState?.translatedRows || null;
@@ -515,6 +536,7 @@ async function refreshPanelState({ quiet, hydrate, refreshFeedback }) {
             cloudCachePrefs: state.cloudCachePrefs,
             settingsUiOptions: state.settingsUiOptions,
             subtitleOptions: state.subtitleOptions,
+            videoSubtitleEnabled: state.videoSubtitleEnabled,
             translationKey: state.translationKey,
             translationStatus: state.translationStatus,
             failedLanguage: state.failedLanguage,
@@ -812,6 +834,109 @@ async function switchSubtitleLanguage(languageId) {
     }
 }
 
+function isCurrentDownloadMenu(streams) {
+    return streams && streams === state.streams && streams.tabId === state.tabId && streams.panelRoute === getDownloadRouteKey();
+}
+
+function getSideStream(btn, streams) {
+    const index = Number(btn.dataset.stream);
+    return btn.dataset.kind === "video"
+        ? streams.video[Number(btn.dataset.group)]?.streams?.[index] : streams.audio[index];
+}
+
+function syncDownloadButtons(streams) {
+    if (!isCurrentDownloadMenu(streams)) return;
+    for (const btn of document.querySelectorAll('[data-action="download-stream"]')) {
+        const stream = getSideStream(btn, streams);
+        const video = btn.dataset.kind === "video";
+        const status = video && stream?.availability === "ok" && !streams.audioReady
+            ? streams.audioChecked ? "unavailable" : "pending"
+            : stream?.availability || "pending";
+        const pending = status === "pending" || status === "busy";
+        btn.dataset.label ||= btn.textContent;
+        btn.disabled = status !== "ok";
+        btn.style.cursor = btn.disabled ? "not-allowed" : "pointer";
+        btn.style.color = btn.disabled ? "#888" : "";
+        btn.style.background = btn.disabled ? "#f5f5f5" : "";
+        btn.style.borderColor = btn.disabled ? "#ccc" : "";
+        const suffix = status === "busy" ? "准备中…" : pending ? "检测中…" : "不可用";
+        btn.textContent = !btn.disabled ? btn.dataset.label
+            : btn.classList.contains("copy-option-btn") ? `${btn.dataset.label} · ${suffix}` : suffix;
+        btn.title = status === "unavailable" ? "链接不可用，请重新获取或换一个选项" : "";
+        if (video && stream) {
+            const group = streams.video[Number(btn.dataset.group)];
+            const scope = streams.routeKey.split("|").slice(-2).join("|");
+            const key = dashKey(scope, group.quality, stream.codecName);
+            dashDownloads.bindButton(btn, key, status === "ok");
+        }
+    }
+    dashDownloads.paint();
+}
+
+async function probeSideStream(stream) {
+    for (const url of stream.urls) {
+        const response = await runtimeMessage({ action: "PROBE_URL", payload: { url } }).catch(() => null);
+        if (response?.status === "ok") return true;
+    }
+    return false;
+}
+
+function bindSideDashOptions(container, streams) {
+    dashDownloads.bindOptions(container, streams.audio, probeSideStream, (ready, checked) => {
+        streams.audioReady = ready;
+        streams.audioChecked = checked;
+        syncDownloadButtons(streams);
+    });
+}
+
+async function loadDownloadStreams(menu, kind) {
+    const tabId = state.tabId;
+    const panelRoute = getDownloadRouteKey();
+    let timer;
+    const result = await Promise.race([
+        contentAction("get-streams"),
+        new Promise(resolve => { timer = setTimeout(() => resolve({ unavailable: true, error: "获取媒体流超时，请重新获取" }), 9000); })
+    ]).finally(() => clearTimeout(timer));
+    if (state.tabId !== tabId || panelRoute !== getDownloadRouteKey() || (menu && !menu.isConnected)) return;
+    if (result.unavailable) throw new Error(result.error || "当前下载链接不可用，请重新获取");
+    const streams = { ...result, tabId, panelRoute };
+    state.streams = streams;
+    const scope = streams.routeKey.split("|").slice(-2).join("|");
+    for (const group of streams.video) {
+        for (const stream of group.streams) dashDownloads.resetUnavailable(dashKey(scope, group.quality, stream.codecName));
+    }
+    const video = streams.video.flatMap((group, groupIndex) => group.streams.map((stream, streamIndex) => ({
+        label: `${group.desc || "视频"} ${stream.codecName || ""}`, kind: "video", groupIndex, streamIndex, stream
+    })));
+    const audio = streams.audio.map((stream, streamIndex) => ({
+        label: stream.desc || `音频 ${streamIndex + 1}`, kind: "audio", groupIndex: 0, streamIndex, stream
+    }));
+    const items = kind === "video" ? video : kind === "audio" ? audio : [...video, ...audio];
+    if (menu) {
+        menu.classList.toggle("dash-menu", kind === "video");
+        menu.innerHTML = items.length
+            ? items.map((item) => `<button class="copy-option-btn" disabled data-action="download-stream" data-kind="${item.kind}" data-group="${item.groupIndex}" data-stream="${item.streamIndex}">${escapeHtml(item.label)}</button>`).join("")
+            : `<div class="menu-loading">暂无可用媒体流</div>`;
+        if (kind === "video" && items.length) bindSideDashOptions(menu, streams);
+    } else {
+        render();
+    }
+    syncDownloadButtons(streams);
+    const queue = items.slice();
+    const probeNext = async () => {
+        while (queue.length && isCurrentDownloadMenu(streams)) {
+            const { stream } = queue.shift();
+            stream.availability = await probeSideStream(stream) ? "ok" : "unavailable";
+            if (!isCurrentDownloadMenu(streams)) return;
+            syncDownloadButtons(streams);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(items.length, 3) }, probeNext));
+    if (isCurrentDownloadMenu(streams) && items.some(item => item.stream.availability === "unavailable")) {
+        showToast("灰色选项的下载链接不可用，请换一个选项或重新获取", 4000);
+    }
+}
+
 function showActionMenu(kind, anchor) {
     closeActionMenu();
     const rect = anchor.getBoundingClientRect();
@@ -828,6 +953,7 @@ function showActionMenu(kind, anchor) {
         : `<button class="copy-option-btn" data-action="export-srt">导出字幕 SRT</button><button class="copy-option-btn" data-menu-download="video">下载视频</button><button class="copy-option-btn" data-menu-download="audio">下载音频</button>`;
     overlay.appendChild(menu);
     document.body.appendChild(overlay);
+    if (kind === "export") dashDownloads.bindMenu(menu);
     const menuRect = menu.getBoundingClientRect();
     const viewportPadding = 8;
     if (menuRect.bottom > window.innerHeight - viewportPadding) {
@@ -841,7 +967,8 @@ function showActionMenu(kind, anchor) {
         if (event.target === overlay) return closeActionMenu();
         const action = event.target.closest("[data-action]");
         if (action) {
-            closeActionMenu();
+            if (action.disabled) return;
+            if (action.dataset.action !== "download-stream") closeActionMenu();
             try {
                 await handleAction(action);
                 if (kind === "copy") showCopyFeedback(anchor, "复制");
@@ -854,16 +981,11 @@ function showActionMenu(kind, anchor) {
         if (!download) return;
         menu.innerHTML = `<div class="menu-loading">正在获取媒体流...</div>`;
         try {
-            state.streams = await contentAction("get-streams");
-            const kindValue = download.dataset.menuDownload;
-            const items = kindValue === "video"
-                ? (state.streams?.video || []).flatMap((group, groupIndex) => (group.streams || []).map((stream, streamIndex) => ({ label: `${group.desc || "视频"} ${stream.codecName || ""}`, kind: "video", groupIndex, streamIndex })))
-                : (state.streams?.audio || []).map((stream, streamIndex) => ({ label: stream.desc || `音频 ${streamIndex + 1}`, kind: "audio", groupIndex: 0, streamIndex }));
-            menu.innerHTML = items.length
-                ? items.map((item) => `<button class="copy-option-btn" data-action="download-stream" data-kind="${item.kind}" data-group="${item.groupIndex}" data-stream="${item.streamIndex}">${escapeHtml(item.label)}</button>`).join("")
-                : `<div class="menu-loading">暂无可用媒体流</div>`;
+            await loadDownloadStreams(menu, download.dataset.menuDownload);
         } catch (error) {
-            menu.innerHTML = `<div class="menu-loading">${escapeHtml(error?.message || "读取失败")}</div>`;
+            if (!menu.isConnected) return;
+            menu.innerHTML = `<div class="menu-loading">${escapeHtml(error?.message || "读取失败")}</div>
+                <button type="button" class="copy-option-btn" data-menu-download="${download.dataset.menuDownload}">重新获取</button>`;
         }
     });
     state.actionMenu = kind;
@@ -871,6 +993,7 @@ function showActionMenu(kind, anchor) {
 
 function renderShell(content) {
     const theme = resolveThemeMode();
+    const releaseNotice = app.querySelector(".release-notice-overlay");
     app.innerHTML = `
         <section class="ai-summary-plugin-box" data-theme="${escapeHtml(theme)}">
             <header class="plugin-top-logo">
@@ -881,7 +1004,7 @@ function renderShell(content) {
                 </div>
                 <div class="plugin-top-actions">
                     <div class="metric-trigger">
-                        <button class="header-icon-btn" data-tooltip="${escapeHtml(getLatestMetricText())}" data-tooltip-placement="bottom" aria-label="调用指标">
+                        <button class="header-icon-btn" data-usage-trigger data-tooltip="用量统计" data-tooltip-placement="bottom" aria-label="用量统计">
                             <img src="assets/ui/default/usage.png" alt="">
                         </button>
                     </div>
@@ -908,6 +1031,10 @@ function renderShell(content) {
             </div>
         </section>
     `;
+    if (releaseNotice) {
+        releaseNotice.dataset.theme = theme;
+        app.querySelector(".ai-summary-plugin-box").appendChild(releaseNotice);
+    }
 }
 
 function resolveThemeMode(settings = state.settings || {}) {
@@ -938,6 +1065,7 @@ function statusHtml() {
 }
 
 function taskStatus(task) {
+    if (task === "summary" && state.tabState?.summaryTaskFormat && state.tabState.summaryTaskFormat !== globalThis.BilitatoContentSettings.summaryFormat(globalThis.BilitatoContentSettings.pagePrompt(state))) return "idle";
     return String(state.tabState?.taskStatus?.[task] || "idle");
 }
 
@@ -976,13 +1104,14 @@ function skeletonHtml(lines = 4) {
     return `<div class="skeleton-list">${Array.from({ length: lines }, (_, index) => `<div class="skeleton-line" style="width:${Math.max(48, 96 - index * 11)}%"></div>`).join("")}</div>`;
 }
 
-function metricsHtml() {
-    const text = getLatestMetricText();
-    return text === "暂无调用指标" ? "" : `<div class="metrics-box">${escapeHtml(text)}</div>`;
-}
-
 function noApiKeyHtml() {
     return `<div class="no-apikey-notice"><div class="no-apikey-icon">🔑</div><div class="no-apikey-text">暂未配置 API Key<br>请去设置里填写哦~</div><button class="no-apikey-btn" data-nav="settings">点此配置 →</button></div>`;
+}
+
+function hasUntimedSubtitles() {
+    const source = String(state.cache?.subtitleSource || state.tabState?.subtitleSource || "").toLowerCase();
+    return ["siliconflow", "funasr", "mimo", "custom_asr"].includes(source)
+        || state.cache?.rawSubtitle?.some(row => row?.noTimestamp) || getRows().some(row => row?.noTimestamp);
 }
 
 function renderCC() {
@@ -999,6 +1128,12 @@ function renderCC() {
         : (state.translationStatus || (subtitleCacheSource === "cloud" ? "云端缓存" : (isAsrSubtitle ? "ASR转录生成" : "官方AI字幕")));
     const progress = Number(state.tabState?.transcriptionProgress || 0);
     const running = checking || (progress > 0 && progress < 100);
+    const untimed = hasUntimedSubtitles();
+    const canShowVideoSubtitle = !running && !untimed && ["groq", "whisper"].includes(source.toLowerCase())
+        && globalThis.BilitatoContentSubtitle.buildPlaybackSubtitleCues(rows).length > 0;
+    const videoSubtitleButton = canShowVideoSubtitle || state.videoSubtitleEnabled
+        ? `<button type="button" class="cc-video-subtitle-btn${state.videoSubtitleEnabled ? " is-active" : ""}" data-action="toggle-video-subtitle" aria-pressed="${state.videoSubtitleEnabled}">${state.videoSubtitleEnabled ? "关闭" : "显示"} Bilitato 字幕</button>`
+        : "";
     const identityNotice = !running && state.asrError
         ? globalThis.BilitatoContentErrorMessages?.renderErrorPanel(state.asrError, rows.length && isAsrSubtitle ? "retranscribe" : "transcribe") || ""
         : "";
@@ -1021,8 +1156,10 @@ function renderCC() {
         const start = Number(row?.start ?? row?.from ?? 0);
         const end = Number(row?.end ?? row?.to ?? rows[index + 1]?.start ?? start + 6);
         const text = String(row?.text ?? row?.content ?? "");
-        return `<div class="cc-row" data-index="${index}" data-start="${start}" data-end="${end}">
-            <button class="cc-time cc-time-btn" data-action="seek" data-time="${start}">${formatTime(start)}</button>
+        const timed = !untimed && Number.isFinite(start) && start >= 0;
+        return `<div class="cc-row" data-index="${index}" data-start="${timed ? start : ""}" data-end="${timed ? end : ""}">
+            ${timed ? `<button class="cc-time cc-time-btn" data-action="seek" data-time="${start}">${formatTime(start)}</button>`
+                : `<span class="cc-time" aria-label="第 ${index + 1} 行">#${index + 1}</span>`}
             <span class="cc-text">${escapeHtml(text)}</span>
             <button class="cc-copy-btn" data-action="copy-row">复制</button>
         </div>`;
@@ -1041,6 +1178,7 @@ function renderCC() {
                         <div class="cc-transcribe-actions">${retryTranslation}${languageButton}</div>
                     </div>
                 </div>
+                ${videoSubtitleButton}
             </div>
             ${identityNotice}
             ${rows.length
@@ -1058,6 +1196,7 @@ function matchesSummaryPart(draft) {
 }
 
 function updateSummaryDraft(identity, draft) {
+    if ((identity.summaryFormat || "classic") !== globalThis.BilitatoContentSettings.summaryFormat(globalThis.BilitatoContentSettings.pagePrompt(state))) return;
     if (!matchesSummaryPart(identity)) return;
     const current = state.summaryStreamDraft;
     if (!draft && (!current || (identity.taskId && current.taskId && identity.taskId !== current.taskId))) return;
@@ -1115,16 +1254,17 @@ function renderSummary() {
     const hasContent = !!summary || segments.length > 0;
     const errorHtml = taskErrorHtml("summary", "run-summary") || taskErrorHtml("segments", "run-segments");
     const renderGeneration = globalThis.BilitatoContentSettings.renderSummaryGenerationControl;
-    const modeNotice = !state.settings?.summaryModeNoticeSeen && state.summaryGenerationMode !== "summary" ? `<div class="summary-mode-notice"><div class="summary-mode-notice-text"><strong>当前为「${state.settings?.prefMode === "efficiency" ? "省流模式" : "高速模式"}」</strong><span>${state.settings?.prefMode === "efficiency" ? "本次会消耗 1 次模型调用，同时生成总结和分段。" : "会同时生成总结和分段，速度更快，但每次会消耗 2 次模型调用次数。"}</span></div><button class="summary-mode-notice-btn" data-action="dismiss-summary-mode">知道了</button></div>` : "";
+    const pagePrompt = globalThis.BilitatoContentSettings.pagePrompt(state);
+    const modeNotice = !hasContent && !state.settings?.summaryModeNoticeSeen && state.summaryGenerationMode !== "summary" ? `<div class="summary-mode-notice"><div class="summary-mode-notice-text"><strong>当前为「${state.settings?.prefMode === "efficiency" ? "省流模式" : "高速模式"}」</strong><span>${state.settings?.prefMode === "efficiency" ? "本次会消耗 1 次模型调用，同时生成总结和分段。" : "会同时生成总结和分段，速度更快，但每次会消耗 2 次模型调用次数。"}</span></div><button class="summary-mode-notice-btn" data-action="dismiss-summary-mode">知道了</button></div>` : "";
     if (!String(state.settings?.apiKey || "").trim() && !summary && !segments.length) {
         return `<section class="page summary-page">${noApiKeyHtml()}</section>`;
     }
     return `<section class="page summary-page ${state.segmentsExpanded ? "segments-expanded" : ""}">
         <div class="page-header">
-            <h2>总结 ${cacheTagHtml(["summary", "segments"])}</h2>
+            <h2>${(hasContent || loading) && globalThis.BilitatoContentSettings.renderSummaryFormats(pagePrompt, false, loading || !!state.busy) || "总结"} ${cacheTagHtml(["summary", "segments"])}</h2>
             <div class="summary-header-actions">
                 ${summary ? `<button class="panel-icon-btn" data-action="copy-summary" data-tooltip="复制" data-tooltip-placement="bottom" aria-label="复制"><img src="assets/ui/default/copy2.png" alt=""></button>` : ""}
-                ${hasContent ? `<button type="button" class="panel-icon-btn" data-action="run-summary" data-tooltip="${loading || state.busy ? "生成中…" : "重新生成"}" data-tooltip-placement="bottom" aria-label="重新生成" ${loading || state.busy ? "disabled" : ""}><img src="assets/ui/default/refresh.png" alt=""></button>` : ""}
+                ${summary ? `<button type="button" class="panel-icon-btn" data-action="run-summary" data-tooltip="${loading || state.busy ? "生成中…" : "重新生成"}" data-tooltip-placement="bottom" aria-label="重新生成" ${loading || state.busy ? "disabled" : ""}><img src="assets/ui/default/refresh.png" alt=""></button>` : ""}
             </div>
         </div>
         ${modeNotice}
@@ -1133,16 +1273,15 @@ function renderSummary() {
         ${loading && !summary && !segments.length ? `<div class="page-body">${skeletonHtml(5)}${skeletonHtml(4)}</div>` : summary || segments.length ? `
             <div class="page-body">
                 <div class="summary-card-fixed">
-                    <div class="result-text summary-result-text">${summaryHtml || `<div class="empty-text">尚未生成总结</div>`}</div>
+                    <div class="result-text summary-result-text">${summaryHtml || (loading ? skeletonHtml(4) : '<div class="action-container"><button type="button" class="action-btn" data-action="run-summary">生成总结</button></div>')}</div>
                 </div>
                 <div class="summary-resize-divider"></div>
                 <div class="summary-card-segments">
-                    <div class="segments-section-header"><span class="segments-section-title">视频分段</span>${segments.length ? `<button class="segments-toggle-btn ${state.segmentsExpanded ? "is-expanded" : ""}" data-action="toggle-segments">${state.segmentsExpanded ? "收起" : "展开"}⌄</button>` : ""}</div>
+                    <div class="segments-section-header"><span class="segments-section-title">视频分段</span><button class="segments-toggle-btn" data-action="run-segments" ${loading || state.busy ? "disabled" : ""}>${segments.length ? "重新生成分段" : "生成分段"}</button>${segments.length ? `<button class="segments-toggle-btn ${state.segmentsExpanded ? "is-expanded" : ""}" data-action="toggle-segments">${state.segmentsExpanded ? "收起" : "展开"}⌄</button>` : ""}</div>
                     <div class="segments-body"><div class="segment-list">${segmentHtml || (taskStatus("segments") === "processing" ? skeletonHtml(5) : `<div class="empty-text">尚未生成分段</div>`)}</div></div>
                 </div>
             </div>
-        ` : (errorHtml ? "" : `<div class="page-body subtitle-empty-container"><div class="action-container"><p class="action-tip">去除噪音，抓住重点。</p>${renderGeneration(state.summaryGenerationMode, { disabled: !!state.busy })}</div></div>`)}
-        ${metricsHtml()}
+        ` : (errorHtml ? "" : `<div class="page-body subtitle-empty-container"><div class="action-container"><p class="action-tip">去除噪音，抓住重点。</p>${renderGeneration(state.summaryGenerationMode, { disabled: !!state.busy, prompt: pagePrompt })}</div></div>`)}
     </section>`;
 }
 
@@ -1265,7 +1404,6 @@ function renderReal() {
         ${loading && !claims.length ? `<div class="real-page-section">${skeletonHtml(6)}</div>` : claims.length
             ? `<div class="real-page-section">${overview ? `<div class="rumor-overview">${globalThis.MarkdownRenderer?.render(overview) || escapeHtml(overview)}</div>` : ""}<div class="claim-list">${list}</div></div>`
             : `<div class="page-body subtitle-empty-container"><div class="action-container"><p class="action-tip">先问是不是，再问为什么。</p><button class="action-btn" data-action="run-rumors" ${state.busy ? "disabled" : ""}>开始验真</button></div></div>`}
-        ${metricsHtml()}
     </section>`;
 }
 
@@ -1413,6 +1551,7 @@ function renderSettings() {
                 ${globalThis.BilitatoMapClient.setting}
                 <div class="field"><label>模式</label><select id="setting-prompt-mode"><option value="guided" ${promptSettings.mode !== "custom" ? "selected" : ""}>简单模式</option><option value="custom" ${promptSettings.mode === "custom" ? "selected" : ""}>专业模式</option></select></div>
                 <div id="setting-prompt-guided-fields" class="${guidedVisible}">
+                    ${globalThis.BilitatoContentSettings.renderSummaryFormats(promptSettings, true)}
                     <div class="field slider-group"><label>语言风格</label><div class="slider-labels"><span>轻松</span><span>平衡</span><span>专业</span></div><input id="setting-prompt-tone" type="range" min="0" max="2" step="1" value="${promptSettings.guided?.tone === "casual" ? 0 : promptSettings.guided?.tone === "professional" ? 2 : 1}"></div>
                     <div class="field slider-group"><label>详略程度</label><div class="slider-labels"><span>简略</span><span>标准</span><span>详实</span></div><input id="setting-prompt-detail" type="range" min="0" max="2" step="1" value="${promptSettings.guided?.detail === "brief" ? 0 : promptSettings.guided?.detail === "detailed" ? 2 : 1}"></div>
                 </div>
@@ -1481,7 +1620,7 @@ function renderExport() {
                         <div class="segment-title">${escapeHtml(group?.desc || `清晰度 ${groupIndex + 1}`)}</div>
                         <div class="segment-desc">${escapeHtml(stream?.codecName || stream?.codecs || "")}</div>
                     </div>
-                    <button class="btn" data-action="download-stream" data-kind="video" data-group="${groupIndex}" data-stream="${streamIndex}">下载</button>
+                    <button class="btn" disabled data-action="download-stream" data-kind="video" data-group="${groupIndex}" data-stream="${streamIndex}">下载</button>
                 </div>
             </div>`).join("");
     }).join("");
@@ -1489,7 +1628,7 @@ function renderExport() {
         <div class="segment">
             <div class="segment-head">
                 <div class="segment-title">${escapeHtml(stream?.desc || `音频 ${index + 1}`)}</div>
-                <button class="btn" data-action="download-stream" data-kind="audio" data-stream="${index}">下载</button>
+                <button class="btn" disabled data-action="download-stream" data-kind="audio" data-stream="${index}">下载</button>
             </div>
         </div>`).join("");
     return `<section class="page">
@@ -1497,7 +1636,7 @@ function renderExport() {
         ${statusHtml()}
         <div class="section"><button class="btn" data-action="export-srt">导出字幕 SRT</button></div>
         ${state.streams ? `
-            <div class="section"><div class="section-title">视频</div><div class="segment-list">${videoOptions || "暂无视频流"}</div></div>
+            <div class="section"><div class="section-title">视频</div><div class="segment-list dash-video-list">${videoOptions || "暂无视频流"}</div></div>
             <div class="section"><div class="section-title">音频</div><div class="segment-list">${audioOptions || "暂无音频流"}</div></div>
         ` : `<div class="empty"><div>读取当前视频可下载的清晰度和音频流</div><button class="btn secondary" data-action="load-streams">读取媒体流</button></div>`}
     </section>`;
@@ -1509,10 +1648,11 @@ function render() {
         return;
     }
     const settingsScrollTop = document.querySelector(".settings-scroll-body")?.scrollTop ?? state.settingsScrollTop;
+    const openSelectId = document.querySelector(".settings-page-shell .custom-select-container.open")?.dataset.targetSelect;
     const chatListBefore = document.querySelector(".chat-display-area");
     const chatScrollTop = chatListBefore?.scrollTop || 0;
     const chatWasAtBottom = !!chatListBefore && chatListBefore.scrollHeight - chatListBefore.scrollTop <= chatListBefore.clientHeight + 40;
-    const summaryBefore = document.querySelector(".summary-result-text");
+    const summaryBefore = document.querySelector(".summary-card-fixed");
     const summaryScrollTop = summaryBefore?.scrollTop || 0;
     const summaryWasAtBottom = !!summaryBefore && summaryBefore.scrollHeight - summaryBefore.scrollTop <= summaryBefore.clientHeight + 40;
     const segmentsBefore = document.querySelector(".segments-body");
@@ -1533,9 +1673,24 @@ function render() {
     else if (state.activePage === "copy") content = renderCopy();
     else if (state.activePage === "export") content = renderExport();
     else content = renderCC();
-    renderShell(content);
-    if (state.activePage === "settings") globalThis.BilitatoMapClient.bindSetting(document);
+    globalThis.BilitatoContentSettings.preserveSummaryMenu(app, () => renderShell(content));
+    if (focusedId === "chat-input") {
+        const input = document.getElementById(focusedId);
+        input?.focus({ preventScroll: true });
+        input?.setSelectionRange(selectionStart, selectionEnd);
+    }
+    if (state.activePage === "settings") {
+        globalThis.BilitatoMapClient.bindSetting(document);
+        globalThis.BilitatoContentSettings.bindSummaryPreviews(document);
+    }
     if (state.activePage === "summary" && state.tabId && getBvid()) mountSideMap();
+    globalThis.BilitatoUsagePanel.bind(document, hideUiTooltip);
+    if (state.activePage === "export" && state.streams) {
+        const list = document.querySelector(".dash-video-list");
+        if (list) bindSideDashOptions(list, state.streams);
+        syncDownloadButtons(state.streams);
+    }
+    dashDownloads.paint();
     if (state.activePage === "settings") {
         updateMimoRegionPlacement();
         globalThis.BilitatoContentSettings.bindCustomProviderEditor(
@@ -1546,6 +1701,7 @@ function render() {
     }
     requestAnimationFrame(() => {
         enhanceSettingsSelects();
+        if (openSelectId) document.getElementById(openSelectId)?.nextElementSibling?.classList.add("open");
         bindSubtitleFollow();
         bindSummaryResize();
         const scrollBody = document.querySelector(".settings-scroll-body");
@@ -1555,19 +1711,19 @@ function render() {
         }
         const chatList = document.querySelector(".chat-display-area");
         if (chatList) chatList.scrollTop = chatWasAtBottom ? chatList.scrollHeight : chatScrollTop;
-        const summaryResult = document.querySelector(".summary-result-text");
+        const summaryResult = document.querySelector(".summary-card-fixed");
         if (summaryResult) summaryResult.scrollTop = summaryWasAtBottom ? summaryResult.scrollHeight : summaryScrollTop;
         const segmentsBody = document.querySelector(".segments-body");
         if (segmentsBody) segmentsBody.scrollTop = segmentsScrollTop;
-        if (!focusedId) return;
+        if (!state.releaseChecked) {
+            state.releaseChecked = true;
+            globalThis.BilitatoReleaseNotice?.maybeShowReleaseNotice({ root: document });
+        }
+        if (!focusedId || focusedId === "chat-input") return;
         const focused = document.getElementById(focusedId);
         focused?.focus();
         if (typeof focused?.setSelectionRange === "function" && Number.isInteger(selectionStart)) {
             focused.setSelectionRange(selectionStart, selectionEnd);
-        }
-        if (!state.releaseChecked) {
-            state.releaseChecked = true;
-            globalThis.BilitatoReleaseNotice?.maybeShowReleaseNotice({ root: document });
         }
     });
 }
@@ -1913,6 +2069,7 @@ async function saveSettings({ silent = false, requestGroqPermission = false } = 
             mode: document.getElementById("setting-prompt-mode")?.value || "guided",
             guided: {
                 ...((current.promptSettings || {}).guided || {}),
+                format: document.querySelector('.format-settings [aria-pressed="true"]')?.dataset.format || current.promptSettings?.guided?.format || "classic",
                 tone: ["casual", "balanced", "professional"][toneValue] || "balanced",
                 detail: ["brief", "normal", "detailed"][detailValue] || "normal"
             },
@@ -2002,7 +2159,7 @@ async function handleAction(actionNode) {
         }
         return;
     }
-    if (action === "seek") return contentAction("seek", { time: Number(actionNode.dataset.time || 0) });
+    if (action === "seek") return contentAction("seek", { ...getPlayerIdentity(), time: Number(actionNode.dataset.time || 0) });
     if (action === "follow-now") {
         state.followEnabled = true;
         const playback = await contentAction("get-playback-state");
@@ -2052,15 +2209,44 @@ async function handleAction(actionNode) {
         return;
     }
     if (action === "retranscribe") return contentAction("retranscribe");
+    if (action === "toggle-video-subtitle") {
+        actionNode.disabled = true;
+        try {
+            await contentAction("set-video-subtitle", { ...getPlayerIdentity(), enabled: !state.videoSubtitleEnabled });
+            await refreshState({ quiet: true });
+        } finally {
+            actionNode.disabled = false;
+        }
+        return;
+    }
     if (action === "subtitle-language-menu") return showSubtitleLanguageMenu(actionNode);
     if (action === "retry-translation" && state.failedLanguage) return switchSubtitleLanguage("translate:" + state.failedLanguage);
+    if (action === "summary-format") {
+        const partKey = getDownloadRouteKey();
+        const result = await globalThis.BilitatoContentSettings.chooseSummaryFormat(state, "sidepanel", actionNode, {
+            bvid: getBvid(), cid: getActiveCid(), tid: state.tabState?.activeTid, partCount: state.tabState?.activePartCount
+        }, () => saveSettings({ silent: true }));
+        if (!result || partKey !== getDownloadRouteKey()) return;
+        state.tabState = result.tabState;
+        state.summaryStreamDraft = null;
+        if (isCacheForActiveVideo(result.cache, state.tabState)) {
+            state.cache = globalThis.BilitatoPartCache.preserveSubtitle(result.cache, state.cache);
+        }
+        render();
+        if (!result.cache?.summary) showToast("已切换，点击生成时才会调用 AI");
+        return;
+    }
     if (action === "run-summary") {
+        if (state.switchingFormat) return;
+        globalThis.BilitatoContentSettings.trackSummaryAction(state, "sidepanel", "summary_generate_clicked", {
+            regenerate: !!state.cache?.summary
+        });
         const mode = actionNode.dataset.summaryMode || state.summaryGenerationMode;
         if (actionNode.dataset.summaryMode && mode !== state.summaryGenerationMode) {
             state.summaryGenerationMode = mode;
             chrome.storage.local.set({ summaryGenerationMode: mode });
         }
-        return runTask(mode === "summary" ? ["summary"] : ["summary", "segments"], "生成总结");
+        return runTask(mode === "summary" || state.cache?.summary || state.cache?.segments?.length ? ["summary"] : ["summary", "segments"], "生成总结");
     }
     if (action === "run-segments") return runTask(["segments"], "生成分段");
     if (action === "go-summary") {
@@ -2086,11 +2272,15 @@ async function handleAction(actionNode) {
     }
     if (action === "run-rumors") return runTask(["rumors"], "验真");
     if (action === "copy-summary") {
-        await copyText(state.cache?.summary, "暂无总结");
+        await copyText(globalThis.BilitatoSummaryCitations.copyText(state.cache), "暂无总结");
+        globalThis.BilitatoContentSettings.trackSummaryAction(state, "sidepanel", "summary_copied");
         showCopyFeedback(actionNode, "复制");
         return;
     }
     if (action === "copy-plain") return copyText(subtitlePlainText(false), "暂无字幕");
+    if ((action === "copy-timestamped" || action === "export-srt") && getRows().length && hasUntimedSubtitles()) {
+        throw new Error("当前字幕没有时间轴，请选择复制纯文本");
+    }
     if (action === "copy-timestamped") return copyText(subtitlePlainText(true), "暂无字幕");
     if (action === "export-srt") {
         const content = buildSrt();
@@ -2107,7 +2297,8 @@ async function handleAction(actionNode) {
         state.busy = "读取媒体流";
         render();
         try {
-            state.streams = await contentAction("get-streams");
+            state.streams = null;
+            await loadDownloadStreams();
         } finally {
             state.busy = "";
             render();
@@ -2115,18 +2306,49 @@ async function handleAction(actionNode) {
         return;
     }
     if (action === "download-stream") {
-        const tabId = state.tabId;
-        const routeKey = getDownloadRouteKey();
+        const streams = state.streams;
+        if (!isCurrentDownloadMenu(streams)) {
+            closeActionMenu();
+            showToast("视频已切换，请重新打开下载菜单");
+            return;
+        }
+        const stream = getSideStream(actionNode, streams);
+        if (actionNode.disabled || stream?.availability !== "ok") return;
         const kind = actionNode.dataset.kind;
-        const groupIndex = Number(actionNode.dataset.group || 0);
-        const streamIndex = Number(actionNode.dataset.stream || 0);
-        const prepared = await contentAction("prepare-download", { kind, groupIndex, streamIndex });
-        if (tabId !== state.tabId || routeKey !== getDownloadRouteKey()) return;
-        showToast("正在准备下载，请选择保存位置");
-        await runtimeMessage({
-            action: "DOWNLOAD_STREAM",
-            payload: { url: prepared.url, filename: prepared.filename, routeKey }
-        });
+        const group = streams.video[Number(actionNode.dataset.group || 0)];
+        if (kind === "video") {
+            const { audioId } = dashDownloads.selection();
+            await dashDownloads.start(actionNode.dataset.dashKey, () => contentAction("prepare-download", {
+                kind, quality: group?.quality, codecName: stream.codecName, routeKey: streams.routeKey, audioId
+            }));
+            return;
+        }
+        stream.availability = "busy";
+        syncDownloadButtons(streams);
+        try {
+            const prepared = await contentAction("prepare-download", {
+                kind, quality: group?.quality, codecName: stream.codecName, audioId: stream.id, routeKey: streams.routeKey
+            });
+            if (!isCurrentDownloadMenu(streams)) return;
+            let result = prepared;
+            if (!prepared.unavailable) {
+                showToast("正在获取并校验媒体文件，完成后请选择保存位置", 5000);
+                result = await runtimeMessage({
+                    action: "DOWNLOAD_STREAM",
+                    payload: { url: prepared.url, urls: prepared.urls, filename: prepared.filename, routeKey: streams.panelRoute }
+                });
+            }
+            if (!isCurrentDownloadMenu(streams)) return;
+            if (result.unavailable) {
+                stream.availability = "unavailable";
+                showToast(result.error || "下载链接不可用，请重新获取或换一个选项", 5000);
+            } else if (!result.cancelled) {
+                closeActionMenu();
+            }
+        } finally {
+            if (stream.availability === "busy") stream.availability = "ok";
+            syncDownloadButtons(streams);
+        }
         return;
     }
     if (action === "send-chat") {
@@ -2298,7 +2520,7 @@ function mountSideMap() {
     const header = summary.querySelector(".page-header");
     if (header) header.after(host);
     else summary.prepend(host);
-    const identity = { bvid: getBvid(), cid: getActiveCid(), tid: Number(state.tabState?.activeTid || state.cache?.tid || 1) };
+    const identity = getPlayerIdentity();
     const tabId = state.tabId;
     const options = globalThis.BilitatoMapClient.options({
         ...identity, tabId, theme: resolveThemeMode(), root: document.body,
@@ -2317,7 +2539,11 @@ function mountSideMap() {
         }
     });
     if (isCacheForActiveVideo(state.cache, state.tabState)) {
-        globalThis.BilitatoSummaryCitations.bind(summary.querySelector(".summary-result-text"), state.cache, options.seek, showToast);
+        globalThis.BilitatoContentSettings.bindSummaryFeedback(summary, state, "sidepanel", taskStatus("summary"));
+        globalThis.BilitatoSummaryCitations.bind(summary.querySelector(".summary-result-text"), state.cache, ref => {
+            globalThis.BilitatoContentSettings.trackSummaryAction(state, "sidepanel", "summary_citation_clicked");
+            return options.seek(ref);
+        }, showToast);
     }
     globalThis.BilitatoMindMap.mount(host, options);
 }
@@ -2603,7 +2829,20 @@ app.addEventListener("keydown", (event) => {
     if (text && !state.chatStreaming) startChatStream(text);
 });
 
-chrome.storage.onChanged.addListener((changes) => {
+chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "sync" && changes.promptSettings) {
+        const promptSettings = globalThis.BilitatoContentSettings.normalizePromptSettingsState(changes.promptSettings.newValue);
+        state.settings = { ...state.settings, promptSettings };
+        const format = globalThis.BilitatoContentSettings.summaryFormat(promptSettings);
+        if (format !== (state.cache?.summaryFormat || "classic")) {
+            state.summaryStreamDraft = null;
+            state.cache = globalThis.BilitatoPartCache.projectSummaryFormat(state.cache, format);
+        }
+        if (format !== "custom") globalThis.BilitatoContentSettings.markSummaryFormat(document.querySelector(".format-settings"), format);
+        if (state.activePage !== "settings") render();
+        refreshState({ quiet: true });
+        return;
+    }
     if (changes.summaryGenerationMode) {
         state.summaryGenerationMode = changes.summaryGenerationMode.newValue || "combined";
         if (state.activePage === "summary") render();
@@ -2617,7 +2856,7 @@ chrome.storage.onChanged.addListener((changes) => {
         refreshAnnouncementUnreadState().catch(() => {});
     }
     if (changes.settings?.newValue) {
-        state.settings = changes.settings.newValue;
+        state.settings = { ...changes.settings.newValue, promptSettings: changes.settings.newValue.promptSettings || state.settings?.promptSettings };
         state.renderSignature = "";
         if (state.activePage !== "settings") render();
     }
@@ -2628,6 +2867,16 @@ chrome.storage.onChanged.addListener((changes) => {
 
 chrome.runtime.onMessage.addListener((message) => {
     const action = String(message?.action || "");
+    if (action === "SHOW_TOAST" && message.tabId === state.tabId && message.bvid
+        && message.bvid.toLowerCase() === getBvid().toLowerCase()
+        && (!message.cid || Number(message.cid) === Number(getActiveCid()))) {
+        showToast(message.text, message.durationMs);
+        return false;
+    }
+    if (action === "DOWNLOAD_TASK_UPDATE") {
+        if (message.tabId === state.tabId) dashDownloads.update(message.task);
+        return false;
+    }
     if (action === "DOWNLOAD_INTERRUPTED") {
         if (message.tabId === state.tabId && message.routeKey === getDownloadRouteKey()) showToast(message.text, 6000);
         return false;

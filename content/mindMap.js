@@ -13,6 +13,28 @@
         control.setAttribute("aria-label", title);
         return control;
     };
+    function viewButton(action) {
+        const newTab = action === "new-tab";
+        const control = button(action, newTab ? "在新标签页打开" : "放大画布", "");
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("width", "16");
+        svg.setAttribute("height", "16");
+        svg.setAttribute("aria-hidden", "true");
+        svg.style.display = "block";
+        const path = document.createElementNS(svg.namespaceURI, "path");
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", "currentColor");
+        path.setAttribute("stroke-width", "2");
+        path.setAttribute("stroke-linecap", "round");
+        path.setAttribute("stroke-linejoin", "round");
+        path.setAttribute("d", newTab
+            ? "M8 3H3v5 M16 3h5v5 M3 16v5h5 M21 16v5h-5"
+            : "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6 M7 10h6 M10 7v6");
+        svg.append(path);
+        control.append(svg);
+        return control;
+    }
     function stamp(seconds) {
         const value = Math.floor(seconds);
         const fields = [Math.floor(value / 60) % 60, value % 60];
@@ -38,6 +60,7 @@
         let state = {}, tree, canvas, message = "", opened = wide, timer, pending = false;
         shell.dataset.theme = options.theme || "light";
         let chosen, draft, view, loadingId = 0, destroyed = false;
+        let openWhenReady = false;
         const collapsed = new Set();
         const nodes = new Map();
 
@@ -54,7 +77,7 @@
                     if (tree) {
                         const count = make("span", "bm-muted", state.preview ? "待确认" : nodes.size + " 个知识点");
                         if (!state.preview) count.prepend(make("span", "bm-topics", tree.children.length + " 个主题 · "));
-                        head.append(count, button("new-tab", "在新标签页打开", "↗"));
+                        head.append(count, viewButton("new-tab"));
                         const preview = button("expand", "打开思维导图画布", "");
                         preview.className = "bm-preview";
                         const branches = make("span", "bm-branches");
@@ -77,8 +100,8 @@
                     format.add(new Option(label, type));
                 }
                 head.append(format, button("export", "导出"));
-                if (!wide) head.append(button("expand", "放大画布", "⛶"));
-                if (!options.standalone) head.append(button("new-tab", "在新标签页打开", "↗"));
+                if (!wide) head.append(viewButton("expand"));
+                if (!options.standalone) head.append(viewButton("new-tab"));
             }
             if (wide && !options.standalone) head.append(button("close", "关闭画布", "×"));
         }
@@ -191,6 +214,7 @@
             canvas = api.mount(target, tree, {
                 selectedId: chosen?.id,
                 view,
+                initialCollapsed: collapsed,
                 onViewChange: value => { view = value; },
                 onSelect: node => {
                     if (node.id == null) return;
@@ -202,13 +226,69 @@
             });
         }
 
+        const feedback = make("div", "bm-feedback");
+        feedback.setAttribute("aria-live", "polite");
+        let feedbackRevision, sending = false;
+        function paintFeedback() {
+            if (feedbackRevision === state.revision && feedback.childElementCount && !state.feedbackSent) return;
+            feedbackRevision = state.revision;
+            feedback.replaceChildren();
+            if (state.feedbackSent) {
+                feedback.append(make("span", "bm-muted", "谢谢你的反馈！"));
+                return;
+            }
+            feedback.append(make("span", "bm-muted", "这张导图有帮助吗？"),
+                button("helpful", "有帮助"), button("unhelpful", "没帮助"));
+        }
+
+        function chooseReason() {
+            const select = make("select");
+            select.setAttribute("aria-label", "没帮助的原因（选填）");
+            for (const [value, label] of [
+                ["", "原因（选填）"], ["brief", "内容太简略"], ["missing", "遗漏重要知识"],
+                ["structure", "层级结构混乱"], ["facts", "存在事实错误"],
+                ["terms", "公式或术语错误"], ["references", "原文引用不准确"]
+            ]) select.add(new Option(label, value));
+            feedback.replaceChildren(select, button("send-feedback", "提交"), button("cancel-feedback", "取消"));
+            select.focus();
+        }
+
+        async function sendFeedback(rating) {
+            if (sending || state.feedbackSent) return;
+            const revision = state.revision;
+            sending = true;
+            const controls = feedback.querySelectorAll("button, select");
+            controls.forEach(control => { control.disabled = true; });
+            try {
+                const result = await chrome.runtime.sendMessage({
+                    action: "MIND_MAP_FEEDBACK", revision, rating, reason: feedback.querySelector("select")?.value || ""
+                });
+                if (destroyed || state.revision !== revision) return;
+                if (!result?.sent) {
+                    throw new Error(result?.reason === "technical_data_permission_denied"
+                        ? "未授权技术数据收集，反馈未发送。" : "反馈发送失败，请重试。");
+                }
+                state.feedbackSent = true;
+                paintFeedback();
+                paintNotice();
+            } finally {
+                sending = false;
+                controls.forEach(control => { control.disabled = false; });
+            }
+        }
+
         function paint() {
             if (destroyed) return;
             canvas?.destroy();
             canvas = null;
             const next = state.preview || state.map;
             if (tree !== next) {
+                const initialize = !tree || !nodes.has(next?.children?.[0]?.id);
                 tree = next;
+                if (initialize) {
+                    view = null;
+                    collapsed.clear();
+                }
                 nodes.clear();
                 if (tree) {
                     const visit = node => {
@@ -244,6 +324,8 @@
                 else paintTree();
                 if (!state.busy && !state.preview) {
                     const footer = make("div", "bm-footer");
+                    paintFeedback();
+                    footer.append(feedback);
                     if (state.edited) footer.append(make("span", "bm-muted", "已编辑"));
                     footer.append(button("generate", "重新生成"));
                     if (state.hasPrevious) footer.append(button("restore", "恢复上一版"));
@@ -270,6 +352,10 @@
                 if (op !== "get") draft = null;
                 const changed = result.revision !== state.revision;
                 state = result;
+                if (openWhenReady && !state.busy) {
+                    if (state.map && !state.error) opened = true;
+                    openWhenReady = false;
+                }
                 if (changed && draft) {
                     message = "导图已在其他窗口更新，请复制未保存内容后重新编辑。";
                     draft.conflict = true;
@@ -277,6 +363,7 @@
                 paint();
             } catch (error) {
                 if (destroyed || seq !== loadingId) return;
+                if (op === "generate") openWhenReady = false;
                 showError(error);
                 if (!tree) paint();
             } finally {
@@ -289,7 +376,17 @@
 
         async function act(control) {
             const action = control.dataset.mapAction;
+            if (action === "helpful") return sendFeedback("helpful");
+            if (action === "unhelpful") return chooseReason();
+            if (action === "send-feedback") return sendFeedback("unhelpful");
+            if (action === "cancel-feedback") {
+                feedback.replaceChildren();
+                paintFeedback();
+                paintNotice();
+                return;
+            }
             if (action === "toggle") {
+                openWhenReady = false;
                 opened = !opened;
                 paint();
                 if (opened) await sync();
@@ -349,6 +446,7 @@
             if (action === "restore" && !confirm("恢复上一版导图？当前版本将保留为上一版。")) return;
             if (action === "delete" && !confirm("删除当前分 P 的导图和上一版？手动修改也将被删除，无法恢复。")) return;
             if (["generate", "cancel", "accept", "discard", "restore", "delete"].includes(action)) {
+                openWhenReady = action === "generate" && !opened && !tree;
                 if (["accept", "discard", "restore", "delete"].includes(action)) {
                     chosen = null;
                     collapsed.clear();

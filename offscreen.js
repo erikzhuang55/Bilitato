@@ -1,5 +1,7 @@
 import { FFmpeg } from "./node_modules/@ffmpeg/ffmpeg/dist/esm/index.js";
 import { requestAsrResponse } from "./utils/appError.js";
+import { fetchDownloadMedia } from "./utils/mediaDownload.js";
+import { largeMediaMessage, maxMergeBytes, mergeDownloadMedia } from "./utils/downloadMux.js";
 import {
   DEFAULT_ASR_CHUNK_OVERLAP_SECONDS,
   DEFAULT_ASR_CHUNK_SECONDS,
@@ -38,12 +40,88 @@ const SILICONFLOW_AUDIO_TRANSCRIBE_URL = "https://api.siliconflow.cn/v1/audio/tr
 let ffmpegPromise = null;
 const chunkSessions = new Map();
 const audioUploadSessions = new Map();
+const activeDownloads = new Map();
+const mergeInputs = new Map();
+
+function downloadProgress(jobId, track) {
+  let lastUpdate = -Infinity;
+  return (loaded, total, percent) => {
+    if (!jobId) return;
+    const now = performance.now();
+    if (now - lastUpdate < 200 && percent !== 100 && !(total > 0 && loaded === total)) return;
+    lastUpdate = now;
+    chrome.runtime.sendMessage({
+      action: "OFFSCREEN_DOWNLOAD_PROGRESS",
+      payload: { jobId, track, loaded, total, percent }
+    }).catch(() => {});
+  };
+}
+
+async function prepareDownload(action, payload, signal) {
+  const { jobId, track, videoUrl, audioUrl, merge, url, audio } = payload;
+  if (action === "OFFSCREEN_DOWNLOAD_MERGE") {
+    const video = mergeInputs.get(videoUrl);
+    const sound = mergeInputs.get(audioUrl);
+    if (!video || !sound || video.jobId !== jobId || sound.jobId !== jobId || video.audio || !sound.audio) {
+      return { error: "音视频已失效，请重新获取下载地址。" };
+    }
+    const report = downloadProgress(jobId, "merge");
+    const blob = await mergeDownloadMedia(video.blob, sound.blob, {
+      coreURL: FFMPEG_CORE_URL, signal, onProgress: percent => report(0, 0, percent)
+    });
+    signal.throwIfAborted();
+    return { blobUrl: URL.createObjectURL(blob) };
+  }
+  const result = await fetchDownloadMedia(url, {
+    audio, signal, onProgress: downloadProgress(jobId, track || (audio ? "audio" : "video")),
+    maxBytes: merge ? maxMergeBytes : Infinity
+  });
+  if (result.status === "too_large") return { error: largeMediaMessage, code: "DOWNLOAD_TOO_LARGE" };
+  if (!result.blob) return { unavailable: true };
+  signal.throwIfAborted();
+  const blobUrl = URL.createObjectURL(result.blob);
+  if (merge) mergeInputs.set(blobUrl, { jobId, audio, blob: result.blob });
+  return { blobUrl };
+}
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   const action = String(message?.action || "");
   if (action === "OFFSCREEN_PING") {
     sendResponse({ ok: true, ready: true });
     return false;
+  }
+  if (action === "OFFSCREEN_DOWNLOAD_RELEASE") {
+    mergeInputs.delete(message.blobUrl);
+    URL.revokeObjectURL(message.blobUrl);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (action === "OFFSCREEN_DOWNLOAD_CANCEL") {
+    activeDownloads.get(message.payload?.jobId)?.controller.abort();
+    sendResponse({ cancelled: true });
+    return false;
+  }
+  if (action === "OFFSCREEN_DOWNLOAD_PREPARE" || action === "OFFSCREEN_DOWNLOAD_MERGE") {
+    const { jobId } = message.payload;
+    const job = activeDownloads.get(jobId) || { controller: new AbortController(), count: 0 };
+    job.count++;
+    if (jobId) activeDownloads.set(jobId, job);
+    // Keep the requesting worker alive while the CDN is serving a large file.
+    const heartbeat = setInterval(() => chrome.runtime.sendMessage({ action: "DOWNLOAD_PREPARING" }).catch(() => {}), 20000);
+    const signal = job.controller.signal;
+    prepareDownload(action, message.payload, signal)
+      .then(sendResponse)
+      .catch(error => {
+        if (signal.aborted) sendResponse({ cancelled: true });
+        else if (action === "OFFSCREEN_DOWNLOAD_MERGE") {
+          sendResponse({ error: error.message === largeMediaMessage ? largeMediaMessage : "音视频合并失败，请重试或分别保存。" });
+        } else sendResponse({ ok: false });
+      })
+      .finally(() => {
+        clearInterval(heartbeat);
+        if (--job.count === 0) activeDownloads.delete(jobId);
+      });
+    return true;
   }
   if (!/^OFFSCREEN_CHUNK_AUDIO/.test(action)) return false;
   handleChunkMessage(action, message?.payload || {})
@@ -54,6 +132,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       code: error?.code || "ASR_CHUNKING_FAILED",
       status: error?.status,
       retryAfterSec: error?.retryAfterSec,
+      asrTiming: error?.asrTiming,
       diagnostics: error?.diagnostics || null
     }));
   return true;
@@ -146,21 +225,24 @@ async function prepareChunkAudioSession(payload = {}) {
     throw createOffscreenError("ASR_CHUNKING_FAILED", "缺少音轨数据，无法切片");
   }
   const sourceBytes = audioBytes || await fetchAudioBytes(audioUrl);
+  const sourceSize = sourceBytes.byteLength;
   const ffmpeg = await getFFmpegRuntime();
   const sessionPrefix = `asr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const inputName = `${sessionPrefix}.m4a`;
   const cleanupFiles = new Set([inputName]);
   let stage = "read_duration";
   try {
-    const durationSec = await resolveAudioDurationSeconds(sourceBytes, mimeType);
+    const mediaDuration = await readAudioDurationFromElement(sourceBytes, mimeType).catch(() => 0);
+    stage = "write_input";
+    await ffmpeg.writeFile(inputName, new Uint8Array(sourceBytes));
+    stage = "read_duration";
+    const durationSec = mediaDuration || await probeAudioDurationSeconds(ffmpeg, inputName);
     if (!(durationSec > 0)) {
       throw createOffscreenError("ASR_CHUNK_DURATION_UNKNOWN", "无法识别音轨时长，暂时不能自动切片转录");
     }
-    stage = "write_input";
-    await ffmpeg.writeFile(inputName, new Uint8Array(sourceBytes));
     stage = "plan_chunks";
     const preferredChunkSeconds = provider === "mimo" ? MIMO_ASR_CHUNK_SECONDS : DEFAULT_ASR_CHUNK_SECONDS;
-    let chunkSeconds = estimateSafeChunkSeconds(sourceBytes.byteLength, durationSec, maxAudioBytes, {
+    let chunkSeconds = estimateSafeChunkSeconds(sourceSize, durationSec, maxAudioBytes, {
       fallbackSeconds: preferredChunkSeconds
     });
     if (chunkSeconds < MIN_ASR_CHUNK_SECONDS) {
@@ -204,7 +286,7 @@ async function prepareChunkAudioSession(payload = {}) {
       asr_stage: stage,
       asr_provider: provider,
       audio_mime_type: mimeType,
-      audio_bytes: sourceBytes.byteLength,
+      audio_bytes: sourceSize,
       ...(error.diagnostics || {})
     };
     throw error;
@@ -280,26 +362,30 @@ async function transcribePreparedChunks(payload = {}) {
       throw createOffscreenError("ASR_CHUNKING_CHUNK_MISSING", "切片数据不存在，请重新开始转录");
     }
     if (tabId) {
-      await chrome.runtime.sendMessage({
+      const progress = await chrome.runtime.sendMessage({
         action: "OFFSCREEN_CHUNK_AUDIO_PROGRESS",
         payload: {
           sessionId,
           tabId,
           bvid,
           cid: payload.cid,
+          tid: payload.tid,
           navigationId: payload.navigationId,
           chunkIndex: index + 1,
           chunkCount: chunks.length,
           startSec: Number(chunk.startSec || 0),
           endSec: Number(chunk.endSec || 0)
         }
-      }).catch(() => {});
+      }).catch(() => null);
+      if (payload.navigationId && !progress?.ok) {
+        throw createOffscreenError(progress?.code || "ABORTED", "已停止旧分 P 的转录");
+      }
     }
     const file = new File([chunk.audioBytes], chunk.fileName, { type: chunk.mimeType || "audio/mp4" });
     const result = provider === "custom_asr"
       ? await requestCustomAsr(file, apiKey, model, baseUrl)
       : provider === "siliconflow"
-      ? await requestSiliconFlowChunkTranscription(file, apiKey, model)
+      ? await requestSiliconFlowChunkTranscription(file, apiKey, model, index + 1, chunks.length)
       : provider === "mimo"
         ? await requestMimoChunkTranscription(file, apiKey, model, mimoTokenPlanRegion, mimoTokenPlanRegionMode)
         : await requestGroqChunkTranscription(file, apiKey, model, videoTitle, baseUrl);
@@ -382,19 +468,6 @@ async function getFFmpegRuntime() {
     });
   }
   return ffmpegPromise;
-}
-
-async function resolveAudioDurationSeconds(audioBytes, mimeType) {
-  const durationFromElement = await readAudioDurationFromElement(audioBytes, mimeType).catch(() => 0);
-  if (durationFromElement > 0) return durationFromElement;
-  const ffmpeg = await getFFmpegRuntime();
-  const probeName = `probe_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}.m4a`;
-  try {
-    await ffmpeg.writeFile(probeName, new Uint8Array(audioBytes));
-    return await probeAudioDurationSeconds(ffmpeg, probeName);
-  } finally {
-    await ffmpeg.deleteFile(probeName).catch(() => {});
-  }
 }
 
 async function readAudioDurationFromElement(audioBytes, mimeType) {
@@ -515,7 +588,7 @@ async function requestGroqChunkTranscription(audioFile, groqApiKey, groqModel, v
   return { data, quota };
 }
 
-async function requestSiliconFlowChunkTranscription(audioFile, apiKey, model) {
+async function requestSiliconFlowChunkTranscription(audioFile, apiKey, model, chunkIndex, chunkCount) {
   const formData = new FormData();
   formData.append("file", audioFile);
   formData.append("model", model || "FunAudioLLM/SenseVoiceSmall");
@@ -523,7 +596,7 @@ async function requestSiliconFlowChunkTranscription(audioFile, apiKey, model) {
     method: "POST",
     headers: { Authorization: `Bearer ${apiKey}` },
     body: formData
-  }, { provider: "siliconflow" });
+  }, { provider: "siliconflow", chunkIndex, chunkCount });
   return { data, quota: null };
 }
 
